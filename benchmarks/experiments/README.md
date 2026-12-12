@@ -13,6 +13,17 @@ to run on a GPU node.
 | `multivector/` | Multi-vector search (MaxSim) |
 | `filtered/` | Structured and text-filtered search |
 | `novabf/` | nova-bf configurations |
+| `ablation/` | nova-bf-only ablations run by their own driver (not `bench run`) |
+| `scaling/` | nova-bf strong scaling, 1-16 GPU nodes (32 later), on a multi-node SkyPilot cluster by its own driver (not `bench run`) |
+| `stalls_fx50/` | nova-bf CPU-stall diagnosis on `structured_fixed50` (FineWeb-100M): knob variants vs a repeated baseline, each a `bench run` with per-thread samplers, analysed against fixed rules by its own driver |
+
+The ablations (each directory has its configs, a driver with `--dry-run`, `summarize.py` and a
+README with node staging, commands and cost):
+
+| Ablation | What it measures |
+|---|---|
+| `ablation/shared_search/` | one shared corpus pass for four searches vs three separate passes (FineWeb-100M) |
+| `ablation/pruning/` | pruning on vs off per modality: dense two-pass fp16 screen and sparse block skip (FineWeb-100M), multivector fp16 prune (PubMed-MV) |
 
 Data locations are written as `${READ}` and `${WRITE}`.
 
