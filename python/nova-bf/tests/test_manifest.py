@@ -292,6 +292,59 @@ def test_single_node_manifest_describes_the_run(ds, tmp_path, monkeypatch, caplo
         assert (out / name).exists()
 
 
+def test_compute_records_result_write_time(ds, tmp_path, monkeypatch, caplog):
+    """Each search's write duration lands in its manifest entry and its `wrote`
+    log line; the run totals separate blocked time from summed write time."""
+    import time as _time
+    from nova_bf import compute
+
+    # A slow writer, so the recorded durations have a known lower bound.
+    delay = 0.05
+    original_write = compute.Store.write
+
+    def slow_write(self, filename, table):
+        _time.sleep(delay)
+        return original_write(self, filename, table)
+
+    monkeypatch.setattr(compute.Store, "write", slow_write)
+    out = tmp_path / "write-timing"
+    out.mkdir()
+    with caplog.at_level(logging.INFO, logger="nova_bf"):
+        run_compute(_cfg(ds, out))
+
+    doc = _read(out / "_bf_manifest_queries_compute.json")
+    per_search = {s["name"]: s["timing"] for s in doc["searches"]}
+    assert set(per_search) == {"plain", "eng"}
+    for t in per_search.values():
+        assert t["write_seconds"] >= delay
+        assert t["build_seconds"] >= 0
+    t = doc["timing"]
+    summed = sum(s["write_seconds"] for s in per_search.values())
+    assert abs(t["write_seconds_summed"] - summed) <= 0.003
+    assert t["result_build_seconds"] >= 0
+    # The main thread only waits while some write is running, so the blocked
+    # time can never exceed the writes' summed durations.
+    assert 0 <= t["write_wait_seconds"] <= t["write_seconds_summed"] + 0.01
+
+    msgs = [r.getMessage() for r in caplog.records]
+    wrote = {}
+    for m in msgs:
+        mm = re.fullmatch(r"search='(\w+)' wrote \S+ \(\d+ queries\) write_s=([\d.]+)", m)
+        if mm:
+            wrote[mm.group(1)] = float(mm.group(2))
+    assert set(wrote) == {"plain", "eng"}
+    for name, secs in wrote.items():
+        assert abs(secs - per_search[name]["write_seconds"]) <= 0.0011
+    lines = [m for m in msgs if m.startswith("bf-bench-write ")]
+    assert len(lines) == 1, lines
+    m = re.fullmatch(r"bf-bench-write searches=2 result_build_s=([\d.]+) "
+                     r"write_wait_s=([\d.]+) write_s_summed=([\d.]+)", lines[0])
+    assert m, lines[0]
+    assert abs(float(m.group(1)) - t["result_build_seconds"]) <= 0.0011
+    assert abs(float(m.group(2)) - t["write_wait_seconds"]) <= 0.0011
+    assert abs(float(m.group(3)) - t["write_seconds_summed"]) <= 0.0011
+
+
 def test_manifest_records_the_configured_twopass_policy(ds, tmp_path):
     out = tmp_path / "twopass-off"
     out.mkdir()

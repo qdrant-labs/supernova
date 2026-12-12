@@ -11327,12 +11327,39 @@ def run_compute(
         max_workers=min(32, max(1, len(specs))), thread_name_prefix="bf-write"
     )
 
+    # Write timing. Each search's parquet is written on a `bf-write` thread, so
+    # a write can run while later searches are still being sorted and built.
+    # Two different numbers follow from that:
+    #   write_secs_summed  each write's own duration (open -> parquet encode ->
+    #                      close/commit), summed over searches. Writes overlap
+    #                      each other and the main thread, so this is NOT a
+    #                      share of the run's wall time.
+    #   write_wait_secs    time the main thread sat blocked waiting for writes
+    #                      to finish: the part of writing that does add to the
+    #                      run's wall time.
+    # `result_build_secs` is the main thread's own per-search work between the
+    # sort and handing the table to a writer (ids, payload, Arrow table).
+    write_secs_summed = 0.0
+    write_wait_secs = 0.0
+    result_build_secs = 0.0
+
+    def _timed_write(name_w: str, table_w) -> tuple[str, float]:
+        t0 = time.perf_counter()
+        path_w = out.write(name_w, table_w)
+        return path_w, time.perf_counter() - t0
+
     def _collect_write(item: tuple[SearchSpec, int, str, int, dict, object]) -> None:
+        nonlocal write_secs_summed, write_wait_secs
         s_w, _i_w, _name_w, out_n_w, entry_w, future = item
-        path = future.result()
-        logger.info("search=%r wrote %s (%d queries)", s_w.name, path, out_n_w)
+        wait_t0 = time.perf_counter()
+        path, secs = future.result()
+        write_wait_secs += time.perf_counter() - wait_t0
+        write_secs_summed += secs
+        logger.info("search=%r wrote %s (%d queries) write_s=%.3f",
+                    s_w.name, path, out_n_w, secs)
         results[s_w.name] = path
         entry_w["output_path"] = path
+        entry_w.setdefault("timing", {})["write_seconds"] = round(secs, 3)
 
     # Wall time of the final per-search top-K sort and its copy to the host
     # (below). It follows the scan, so `scan_seconds` excludes it; an engine
@@ -11370,6 +11397,7 @@ def run_compute(
             # also covers any scan work still queued when `wall` was taken.
             result_sort_secs += time.perf_counter() - sort_t0
             hooks.pause()  # timing hook: this search's decode + write follow
+            build_t0 = time.perf_counter()
             valid = sc > float("-inf")
             nan_hits = np.isnan(sc).sum(axis=1).astype(np.int32) if num_jobs is not None else None
             if trim_key is not None:
@@ -11517,9 +11545,12 @@ def run_compute(
                 # On a partial, "fewer than k hits" is the normal state of a stride
                 # slice, so reporting it would read as a defect that isn't one.
                 entry["queries_short_of_k"] = short_i
+            build_secs = time.perf_counter() - build_t0
+            result_build_secs += build_secs
+            entry["timing"] = {"build_seconds": round(build_secs, 3)}
             manifest_searches.append(entry)
             pending_writes.append((
-                s, i, name, out_n, entry, write_pool.submit(out.write, name, table)
+                s, i, name, out_n, entry, write_pool.submit(_timed_write, name, table)
             ))
             del table
             if len(pending_writes) >= 32:
@@ -11539,6 +11570,14 @@ def run_compute(
     logger.info(
         "bf-bench-search search_s=%.2f scan_s=%.2f result_sort_s=%.3f setup_s=%.3f",
         wall + result_sort_secs, wall, result_sort_secs, setup_secs,
+    )
+    # Result writing, on its own line so the `bf-bench-search` fields stay as
+    # they are. `write_wait_s` is what writing added to wall time;
+    # `write_s_summed` is the writes' own durations added up, and they overlap
+    # (see `_collect_write`). The run manifest's own write is not included.
+    logger.info(
+        "bf-bench-write searches=%d result_build_s=%.3f write_wait_s=%.3f write_s_summed=%.3f",
+        len(specs), result_build_secs, write_wait_secs, write_secs_summed,
     )
 
     # The run manifest — written LAST, so it only ever describes outputs that
@@ -11696,6 +11735,18 @@ def run_compute(
             # whose timed pass ends with sorted results on the host.
             "result_sort_seconds": round(result_sort_secs, 3),
             "search_seconds": round(wall + result_sort_secs, 2),
+            # Result output, all searches (outside `search_seconds`; the run
+            # manifest's own write is not included). `result_build_seconds`:
+            # main-thread time turning each sorted top-K into its output
+            # table. `write_wait_seconds`: main-thread time blocked waiting
+            # for parquet writes, which run on background threads; this is
+            # what writing adds to wall time. `write_seconds_summed`: the
+            # writes' own durations added up; they overlap each other and the
+            # main thread, so it can exceed `write_wait_seconds`. Each
+            # search's own figures are in `searches[].timing`.
+            "result_build_seconds": round(result_build_secs, 3),
+            "write_wait_seconds": round(write_wait_secs, 3),
+            "write_seconds_summed": round(write_secs_summed, 3),
             "io_wait_seconds": round(io_wait, 2),
             "gpu_seconds": round(gpu_secs, 2),
             "read_seconds_summed": round(read_secs, 2),

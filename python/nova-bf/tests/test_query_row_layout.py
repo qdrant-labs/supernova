@@ -351,7 +351,7 @@ def test_outputs_identical_to_file_order(ds, monkeypatch, family):
     status = {vt: v["status"] for vt, v in m_on["params"]["query_row_layout"].items()}
     assert status == EXPECT_STATUS[family], m_on["params"]["query_row_layout"]
     assert m_on["counts"] == m_off["counts"]
-    strip = lambda e: {k: v for k, v in e.items() if k not in ("output_path",)}
+    strip = lambda e: {k: v for k, v in e.items() if k not in ("output_path", "timing")}
     assert [strip(e) for e in m_on["searches"]] == [strip(e) for e in m_off["searches"]]
 
     # (euclidean beside cosine/dot keeps the shared Gram's two-pass off)
