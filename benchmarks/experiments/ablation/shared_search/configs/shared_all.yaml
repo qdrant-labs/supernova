@@ -1,0 +1,92 @@
+# shared_all: all four searches in one corpus pass. Each search claims its own query rows with
+# `rows`, so one read of every corpus file feeds all of them.
+# Shared-search ablation on FineWeb-100M (../README.md). Corpus, queries and params are identical
+# in all four configs, and each search is spelled the same in every config that runs it.
+corpus:
+  path: ${NOVABF_CORPUS}                 # FineWeb-100M: the driver caps the scan at the first 101 files
+  dense_column: dense_embedding
+  sparse_column: sparse_embedding
+  date_fields: {date: rfc3339}           # the corpus `date` field, compared as epoch us by `structured`
+
+queries:
+  path: ${NOVABF_QUERIES}                # ms_marco_shared_queries_fp32.parquet, sparse column kept
+  dense_column: dense_embedding
+  sparse_column: sparse_embedding
+  id_column: query_id                    # unique within each query_set, not across them
+  date_fields: {date_gte: rfc3339, date_lt: rfc3339}
+
+output:
+  path: ${NOVABF_OUT}
+
+# Identical in all four configs, so the separate runs and the shared run differ only in which
+# searches share one corpus pass. Values follow the paper's nova-bf configs
+# (experiments/novabf/*.yaml); see ../README.md for where those configs disagree and why each
+# value here was picked.
+params:
+  io_workers: ${NOVABF_IO_WORKERS}                  # files in flight
+  rust_fetch_concurrency: ${NOVABF_RUST_FETCH_CONC}    # ranged GETs in flight
+  rust_fetch_part_mib: ${NOVABF_RUST_FETCH_PART_MIB}   # size of each ranged GET
+  rust_fetch_dense: true
+  rust_fetch_sparse: true
+  rust_fetch_columns: true
+  rust_fetch_chunks: 8
+  rust_fetch_backlog_mib: 1024
+  rust_fetch_overlap: auto           # the driver also sets NOVA_BF_RUST_FETCH_OVERLAP=auto
+  # io_read_ahead is not set here: the driver sets NOVA_BF_IO_READ_AHEAD for every run
+  io_ranged_get: false
+  io_thread_count: 128
+  cpu_thread_count: 32
+  dense_batch_size: 8192
+  sparse_batch_size: 8192
+  sparse_kernel: auto                # the Triton posting-list kernel, cuSPARSE if unavailable
+  sparse_block_skip: "on"
+  sparse_block_skip_sub: 64
+  sparse_block_skip_elide: true
+  sparse_chunk: true
+  allow_tf32: false
+  two_pass: auto
+  two_pass_rescore: tiles
+  pipeline_pass_one: true
+  threshold_exchange: true           # off by itself with a single worker
+  trim_partials: true
+  tiebreak: ordinal
+
+searches:
+  - name: dense_cosine
+    vector_type: dense
+    metric: cosine
+    k: 1000
+    rows: {column: query_set, isin: [dense_sparse, dense_only]}   # all 100k dense queries
+  - name: sparse_dot
+    vector_type: sparse
+    metric: dot
+    k: 1000
+    rows: {column: query_set, isin: [dense_sparse]}
+  - name: filtered_text              # the paper's text_per_query
+    vector_type: dense
+    metric: cosine
+    k: 1000
+    rows: {column: query_set, isin: [filtered_text]}
+    filter:
+      must:
+        - {field: text, match_text_from_query: keyword_phrase}
+      should:
+        - {field: url, match_text_from_query: domain_slot_1}
+        - {field: url, match_text_from_query: domain_slot_2}
+        - {field: url, match_text_from_query: domain_slot_3}
+        - {field: url, match_text_from_query: domain_slot_4}
+        - {field: url, match_text_from_query: domain_slot_5}
+        - {field: url, match_text_from_query: domain_slot_6}
+        - {field: url, match_text_from_query: domain_slot_7}
+        - {field: url, match_text_from_query: domain_slot_8}
+        - {field: url, match_text_from_query: domain_slot_9}
+  - name: structured                 # the paper's structured_per_query
+    vector_type: dense
+    metric: cosine
+    k: 1000
+    rows: {column: query_set, isin: [structured]}
+    filter:
+      must:
+        - {field: language_score, range_from_query: {gte: ls_gte}}
+        - {field: date, range_from_query: {gte: date_gte, lt: date_lt}}
+        - {field: dump, match_from_query: dump_set}
