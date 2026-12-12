@@ -33,6 +33,11 @@ pub enum DenseError {
     /// do not fit it: pyarrow-based readers raise ValueError here too.
     #[error("{0}")]
     Invalid(String),
+    /// The read asked for the finite check and a decoded value is NaN or
+    /// inf. Raised only once every chunk has decoded, so the destination
+    /// holds the whole file.
+    #[error("{0}")]
+    NonFinite(String),
     #[error(transparent)]
     Fetch(#[from] FetchError),
 }
@@ -1676,6 +1681,50 @@ pub(crate) fn decode_dict_stoppable(
     Ok(())
 }
 
+/// Values scanned per block by `first_nonfinite`: a block is reduced
+/// without branches, and the scan stops at the first block holding a
+/// NaN/inf.
+const FINITE_BLOCK: usize = 256;
+
+/// The exponent bits of a float of `elem` bytes (2: float16, 4: float32,
+/// the only dense element types the plan accepts): a value is NaN or inf
+/// exactly when all of them are set.
+fn exponent_mask(elem: usize) -> u32 {
+    match elem {
+        2 => 0x7C00,
+        4 => 0x7F80_0000,
+        _ => unreachable!("finite check of {elem}-byte values"),
+    }
+}
+
+/// Index of the first NaN/inf among the little-endian floats of `elem`
+/// bytes in `bytes`, or None when all are finite. Masking the exponent bits
+/// and taking the maximum flags a block at once: the masked value equals the
+/// mask only for a NaN or an inf, and nothing masked is larger.
+pub(crate) fn first_nonfinite(bytes: &[u8], elem: usize) -> Option<usize> {
+    fn scan<const E: usize, T: Copy + Ord + Default + std::ops::BitAnd<Output = T>>(
+        bytes: &[u8],
+        mask: T,
+        load: impl Fn([u8; E]) -> T,
+    ) -> Option<usize> {
+        let (vals, _) = bytes.as_chunks::<E>();
+        for (b, block) in vals.chunks(FINITE_BLOCK).enumerate() {
+            let top = block.iter().fold(T::default(), |a, v| a.max(load(*v) & mask));
+            if top == mask {
+                let i = block.iter().position(|v| load(*v) & mask == mask).unwrap();
+                return Some(b * FINITE_BLOCK + i);
+            }
+        }
+        None
+    }
+    let m = exponent_mask(elem);
+    match elem {
+        2 => scan::<2, u16>(bytes, m as u16, u16::from_le_bytes),
+        4 => scan::<4, u32>(bytes, m, u32::from_le_bytes),
+        _ => unreachable!("finite check of {elem}-byte values"),
+    }
+}
+
 /// Upper bound on a sane decompressed data page holding `n` values: the
 /// values themselves (PLAIN `n*elem`, or dictionary indices -- at most a
 /// few bytes each even as 1-value RLE runs) plus both level streams (each
@@ -1727,21 +1776,29 @@ pub(crate) fn sized(v: &mut Vec<u8>, len: usize) -> DResult<()> {
 /// `chunk.n_rows * dim * elem` bytes: the chunk's rows of the output matrix.
 /// `scratch` is reused for decompression.
 pub fn decode_chunk(plan: &DensePlan, chunk: &ChunkPlan, buf: &[u8], out: &mut [u8], scratch: &mut Vec<u8>) -> DResult<()> {
-    decode_chunk_stoppable(plan, chunk, buf, out, scratch, &AtomicBool::new(false), &DecodeStats::default())
+    decode_chunk_stoppable(plan, chunk, buf, out, scratch, false, &AtomicBool::new(false), &DecodeStats::default())
+        .map(|_| ())
 }
 
-/// `decode_chunk`, checking `stop` between pages so a cancelled read does
-/// not have to finish decoding a whole (possibly multi-GB) row group, and
-/// counting its pages in `stats`.
+/// Decode a chunk, checking for cancellation between pages and recording
+/// page counts in `stats`.
+///
+/// With `check_finite`, return the index of the first NaN/inf, or None
+/// if all values are finite. PLAIN pages are checked as they decode.
+/// Dictionary-encoded pages need checking only if their dictionary
+/// contains non-finite values, ensuring unused entries do not fail the
+/// check. Once a NaN/inf is found, decoding continues without checks.
+#[allow(clippy::too_many_arguments)]
 pub fn decode_chunk_stoppable(
     plan: &DensePlan,
     chunk: &ChunkPlan,
     buf: &[u8],
     out: &mut [u8],
     scratch: &mut Vec<u8>,
+    check_finite: bool,
     stop: &AtomicBool,
     stats: &DecodeStats,
-) -> DResult<()> {
+) -> DResult<Option<u64>> {
     let elem = plan.elem;
     let total = chunk.num_values;
     if out.len() as u64 != total * elem as u64 {
@@ -1750,6 +1807,10 @@ pub fn decode_chunk_stoppable(
     let rep_bw = level_width(1);
     let def_bw = level_width(plan.max_def);
     let mut dict: Option<Vec<u8>> = None;
+    // Whether the chunk's dictionary holds a NaN/inf (checked runs only).
+    let mut dict_nonfinite = false;
+    // First NaN/inf found so far (value index in the chunk).
+    let mut bad: Option<u64> = None;
     let mut pos = 0usize;
     // Whether the previous page was a data page holding values (see the
     // empty-page rule below).
@@ -1791,6 +1852,10 @@ pub fn decode_chunk_stoppable(
                 chunk.codec.decompress_vec(body, usize_u, &mut d)?;
                 if d.len() != h.num_values as usize * elem {
                     return corrupt("dictionary page size does not match its value count");
+                }
+                if check_finite && first_nonfinite(&d, elem).is_some() {
+                    dict_nonfinite = true;
+                    DecodeStats::add(&stats.finite_dicts_nonfinite, 1);
                 }
                 dict = Some(d);
             }
@@ -1915,8 +1980,18 @@ pub fn decode_chunk_stoppable(
                     check_def_stop(def, def_bw, plan.max_def, n, stop)?;
                 }
                 let dst = &mut out[dst_start..dst_end];
+                // Scan this page's values for a NaN/inf only while none is known.
+                let check = check_finite && bad.is_none();
+                // Where in `dst` a NaN/inf was found, if one was.
+                let mut found: Option<usize> = None;
+                let mut scanned = false;
                 match h.encoding {
-                    ENC_PLAIN if in_place => {}
+                    ENC_PLAIN if in_place => {
+                        if check {
+                            found = first_nonfinite(dst, elem);
+                            scanned = true;
+                        }
+                    }
                     ENC_PLAIN => {
                         if values.len() != n * elem {
                             return corrupt(format!(
@@ -1924,13 +1999,19 @@ pub fn decode_chunk_stoppable(
                                 values.len()
                             ));
                         }
-                        // In slices, so a cancel need not wait out a huge page.
-                        for (d, v) in dst.chunks_mut(64 << 20).zip(values.chunks(64 << 20)) {
+                        // In slices, so a cancel need not wait out a huge page;
+                        // each slice is scanned right after its copy.
+                        const STEP: usize = 64 << 20;
+                        for (k, (d, v)) in dst.chunks_mut(STEP).zip(values.chunks(STEP)).enumerate() {
                             if stop.load(Ordering::Relaxed) {
                                 return Err(DenseError::Fetch(FetchError::Cancelled));
                             }
                             d.copy_from_slice(v);
+                            if check && found.is_none() {
+                                found = first_nonfinite(d, elem).map(|i| k * STEP / elem + i);
+                            }
                         }
+                        scanned = check;
                     }
                     ENC_PLAIN_DICTIONARY | ENC_RLE_DICTIONARY => {
                         let d = dict.as_deref().ok_or_else(|| {
@@ -1939,8 +2020,25 @@ pub fn decode_chunk_stoppable(
                         decode_dict_stoppable(values, d, elem, n, dst, stop)?;
                         DecodeStats::add(&stats.dict_pages, 1);
                         DecodeStats::add(&stats.dict_values, n as u64);
+                        if check {
+                            if dict_nonfinite {
+                                // The decoded values are exactly the entries
+                                // this page's rows use.
+                                found = first_nonfinite(dst, elem);
+                                scanned = true;
+                            } else {
+                                DecodeStats::add(&stats.finite_dict_pages_skipped, 1);
+                            }
+                        }
                     }
                     e => return unsupported(format!("value encoding {e}")),
+                }
+                if scanned {
+                    DecodeStats::add(&stats.finite_pages_scanned, 1);
+                    DecodeStats::add(&stats.finite_values_scanned, n as u64);
+                }
+                if let Some(i) = found {
+                    bad = Some(done + i as u64);
                 }
                 // Counted once the page has decoded.
                 DecodeStats::add(
@@ -1974,7 +2072,7 @@ pub fn decode_chunk_stoppable(
         }
         pos = end;
     }
-    Ok(())
+    Ok(bad)
 }
 
 // ---------------------------------------------------------------------------
@@ -2207,12 +2305,19 @@ where
 /// `plan.nbytes()` bytes), pipelined as `run_units` describes: up to
 /// `in_flight` chunks download at once while finished ones decode.
 ///
-/// On error `dest` contents are unspecified.
+/// `check_finite`: also check that every decoded value of the file is
+/// finite (see `decode_chunk_stoppable`). A NaN/inf does not stop the read:
+/// it is reported as `DenseError::NonFinite`, naming the first such row,
+/// once every chunk has decoded, and then `dest` holds the whole file.
+///
+/// On any other error `dest` contents are unspecified.
+#[allow(clippy::too_many_arguments)]
 pub async fn read_dense(
     f: Arc<Fetcher>,
     plan: Arc<DensePlan>,
     dest: Dest,
     in_flight: usize,
+    check_finite: bool,
     stop: Arc<AtomicBool>,
     landed: Option<Arc<crate::core::Landed>>,
 ) -> DResult<u64> {
@@ -2235,10 +2340,16 @@ pub async fn read_dense(
         // chunk writes it, and every decode is joined before read_dense
         // returns.
         let out = unsafe { std::slice::from_raw_parts_mut((dest.addr + out_off as usize) as *mut u8, out_len as usize) };
-        decode_chunk_stoppable(&p, c, buf, out, scratch, &s, &f2.stats)
+        let bad = decode_chunk_stoppable(&p, c, buf, out, scratch, check_finite, &s, &f2.stats)?;
+        Ok(bad.map(|v| c.row_start + v / p.dim.max(1)))
     };
     let mut first_err: Option<DenseError> = None;
-    let started = run_units(&f, &plan.url, &plan.etag, &units, in_flight, &stop, landed.as_ref(), decode, |_, r: UnitResult<()>| {
+    // Smallest row holding a NaN/inf, over every chunk.
+    let mut first_bad: Option<u64> = None;
+    let started = run_units(&f, &plan.url, &plan.etag, &units, in_flight, &stop, landed.as_ref(), decode, |_, r: UnitResult<Option<u64>>| {
+        if let Ok(Some(Some(row))) = r {
+            first_bad = Some(first_bad.map_or(row, |b| b.min(row)));
+        }
         if let Err(e) = r {
             // One flag for the whole read: an error in any chunk (or the
             // caller) stops new chunks AND the parts of chunks already
@@ -2259,7 +2370,13 @@ pub async fn read_dense(
         None if stop.load(Ordering::Relaxed) || started < plan.chunks.len() => {
             Err(DenseError::Fetch(FetchError::Cancelled))
         }
-        None => Ok(need),
+        None => match first_bad {
+            Some(row) => Err(DenseError::NonFinite(format!(
+                "{}: column `{}` has NaN/inf vector values (first at row {row}; row numbers count from 0 within this file)",
+                plan.url, plan.column
+            ))),
+            None => Ok(need),
+        },
     }
 }
 
@@ -2301,6 +2418,33 @@ mod tests {
             }
         }
         assert_eq!(nbits, 0);
+    }
+
+    #[test]
+    fn first_nonfinite_finds_the_first_nan_or_inf_of_every_width() {
+        // float16: exponent bits 0x7C00; float32: 0x7F80_0000.
+        let h = |bits: &[u16]| bits.iter().flat_map(|b| b.to_le_bytes()).collect::<Vec<u8>>();
+        let f = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        assert_eq!(first_nonfinite(&[], 4), None);
+        // the largest finite halves (and their negatives) pass; inf/NaN do not
+        assert_eq!(first_nonfinite(&h(&[0x7BFF, 0xFBFF, 0x0001, 0x8000]), 2), None);
+        assert_eq!(first_nonfinite(&h(&[0x3C00, 0x7C00]), 2), Some(1));
+        assert_eq!(first_nonfinite(&h(&[0xFC00, 0x3C00]), 2), Some(0));
+        assert_eq!(first_nonfinite(&h(&[0x3C00, 0x7E01]), 2), Some(1));
+        assert_eq!(first_nonfinite(&f(&[f32::MAX, f32::MIN, f32::MIN_POSITIVE]), 4), None);
+        assert_eq!(first_nonfinite(&f(&[1.0, f32::NEG_INFINITY]), 4), Some(1));
+        // across block boundaries, and the first of several
+        for n in [1usize, FINITE_BLOCK - 1, FINITE_BLOCK, FINITE_BLOCK + 1, 3 * FINITE_BLOCK + 7] {
+            for bad in [0, n / 2, n - 1] {
+                let mut v = vec![0.5f32; n];
+                v[bad] = f32::NAN;
+                if bad + 1 < n {
+                    v[n - 1] = f32::INFINITY;
+                }
+                assert_eq!(first_nonfinite(&f(&v), 4), Some(bad), "n={n} bad={bad}");
+            }
+            assert_eq!(first_nonfinite(&f(&vec![0.5f32; n]), 4), None);
+        }
     }
 
     #[test]
@@ -2723,7 +2867,7 @@ mod staging_pool_tests {
     async fn read_plan(f: &Arc<Fetcher>, plan: Arc<DensePlan>, stop: Arc<AtomicBool>) -> DResult<Vec<u8>> {
         let mut out = vec![0x55u8; plan.nbytes() as usize];
         let dest = Dest { addr: out.as_mut_ptr() as usize, len: out.len() as u64 };
-        read_dense(f.clone(), plan, dest, 4, stop, None).await?;
+        read_dense(f.clone(), plan, dest, 4, false, stop, None).await?;
         Ok(out)
     }
 

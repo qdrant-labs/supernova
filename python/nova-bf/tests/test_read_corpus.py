@@ -376,8 +376,9 @@ class _Recorded(nio.FileDownloads):
 
 @pytest.mark.parametrize("scan", [False, True], ids=["read_corpus", "run_compute"])
 def test_next_file_downloads_while_the_last_one_finishes(tmp_path, monkeypatch, scan):
-    """One io_worker: file i's last step (its finite check, after its downloads) waits
-    until file i+1's dense read has started -- only possible with read-ahead. The
+    """One io_worker: the end of file i's read body (after its downloads and decode)
+    waits until file i+1's dense read has started -- only possible with
+    read-ahead. The
     worker never downloads two files at once: file i+1's read starts only once every
     download of file i has landed."""
     monkeypatch.setenv("NOVA_BF_IO_READ_AHEAD", "1")
@@ -397,16 +398,17 @@ def test_next_file_downloads_while_the_last_one_finishes(tmp_path, monkeypatch, 
         started[i].set()
         return real_dense(self, read_path, column, **kw)
     monkeypatch.setattr(nio.Store, "read_dense_versioned", dense)
-    real_check = compute.check_finite
+    real_body = compute._read_corpus_file_body
 
-    def check(arr, source, column, **kw):
-        if not source.startswith("corpus file"):   # the queries' own check
-            return real_check(arr, source, column, **kw)
-        i = int(source.rsplit("f", 1)[1][:2])
+    def body(rd, gidx, f, downloads, held):
+        # Runs on every read path (the native dense one included), on the
+        # worker, after everything else the file's read does.
+        out = real_body(rd, gidx, f, downloads, held)
+        i = int(f.read_path.rsplit("f", 1)[1][:2])
         if i + 1 < n:
             assert started[i + 1].wait(30), f"file {i + 1} did not start before {i} ended"
-        return real_check(arr, source, column, **kw)
-    monkeypatch.setattr(compute, "check_finite", check)
+        return out
+    monkeypatch.setattr(compute, "_read_corpus_file_body", body)
     if scan:
         _scan(root, tmp_path, monkeypatch, "o", io_workers=1)
     else:

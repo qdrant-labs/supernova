@@ -6,12 +6,13 @@ in memory) and a multivector one (`Client.multivector_plan` / `read_multivector`
 `multivector_plan` / `decode_multivector` for an image)."""
 
 from ._rust_fetch import (Client, CorruptParquet, DensePlan, InvalidData, Landed,
-                          MultiVectorPlan, SparsePlan, UnsupportedLayout, __version__,
+                          MultiVectorPlan, NonFiniteValues, SparsePlan, UnsupportedLayout,
+                          __version__,
                           chunk_spans, decode_multivector_into, decode_sparse_into,
                           multivector_plan, sparse_plan)
 
 __all__ = ["Client", "CorruptParquet", "DensePlan", "InvalidData", "Landed",
-           "MultiVectorPlan", "SparsePlan", "UnsupportedLayout", "__version__", "chunk_spans",
+           "MultiVectorPlan", "NonFiniteValues", "SparsePlan", "UnsupportedLayout", "__version__", "chunk_spans",
            "decode_multivector", "decode_multivector_into", "decode_sparse",
            "decode_sparse_into", "multivector_plan", "multivector_plan_from_image",
            "read_dense", "read_multivector", "read_sparse", "sparse_plan",
@@ -141,7 +142,8 @@ def read_sparse(client, url, column, size=None, chunks_in_flight=8, indptr_dtype
     return indptr, indices[:nnz], values[:nnz], n_cols, null_rows, null_lists
 
 
-def read_dense(client, url, column, size=None, chunks_in_flight=8, out=None):
+def read_dense(client, url, column, size=None, chunks_in_flight=8, out=None,
+               check_finite=False):
     """Decode top-level list column `column` of parquet `url` into a row-major
     `(n_rows, dim)` numpy array of its STORED dtype (float32 or float16, copied
     bit-for-bit), fetching only that column's bytes.
@@ -150,6 +152,7 @@ def read_dense(client, url, column, size=None, chunks_in_flight=8, out=None):
     dtype to decode into (e.g. a pinned buffer); a new one is allocated if
     None. Raises UnsupportedLayout when the column is not a layout the native
     decoder reproduces exactly -- the caller should fall back to pyarrow.
+    `check_finite`: raise NonFiniteValues if any decoded value is NaN/inf.
     """
     import numpy as np
 
@@ -162,5 +165,6 @@ def read_dense(client, url, column, size=None, chunks_in_flight=8, out=None):
     elif out.shape != shape or out.dtype != dtype or not out.flags.c_contiguous:
         raise ValueError(f"out must be C-contiguous {dtype} {shape}, got {out.dtype} {out.shape}")
     if plan.nbytes:
-        client.read_dense_into(plan, out.reshape(-1).view(np.uint8), chunks_in_flight)
+        client.read_dense_into(plan, out.reshape(-1).view(np.uint8), chunks_in_flight,
+                               check_finite=check_finite)
     return out

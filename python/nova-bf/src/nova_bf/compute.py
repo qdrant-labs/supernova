@@ -24,6 +24,7 @@ SearchSpec.rows selects each search's queries from the shared query set.
 
 from __future__ import annotations
 
+import atexit
 import logging
 import operator
 import os
@@ -36,6 +37,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cached_property
 from queue import Empty, Queue
+import threading
 from threading import Event, Lock, Semaphore, Thread
 
 import numpy as np
@@ -1032,33 +1034,73 @@ def _sparse_file_norms(row_offsets: np.ndarray, indices: np.ndarray, values: np.
     return np.sqrt(sumsq).astype(np.float32)
 
 
+# Rows gathered per step by `compact_rows_in_place`, as bytes of the per-thread
+# scratch block they pass through.
+_COMPACT_BLOCK_BYTES = 16 << 20
+_COMPACT_SCRATCH = threading.local()
+
+
+def compact_rows_in_place(arr: np.ndarray, rows: np.ndarray) -> np.ndarray:
+    """Move rows `rows` (strictly increasing) of the 2-D array `arr` to its
+    front, in order, and return that prefix `arr[:len(rows)]`.
+
+    Row j moves to position j <= rows[j], so walking forward never overwrites
+    a row still to be moved. Rows go through a small reused scratch block (a
+    block's sources may overlap its own destination), so nothing the size of
+    the file is allocated. The rows before the first dropped one stay where
+    they are."""
+    n = len(rows)
+    if n == 0:
+        return arr[:0]
+    # The gather below clamps instead of raising, so check the range here
+    # (rows are increasing: the last one is the largest).
+    if rows[0] < 0 or rows[-1] >= arr.shape[0]:
+        raise IndexError(f"compaction rows span [{int(rows[0])}, {int(rows[-1])}] "
+                         f"but the array has {arr.shape[0]} rows")
+    moved = rows != np.arange(n, dtype=rows.dtype)
+    start = int(np.argmax(moved))
+    if not moved[start]:
+        return arr[:n]  # every kept row is already in place
+    row_bytes = max(1, arr.shape[1] * arr.dtype.itemsize)
+    step = max(1, _COMPACT_BLOCK_BYTES // row_bytes)
+    scratch = getattr(_COMPACT_SCRATCH, "buf", None)
+    if scratch is None or scratch.nbytes < min(step, n) * row_bytes:
+        scratch = _COMPACT_SCRATCH.buf = np.empty(min(step, n) * row_bytes, np.uint8)
+    for i0 in range(start, n, step):
+        i1 = min(n, i0 + step)
+        tmp = scratch[: (i1 - i0) * row_bytes].view(arr.dtype).reshape(i1 - i0, arr.shape[1])
+        # mode="clip": no bounds pass over `out` (the rows are in range).
+        np.take(arr, rows[i0:i1], axis=0, out=tmp, mode="clip")
+        arr[i0:i1] = tmp
+    return arr[:n]
+
+
 class DenseCorpusBatch:
-    """Decoded dense corpus vectors for one file: `(n_rows, dim)`. Exposes the
-    same `.n_rows`/`.nbytes`/`.compact`/`.transfer` surface as
-    `SparseCorpusBatch` so `run_compute`'s per-file loop never branches on
-    vector_type.
+    """Decoded dense vectors for one file, shaped (n_rows, dim).
 
-    `share_gram` is set by `_process_batch_group` once it knows how many
-    DISTINCT metrics will score this batch, and is
-    handed to every slice `transfer` produces — carried on the batch rather
-    than passed as a `transfer` argument so the `transfer(r0, r1, device)`
-    surface stays identical across vector_types. See `DenseBatchSlice`."""
+    Shares the SparseCorpusBatch interface so the scan loop does not need
+    to distinguish vector types.
 
-    _RING_SIZE = 2
+    buffer: Optional pooled host buffer. GPU copies are tracked to prevent
+    reuse before transfers complete. The scan owns and releases the buffer.
 
-    def __init__(self, arr: np.ndarray):
+    share_gram: Set by _process_batch_group based on the number of distinct
+    scoring metrics and passed to each DenseBatchSlice, keeping the transfer
+    interface consistent across vector types.
+    """
+
+    def __init__(self, arr: np.ndarray, buffer=None):
         self.arr = arr
+        self.buffer = buffer
         self.share_gram = False
         # Configured by `_process_batch_group` only when a CUDA batch has enough
         # slices to overlap transfer with scoring. Keeping this on the batch
         # preserves `transfer(r0, r1, device)` as the single observable seam.
         self._transfer_mode = 0
-        self._pinned_rows = 0
-        self._ring = None
-        self._ring_ready = None
-        self._ring_i = 0
         self._copy_stream = None
         self._prefetched = {}
+        # Set once `compact` has moved rows within the array.
+        self._stale = False
 
     @property
     def exact_fp16(self) -> bool:
@@ -1078,33 +1120,51 @@ class DenseCorpusBatch:
     def nbytes(self) -> int:
         return int(self.arr.nbytes)
 
+    @property
+    def pinned(self) -> bool:
+        """Whether the rows sit in page-locked memory (a pinned pool buffer)."""
+        return self.buffer is not None and self.buffer.pinned
+
     def compact(self, keep: np.ndarray) -> tuple["DenseCorpusBatch", np.ndarray]:
         """`keep` is a per-row mask; returns the compacted batch plus each
         surviving row's TRUE file-row number (`orig_rows`) — both
         `make_point_id` and an `id_column` lookup are keyed on that true row,
         not on position in the compacted array.
 
-        Dtype-preserving (a fancy-index gather keeps it): the host array stays
-        in the parquet's stored width all the way to `transfer`."""
-        orig_rows = np.nonzero(keep)[0]
-        return DenseCorpusBatch(self.arr[orig_rows]), orig_rows
+        In place: the kept rows move to the front of this batch's own array
+        (`compact_rows_in_place`), in file order, and the compacted batch is
+        a view of that prefix in the same buffer. This batch's rows are then
+        stale, and it refuses to transfer any. Dtype-preserving: the host
+        array stays in the parquet's stored width all the way to `transfer`."""
+        orig_rows = np.flatnonzero(keep)
+        arr = compact_rows_in_place(self.arr, orig_rows)
+        self._stale = True
+        return DenseCorpusBatch(arr, self.buffer), orig_rows
 
-    def configure_transfer(self, rows: int, mode: int) -> None:
-        """Configure fixed-size pinned staging for this batch's slice loop.
+    def detached(self) -> "DenseCorpusBatch":
+        """This batch's rows copied out of its pool buffer into memory of its
+        own, for a batch kept beyond its file (the coalesce buffer)."""
+        return DenseCorpusBatch(np.array(self.arr, copy=True))
 
-        `rows` is the resolved batch step, rather than the first slice's row
-        count. Filtered files have different surviving-row counts; allocating
-        from those counts would create an unbounded set of pinned-cache size
-        classes across a run.
-        """
-        self._pinned_rows = rows
+    def configure_transfer(self, mode: int) -> None:
+        """Enable copy-stream transfers (`prefetch`) for this batch's slice loop."""
         self._transfer_mode = mode
 
+    def _host(self, r0: int, r1: int):
+        """Rows r0:r1 as a CPU tensor over the batch's own memory."""
+        import torch
+
+        if self.buffer is not None and self.buffer.released:
+            raise RuntimeError("dense batch read after its host buffer was released")
+        if self._stale:
+            raise RuntimeError("dense batch read after it was compacted in place")
+        return torch.from_numpy(self.arr[r0:r1])
+
     def transfer(self, r0: int, r1: int, device: str) -> "DenseBatchSlice":
-        """Transfer one dense row slice and present it to scoring as float32. 
-        
+        """Transfer one dense row slice and present it to scoring as float32.
+
         The H2D copy preserves the stored dtype; widening happens on the device
-        so narrow corpus storage reduces transfer bandwidth without changing scoring. 
+        so narrow corpus storage reduces transfer bandwidth without changing scoring.
         """
         import torch
 
@@ -1113,11 +1173,22 @@ class DenseCorpusBatch:
         if prepared is not None:
             Cb, ready = prepared
         elif self._transfer_mode:
-            Cb, ready = self._transfer_pinned(r0, r1, device)
+            Cb, ready = self._copy(self.prepare_prefetch(r0, r1, device))
         else:
-            Cb = torch.from_numpy(self.arr[r0:r1]).to(device, non_blocking=True)
+            host = self._host(r0, r1)
+            Cb = host.to(device, non_blocking=True)
+            if self.buffer is not None and Cb.is_cuda:
+                # From page-locked memory this copy is asynchronous: the
+                # buffer is reused only after it has run.
+                done = torch.cuda.Event()
+                done.record(torch.cuda.current_stream(Cb.device))
+                self.buffer.record_read(done)
             if Cb.dtype is not torch.float32:
                 Cb = Cb.to(torch.float32)
+            elif self.buffer is not None and Cb.data_ptr() == host.data_ptr():
+                # On the CPU `.to` returns the pool's own memory; score from
+                # a copy so nothing can see the buffer after its reuse.
+                Cb = Cb.clone()
         assert Cb.dtype is torch.float32, (
             f"dense slices must reach the scoring path as float32, got {Cb.dtype}"
         )
@@ -1126,56 +1197,33 @@ class DenseCorpusBatch:
         )
 
     def prefetch(self, r0: int, r1: int, device: str) -> None:
-        """Start a pinned copy; `transfer` later publishes its device slice.
+        """Enqueue one slice's copy on the copy stream; `transfer` later
+        publishes its device slice.
 
         Keeping publication in `transfer` preserves the instrumentation seam:
         a transfer observer sees the slice immediately before scoring even
         though its data movement started one slice earlier.
-
-        The two halves can run on different threads (see `_run_dense_prefetch`).
-        `prepare_prefetch` runs on the GPU-feeding thread. `stage_prefetch` runs
-        on the feeding thread or on the staging helper.
         """
-        self.stage_prefetch(self.prepare_prefetch(r0, r1, device))
+        self._prefetched[(r0, r1)] = self._copy(self.prepare_prefetch(r0, r1, device))
 
     def prepare_prefetch(self, r0: int, r1: int, device: str) -> "_DensePrefetchPlan":
-        """Allocate one slice's device memory on the CALLING thread.
-
-        Called on the GPU-feeding thread, before the previous slice is scored,
-        so device allocations happen in the same order as inline staging.
-        An out-of-memory error then raises here, before that slice's
-        temporaries exist, instead of on the helper at an arbitrary point
-        during scoring. The fp32 widen target is allocated here too.
+        """Allocate one slice's device memory on the calling (GPU-feeding)
+        thread, before the previous slice is scored, so an out-of-memory
+        error raises here, before that slice's temporaries exist. The fp32
+        widen target is allocated here too.
 
         Also resolves an unindexed `cuda` device to this thread's current
-        device. The helper thread does not share this thread's device context.
+        device.
         """
         import torch
 
         key = (r0, r1)
         if key in self._prefetched:
             raise RuntimeError(f"dense slice {key} was prefetched twice")
-        rows = r1 - r0
-        if rows > self._pinned_rows:
-            raise RuntimeError(
-                f"dense transfer slice has {rows} rows, above its configured "
-                f"pinned staging capacity {self._pinned_rows}"
-            )
         dev = torch.device(device)
         if dev.type == "cuda" and dev.index is None:
             dev = torch.device("cuda", torch.cuda.current_device())
         with torch.cuda.device(dev):
-            if self._ring is None:
-                dtype = torch.from_numpy(self.arr[:1]).dtype
-                self._ring = [
-                    torch.empty(
-                        (self._pinned_rows, self.arr.shape[1]),
-                        dtype=dtype,
-                        pin_memory=True,
-                    )
-                    for _ in range(self._RING_SIZE)
-                ]
-                self._ring_ready = [None] * self._RING_SIZE
             if self._copy_stream is None:
                 # Per device, not per batch: see `_device_streams`.
                 self._copy_stream = _dense_copy_stream(dev)
@@ -1183,63 +1231,36 @@ class DenseCorpusBatch:
             # Only the copy stream uses `dst`. `out` is handed to compute,
             # which records its stream on it in `wait_on`.
             with torch.cuda.stream(self._copy_stream):
-                shape = (rows, self.arr.shape[1])
-                dst = torch.empty(shape, dtype=self._ring[0].dtype, device=dev)
+                shape = (r1 - r0, self.arr.shape[1])
+                dtype = torch.from_numpy(self.arr[:0]).dtype
+                dst = torch.empty(shape, dtype=dtype, device=dev)
                 out = (
                     dst if dst.dtype is torch.float32
                     else torch.empty(shape, dtype=torch.float32, device=dev)
                 )
         return _DensePrefetchPlan(r0, r1, dev, dst, out)
 
-    def stage_prefetch(self, plan: "_DensePrefetchPlan") -> None:
-        """Fill a prepared slice: host copy into the ring, then enqueue the H2D.
-
-        Allocates no device memory. Safe on the staging helper thread because
-        the caller never has two stagings in flight. It waits for each one
-        before the matching `transfer` and before submitting the next. So the
-        ring cursor, `_ring_ready` and the transfer counters have one writer at
-        a time, and the future's completion orders those writes before the
-        feeding thread reads them. `_prefetched` is the exception: this thread
-        inserts key i+1 while the feeding thread may pop key i. Those are
-        different keys, and single dict operations are atomic under the GIL.
-        """
-        self._prefetched[(plan.r0, plan.r1)] = self._stage(plan)
-
-    def _transfer_pinned(self, r0: int, r1: int, device: str):
-        """Stage one slice through the fixed two-slot pinned-memory ring."""
-        return self._stage(self.prepare_prefetch(r0, r1, device))
-
-    def _stage(self, plan: "_DensePrefetchPlan"):
+    def _copy(self, plan: "_DensePrefetchPlan"):
+        """Enqueue a prepared slice's H2D copy (straight from the batch's
+        memory) and its widen on the copy stream; returns the float32 slice
+        and the event that marks both done."""
         import torch
 
-        # Helper threads start on the default device.
         with torch.cuda.device(plan.device):
-            rows = plan.r1 - plan.r0
-            slot = self._ring_i % self._RING_SIZE
-            self._ring_i += 1
-            
-            # Wait for the slot's previous DMA before reusing its buffer.
-            previous = self._ring_ready[slot]
-            if previous is not None:
-                previous.synchronize()
-            host = self._ring[slot][:rows]
-            t_c = time.perf_counter()
-            host.copy_(torch.from_numpy(self.arr[plan.r0:plan.r1]))
-            _FEED_WAITS["stage_copy"] += time.perf_counter() - t_c
-
+            host = self._host(plan.r0, plan.r1)
             with torch.cuda.stream(self._copy_stream):
                 plan.dst.copy_(host, non_blocking=True)
-                
                 # Widen after H2D on the same stream to avoid races.
                 if plan.out is not plan.dst:
                     plan.out.copy_(plan.dst)
                 ready = torch.cuda.Event()
                 ready.record(self._copy_stream)
-            self._ring_ready[slot] = ready
-        _DENSE_TRANSFER_STATS["pinned_slices"] += 1
+            if self.buffer is not None:
+                self.buffer.record_read(ready)
+        if self.pinned:
+            _DENSE_TRANSFER_STATS["pinned_slices"] += 1
         _DENSE_TRANSFER_STATS["copy_stream_slices"] += 1
         Cb = plan.out
-        
         # Release plan references; the allocator tracks dst's stream use.
         plan.dst = plan.out = None
         return Cb, ready
@@ -1490,10 +1511,9 @@ _SPARSE_SWAP_MAX_DENSE_BYTES = int(
 # switch alone could not tell those apart.
 _PRUNE_APPLIED = {"count": 0}
 # Where the GPU-feeding loop waits, in seconds since the process started: on
-# the GPU (`sync_wait`: backpressure and end-of-batch drains), on the dense
-# staging helper (`stage_wait`), and the staging copy itself (`stage_copy`, on
-# whichever thread runs it). Read per file by the `per-file-extra` line.
-_FEED_WAITS = {"sync_wait": 0.0, "stage_wait": 0.0, "stage_copy": 0.0}
+# the GPU (`sync_wait`: backpressure and end-of-batch drains). Read per file
+# by the `per-file-extra` line.
+_FEED_WAITS = {"sync_wait": 0.0}
 
 
 def feed_wait_counters() -> dict:
@@ -1501,34 +1521,13 @@ def feed_wait_counters() -> dict:
     return dict(_FEED_WAITS)
 
 
+# Dense H2D: the resolved mode (`NOVA_BF_PINNED`), slices copied from
+# page-locked memory, and slices copied on the copy stream (`prefetch`).
 _DENSE_TRANSFER_STATS = {
     "mode": 2,
     "pinned_slices": 0,
     "copy_stream_slices": 0,
-    "prefetch_inline": False,
 }
-
-
-def _dense_prefetch_inline() -> bool:
-    """Whether mode-2 staging runs inline on the GPU-feeding thread.
-
-    Off by default: the next slice's host copy into pinned memory runs on one
-    helper thread so it overlaps the current slice's GPU work (see
-    `_run_dense_prefetch`). `NOVA_BF_PREFETCH_INLINE=1` (or true/yes/on)
-    restores the previous inline staging. Results are identical either way;
-    only scheduling changes.
-    """
-    raw = os.environ.get("NOVA_BF_PREFETCH_INLINE")
-    if raw is None:
-        return False
-    v = raw.strip().lower()
-    if v in ("", "0", "false", "no", "off"):
-        return False
-    if v in ("1", "true", "yes", "on"):
-        return True
-    raise ValueError(
-        f"NOVA_BF_PREFETCH_INLINE must be a boolean (1/0, true/false), got {raw!r}"
-    )
 
 
 def _dense_transfer_mode() -> int:
@@ -1562,10 +1561,7 @@ def _reset_prune_instrumentation() -> None:
         "mode": _dense_transfer_mode(),
         "pinned_slices": 0,
         "copy_stream_slices": 0,
-        "prefetch_inline": _dense_prefetch_inline(),
     })
-    # A helper left by a caller outside `run_compute` must not carry into this run.
-    _close_dense_staging()
     _close_resident_pools()
 
 
@@ -2102,8 +2098,9 @@ def _concat_dense_batches(batches: list[DenseCorpusBatch]) -> DenseCorpusBatch:
 
     if len(batches) == 1:
         # Nothing to join: reuse the file's array instead of copying it on
-        # the host. One dtype means no widening either.
-        return DenseCorpusBatch(np.ascontiguousarray(batches[0].arr))
+        # the host (with its pool buffer, so copies from it are recorded
+        # there). One dtype means no widening either.
+        return DenseCorpusBatch(np.ascontiguousarray(batches[0].arr), batches[0].buffer)
     dtypes = [b.arr.dtype for b in batches]
     common = np.result_type(*dtypes) if dtypes else np.dtype(np.float32)
     if len(set(dtypes)) > 1:
@@ -4926,115 +4923,213 @@ def _tp_scatter_part(part_key, part_enc, live, dst, height: int):
     return full_key, full_enc, full_live
 
 
-# One run-scoped staging helper for `_run_dense_prefetch`. It is created on
-# first use and joined by `_close_dense_staging`, which `run_compute` calls in
-# its `finally` and again at run start. A thread per file would rebuild its
-# OpenMP team for every file.
-_DENSE_STAGING: dict = {"pool": None}
-_DENSE_STAGING_LOCK = Lock()
+# The last scan's dense host pool, for the run record (`DenseHostPool.usage`).
+_DENSE_POOL_USAGE: dict = {}
+
+# The process's idle dense host pool and what it was made for (pinned,
+# device, poison), kept between scans so a later scan (the timed pass after a
+# warmup, the next search) reuses its buffers instead of building and tearing
+# down page-locked memory inside its own wall time. A scan takes it out of
+# this slot while it runs and puts it back only when it ends normally with the
+# pool quiescent (`DenseHostPool.quiesce`); any other exit closes it.
+_IDLE_DENSE_POOL: list = []  # [] or [(key, pool)]
+_IDLE_DENSE_POOL_LOCK = threading.Lock()
 
 
-def _dense_staging_pool() -> ThreadPoolExecutor:
-    with _DENSE_STAGING_LOCK:
-        pool = _DENSE_STAGING["pool"]
-        if pool is None:
-            pool = _DENSE_STAGING["pool"] = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="nova-bf-stage"
-            )
-        return pool
+def close_dense_host_pool() -> None:
+    """Close the process's idle dense host pool, if any (unregisters and
+    unmaps its buffers). Runs at exit; tests call it between tests."""
+    with _IDLE_DENSE_POOL_LOCK:
+        held = _IDLE_DENSE_POOL[:]
+        _IDLE_DENSE_POOL.clear()
+    for _, pool in held:
+        # Quiescent: no copy reads any of its buffers, so no device sync.
+        pool.close()
 
 
-def _close_dense_staging() -> None:
-    """Join the staging helper, if any. Idempotent. The next use makes a new one."""
-    with _DENSE_STAGING_LOCK:
-        pool, _DENSE_STAGING["pool"] = _DENSE_STAGING["pool"], None
-    if pool is not None:
-        pool.shutdown(wait=True)
+atexit.register(close_dense_host_pool)
+
+
+def _forget_dense_host_pool_in_child() -> None:
+    # A forked child must neither reuse nor close the parent's buffers (its
+    # slots also refuse to unregister outside the process that registered
+    # them); the lock may have been held by a thread that does not exist here.
+    # Limitation: a pool a scan holds at fork time is not tracked here (forking
+    # mid-scan is unsupported); its slots' pid guard still blocks unregistering.
+    global _IDLE_DENSE_POOL_LOCK
+    _IDLE_DENSE_POOL_LOCK = threading.Lock()
+    _IDLE_DENSE_POOL.clear()
+    _DENSE_POOL_USAGE.clear()
+
+
+os.register_at_fork(after_in_child=_forget_dense_host_pool_in_child)
+
+
+def _finish_dense_host_pool(pool, key, ok: bool, device) -> None:
+    """End a scan's use of its dense host pool and record its usage
+    (`_DENSE_POOL_USAGE`, with `kept_for_next_scan`): keep it for the next
+    scan when the scan ended normally and the pool is quiescent, else close
+    it after a device sync so no copy still reads a buffer. Any exception on
+    the way closes it the same way and propagates."""
+    kept = False
+    usage = pool.usage()
+    try:
+        if ok and pool.quiesce():
+            # After quiesce, so `regrow_pending` counts every free buffer the
+            # end of `run_compute` will regrow (`_prepare_idle_dense_host_pool`).
+            usage = pool.usage()
+            with _IDLE_DENSE_POOL_LOCK:
+                displaced = _IDLE_DENSE_POOL[:]
+                _IDLE_DENSE_POOL[:] = [(key, pool)]
+            kept = True
+            for _, other in displaced:
+                other.close()
+    except BaseException:
+        if not kept:
+            pool.close(sync=_device_sync(device))
+        raise
+    finally:
+        usage["kept_for_next_scan"] = kept
+        _DENSE_POOL_USAGE.update(usage)
+    if not kept:
+        pool.close(sync=_device_sync(device))
+
+
+def _prepare_idle_dense_host_pool() -> None:
+    """Regrow the idle pool's undersized buffers for the next scan
+    (`DenseHostPool.prepare_next_scan`). Called at the very end of
+    `run_compute`, after the timing hooks' `done` and the outputs, so the
+    work lands outside every timed section. The pool is out of the idle slot
+    meanwhile; any failure closes it."""
+    with _IDLE_DENSE_POOL_LOCK:
+        held = _IDLE_DENSE_POOL[:]
+        _IDLE_DENSE_POOL.clear()
+    for key, pool in held:
+        try:
+            if pool.regrow_pending():
+                pool.prepare_next_scan()
+        except Exception as exc:  # noqa: BLE001 - the run's outputs are already written
+            logger.warning("dense host pool: could not ready it for the next scan (%r); "
+                           "closing it", exc)
+            pool.close()
+            continue
+        except BaseException:
+            pool.close()
+            raise
+        with _IDLE_DENSE_POOL_LOCK:
+            if _IDLE_DENSE_POOL:
+                displaced = pool
+            else:
+                _IDLE_DENSE_POOL.append((key, pool))
+                displaced = None
+        if displaced is not None:
+            displaced.close()
+
+
+def _dense_pool_count(io_workers: int) -> int:
+    """Buffers in the scan's dense host pool: one per file that can hold
+    decoded dense vectors at once, i.e. the `2 * io_workers` window of files
+    in flight (`_ScanReads`) plus the file being scored, which has left the
+    window. A reader then never waits for a buffer that only a later file
+    could free."""
+    return 2 * io_workers + 1
+
+
+def _dense_host_pool(io_workers: int, device, dense_native: bool):
+    """The scan's dense host pool and its reuse key `(pool, key)`, or
+    `(None, None)` when no dense file is decoded natively (only the native
+    reader decodes into it). Page-locked on CUDA with overlapped transfers
+    (`NOVA_BF_PINNED=2`, the default), so slices copy to the GPU straight from
+    it. The process's idle pool is reused when it was made for the same
+    pinned mode, device and poison setting, and takes this scan's buffer
+    count (`DenseHostPool.begin_scan`); otherwise it is closed and a new one
+    made. Hand the pool back with `_finish_dense_host_pool`."""
+    from nova_bf.host_pool import DenseHostPool, poison_enabled
+
+    _DENSE_POOL_USAGE.clear()
+    if not dense_native:
+        return None, None
+    pinned = str(device).startswith("cuda") and _dense_transfer_mode() == 2
+    key = (pinned, str(device), poison_enabled())
+    count = _dense_pool_count(io_workers)
+    with _IDLE_DENSE_POOL_LOCK:
+        held = _IDLE_DENSE_POOL[:]
+        _IDLE_DENSE_POOL.clear()
+    for old_key, pool in held:
+        if old_key == key and not pool.closed:
+            try:
+                pool.begin_scan(count)
+            except BaseException:
+                pool.close()
+                raise
+            logger.info("dense host pool: reusing %d buffers (%.2f GiB) from an earlier scan",
+                        pool.usage()["buffers"], pool.nbytes() / 2**30)
+            return pool, key
+        pool.close()
+    cudart = None
+    if pinned:
+        import torch
+
+        torch.cuda.init()
+        cudart = torch.cuda.cudart()
+    return DenseHostPool(count, cudart=cudart), key
+
+
+def _device_sync(device):
+    """A callable that waits for all work on `device`; None off CUDA."""
+    if not str(device).startswith("cuda"):
+        return None
+    import torch
+
+    return lambda: torch.cuda.synchronize(torch.device(device))
 
 
 def _run_dense_prefetch(batch, ranges, device, process_slice) -> None:
-    """Prefetch dense slices one ahead without blocking GPU computation.
+    """Score dense slices with each next slice's H2D copy enqueued one ahead.
 
-    Device allocation stays on the main thread to preserve OOM ordering.
-    A helper thread copies into pinned memory and enqueues H2D, overlapping
-    staging with the current slice's GPU work.
+    The copy goes straight from the batch's host memory (a page-locked pool
+    buffer on a pinned run) to the device on the copy stream, while the
+    compute stream scores the current slice; consumers wait on the slice's
+    ready event. Device allocation stays on this thread, in slice order, so
+    an out-of-memory error raises before the previous slice's temporaries
+    exist. The device backlog is two scored slices plus one prefetched.
 
-    Only one staging task runs at a time. Ring reuse waits for DMA completion,
-    and consumers wait on the prefetched slice's ready event. The device
-    backlog remains two scored slices plus one prefetched slice.
-
-    Helper exceptions propagate through `result()`, and cleanup waits for
-    outstanding staging. `NOVA_BF_PREFETCH_INLINE=1` restores inline staging.
-
-    Profiling uses `bf_prefetch` for main-thread work and
-    `bf_prefetch_stage` for helper-thread staging.
+    Profiling marks `bf_prefetch` around the enqueue and `bf_ring_slice`
+    around publish-and-score.
     """
     import torch
 
     compute_stream = torch.cuda.current_stream(torch.device(device))
     inflight_compute: deque = deque()
-    helper = None if _dense_prefetch_inline() else _dense_staging_pool()
-    pending = None
-
-    def stage(plan) -> None:
-        with profiling.slice_mark("bf_prefetch_stage"):
-            batch.stage_prefetch(plan)
-
-    try:
-        # Nothing is queued yet for slice 0 to overlap with, so stage it inline.
-        with profiling.slice_mark("bf_prefetch"):
-            batch.prefetch(*ranges[0], device)
-        for index, (r0, r1) in enumerate(ranges):
-            if pending is not None:
-                # Slice `index` was staged during the previous slice. Wait for
-                # it before transferring it or preparing the next staging.
-                with profiling.slice_mark("bf_prefetch"):
-                    future, pending = pending, None
-                    t_w = time.perf_counter()
-                    future.result()
-                    _FEED_WAITS["stage_wait"] += time.perf_counter() - t_w
-            # Enqueue i+1 before compute for i. Its H2D runs on the batch's copy
-            # stream while the compute stream consumes the current device tensor.
-            if index + 1 < len(ranges):
-                with profiling.slice_mark("bf_prefetch"):
-                    if helper is None:
-                        batch.prefetch(*ranges[index + 1], device)
-                    else:
-                        plan = batch.prepare_prefetch(*ranges[index + 1], device)
-                        pending = helper.submit(stage, plan)
-                        del plan
-            with profiling.slice_mark("bf_ring_slice"):
-                # Publish through the same seam as the pageable path immediately
-                # before scoring. GPU tests and profiling hooks observe this call.
-                sl = batch.transfer(r0, r1, device)
-                sl.wait_on(compute_stream)
-                process_slice(r0, r1, sl)
-            # DMA completion allows host-buffer reuse, not device-buffer reuse.
-            # Limit in-flight compute to two slices plus one prefetched slice.
-            done = torch.cuda.Event()
-            done.record(compute_stream)
-            inflight_compute.append(done)
-            if len(inflight_compute) > 1:
-                with profiling.slice_mark("bf_backpressure"):
-                    t_w = time.perf_counter()
-                    inflight_compute.popleft().synchronize()
-                    _FEED_WAITS["sync_wait"] += time.perf_counter() - t_w
-        # Do not carry a remaining slice's backlog into each subsequent batch.
-        for done in inflight_compute:
+    with profiling.slice_mark("bf_prefetch"):
+        batch.prefetch(*ranges[0], device)
+    for index, (r0, r1) in enumerate(ranges):
+        # Enqueue i+1 before compute for i. Its H2D runs on the copy stream
+        # while the compute stream consumes the current device tensor.
+        if index + 1 < len(ranges):
+            with profiling.slice_mark("bf_prefetch"):
+                batch.prefetch(*ranges[index + 1], device)
+        with profiling.slice_mark("bf_ring_slice"):
+            # Publish through the same seam as the pageable path immediately
+            # before scoring. GPU tests and profiling hooks observe this call.
+            sl = batch.transfer(r0, r1, device)
+            sl.wait_on(compute_stream)
+            process_slice(r0, r1, sl)
+        # Limit in-flight compute to two slices plus one prefetched slice.
+        done = torch.cuda.Event()
+        done.record(compute_stream)
+        inflight_compute.append(done)
+        if len(inflight_compute) > 1:
             with profiling.slice_mark("bf_backpressure"):
                 t_w = time.perf_counter()
-                done.synchronize()
+                inflight_compute.popleft().synchronize()
                 _FEED_WAITS["sync_wait"] += time.perf_counter() - t_w
-    finally:
-        # Reached with `pending` set only when this thread is already raising.
-        # Wait so the staging cannot touch the batch after return. Its own
-        # error is only logged, so it never replaces the exception in flight.
-        # Catch `Exception` only: a second KeyboardInterrupt here must escape.
-        if pending is not None:
-            try:
-                pending.result()
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("dense staging failed during unwind: %r", exc)
+    # Do not carry a remaining slice's backlog into each subsequent batch.
+    for done in inflight_compute:
+        with profiling.slice_mark("bf_backpressure"):
+            t_w = time.perf_counter()
+            done.synchronize()
+            _FEED_WAITS["sync_wait"] += time.perf_counter() - t_w
 
 
 def _run_dense_pipelined(batch, ranges, device, launch, process_slice) -> None:
@@ -5078,8 +5173,9 @@ def _run_dense_prefetch_pipelined(batch, ranges, device, launch,
                                   process_slice) -> None:
     """Prefetch slices and launch pass one a slice ahead.
 
-    Launch pass one for N+1 before processing N, while staging N+2.
-    Phase B remains sequential, ensuring each slice sees updated thresholds.
+    Launch pass one for N+1 before processing N, while N+2's copy is
+    enqueued. Phase B remains sequential, ensuring each slice sees updated
+    thresholds.
 
     Preserves prefetch synchronization and allocation ordering. Up to four
     corpus slices may reside on the device: two scored, one with pass one
@@ -5090,40 +5186,20 @@ def _run_dense_prefetch_pipelined(batch, ranges, device, launch,
 
     compute_stream = torch.cuda.current_stream(torch.device(device))
     inflight_compute: deque = deque()
-    helper = None if _dense_prefetch_inline() else _dense_staging_pool()
-    pending = None
     cur = nxt = None
 
-    def stage(plan) -> None:
-        with profiling.slice_mark("bf_prefetch_stage"):
-            batch.stage_prefetch(plan)
-
     def submit(index: int) -> None:
-        nonlocal pending
         with profiling.slice_mark("bf_prefetch"):
-            if helper is None:
-                batch.prefetch(*ranges[index], device)
-            else:
-                plan = batch.prepare_prefetch(*ranges[index], device)
-                pending = helper.submit(stage, plan)
-                del plan
+            batch.prefetch(*ranges[index], device)
 
     def publish(index: int):
-        nonlocal pending
-        if pending is not None:
-            with profiling.slice_mark("bf_prefetch"):
-                future, pending = pending, None
-                t_w = time.perf_counter()
-                future.result()
-                _FEED_WAITS["stage_wait"] += time.perf_counter() - t_w
         with profiling.slice_mark("bf_ring_publish"):
             sl = batch.transfer(*ranges[index], device)
             sl.wait_on(compute_stream)
         return sl, launch(sl)
 
     try:
-        with profiling.slice_mark("bf_prefetch"):
-            batch.prefetch(*ranges[0], device)
+        submit(0)
         cur = publish(0)
         if len(ranges) > 1:
             submit(1)
@@ -5151,16 +5227,10 @@ def _run_dense_prefetch_pipelined(batch, ranges, device, launch,
                 done.synchronize()
                 _FEED_WAITS["sync_wait"] += time.perf_counter() - t_w
     finally:
-        # Only on an exception: release launches nothing will consume, then
-        # wait for an outstanding staging, exactly as `_run_dense_prefetch`.
+        # Only on an exception: release launches nothing will consume.
         for item in (cur, nxt):
             if item is not None:
                 _tp_discard_all_quietly(item[1])
-        if pending is not None:
-            try:
-                pending.result()
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("dense staging failed during unwind: %r", exc)
 
 
 def _mv_full_threshold(Q, thr_packed, qsel):
@@ -6166,10 +6236,7 @@ def _process_batch_group(
         and len(ranges) > 1
     )
     if use_dense_prefetch:
-        # Use the resolved step even for a short/filtered batch. This keeps one
-        # pinned allocation size class across files instead of accumulating a
-        # different cached pinned block for every survivor count.
-        batch.configure_transfer(step, dense_transfer_mode)
+        batch.configure_transfer(dense_transfer_mode)
 
         if pipeline:
             _run_dense_prefetch_pipelined(batch, ranges, device,
@@ -8081,6 +8148,9 @@ class _CorpusRead:
     # whose auto follows read-ahead)
     read_ahead: bool = False
     overlap_fetch: bool = False
+    # The `host_pool.DenseHostPool` native dense reads decode into, or None
+    # for a fresh array per file.
+    dense_pool: object = None
 
 
 def _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_col,
@@ -8152,10 +8222,27 @@ def _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_
             use_native_multivector, use_native_fetch, read_col_groups)
 
 def _read_corpus_file(rd: "_CorpusRead", gidx: int, f, downloads=None) -> list:
+    """Read and decode a corpus file for the filter-build stage (see
+    `_read_corpus_file_body`), releasing the file's pool buffer if that
+    fails: nothing has read it yet."""
+    held: dict = {}
+    try:
+        return _read_corpus_file_body(rd, gidx, f, downloads, held)
+    except BaseException:
+        if held.get("dense_buffer") is not None:
+            held.pop("dense_buffer").release()
+        raise
+
+
+def _read_corpus_file_body(rd: "_CorpusRead", gidx: int, f, downloads, held: dict) -> list:
     """Read and decode a corpus file for the filter-build stage.
 
     `table` holds only filter columns (None if no table is needed).
-    `arrs` holds decoded vectors by vector type.
+    `arrs` holds decoded vectors by vector type, and under "dense_buffer"
+    the `host_pool.HostBuffer` the dense vectors were decoded into (when
+    `rd.dense_pool` is set and the read was native). The caller owns that
+    buffer and releases it once nothing reads the vectors any more; if this
+    function raises, it has released it already.
     `downloads` (read-ahead's `FileDownloads`), if given, is raised once every
     download of the file has landed: the last of the reader's own reads gets
     `downloads.main` (a native read raises it as its last chunk lands, before
@@ -8196,6 +8283,12 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f, downloads=None) -> list:
     cols_job = None
     main = downloads.main if downloads is not None else None
 
+    def dense_dest(n_rows, dim, dtype):
+        # The pool buffer the native dense read decodes into, kept in `held`
+        # so a failure releases it.
+        buf = held["dense_buffer"] = rd.dense_pool.acquire(n_rows * dim * dtype.itemsize)
+        return buf.array((n_rows, dim), dtype)
+
     def start_cols(etag):
         nonlocal cols_job
         part = downloads.add() if downloads is not None else None
@@ -8220,12 +8313,19 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f, downloads=None) -> list:
             # (if any) fetched beside it.
             dense_last = not use_native_sparse and not use_native_mv and (
                 overlap_cols or not [c for c in read_cols if c != dense_col])
+            # The reader checks every decoded value is finite (as
+            # `check_finite` below does for a pyarrow-decoded file).
             got = cstore.read_dense_versioned(
                 f.read_path, dense_col, on_pinned=start_cols if overlap_cols else None,
-                landed=main if dense_last else None)
+                landed=main if dense_last else None,
+                dest=dense_dest if rd.dense_pool is not None else None,
+                finite_source=f"corpus file {f.key}")
             if got is not None:
                 native["dense"], native_etag = got
-            elif cols_job is not None:
+            elif held.get("dense_buffer") is not None:
+                # Fell back to pyarrow after taking a buffer: nothing read it.
+                held.pop("dense_buffer").release()
+            if got is None and cols_job is not None:
                 # The dense read fell back after the columns started: the
                 # fallback below reads every column again, so drop these
                 # first (never both in memory at once).
@@ -8344,11 +8444,16 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f, downloads=None) -> list:
     arrs: dict[str, object] = {}
     ts = time.perf_counter()
     if "dense" in vts_needed:
-        arrs["dense"] = (native.pop("dense") if "dense" in native
-                         else dense_to_2d(table[dense_col]))
-        # Same check on both read paths (native rust_fetch and
-        # pyarrow): a chunked np.isfinite over the decoded array.
-        check_finite(arrs["dense"], f"corpus file {f.key}", dense_col)
+        if "dense" in native:
+            # Checked finite by the reader as it decoded.
+            arrs["dense"] = native.pop("dense")
+        else:
+            arrs["dense"] = dense_to_2d(table[dense_col])
+            check_finite(arrs["dense"], f"corpus file {f.key}", dense_col)
+            if held.get("dense_buffer") is not None:
+                # The native vectors were dropped (the file changed between
+                # its reads and was read again with pyarrow).
+                held.pop("dense_buffer").release()
     if rt is not None:
         # Recorded only when the stage RAN
         if "dense" in vts_needed:
@@ -8443,6 +8548,9 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f, downloads=None) -> list:
                 if k.startswith("decode_parquet_")
             ) or "none",
         )
+    if held.get("dense_buffer") is not None:
+        # From here the caller owns it.
+        arrs["dense_buffer"] = held.pop("dense_buffer")
     return [gidx, f, table, arrs, ids, n_rows_file, t1 - t0]
 
 def _configure_rust_fetch(cfg, io_workers: int | None) -> None:
@@ -8517,6 +8625,11 @@ def read_corpus(cfg: BruteForceConfig, files: list[str] | None = None,
         use_native_sparse=use_native_sparse, use_native_multivector=use_native_multivector,
         corpus_date_fmts=normalize_date_fields(cfg.corpus.date_fields))
     _scan_read_ahead(rd, mine)
+    # The scan's reused decode buffers, never page-locked here (no GPU).
+    if "dense" in vts_needed and use_native_dense:
+        from nova_bf.host_pool import DenseHostPool
+
+        rd.dense_pool = DenseHostPool(_dense_pool_count(io_workers))
     return _read_corpus_iter(rd, mine, io_workers)
 
 
@@ -8569,8 +8682,12 @@ def _read_corpus_iter(rd: _CorpusRead, mine, io_workers: int):
                     return
                 try:
                     state = _read_corpus_file(rd, *item, downloads=dl)
+                    # The decoded vectors are discarded unread.
+                    buf = state[3].pop("dense_buffer", None)
+                    if buf is not None:
+                        buf.release()
                     sr.fq.put((state[0], state[1], state[5]))
-                    state = None
+                    state = buf = None
                 except Exception as exc:
                     sr.fq.put(exc)
                     return
@@ -8600,6 +8717,8 @@ def _read_corpus_iter(rd: _CorpusRead, mine, io_workers: int):
                 sr.fq.get(timeout=0.05)
             except Empty:
                 pass
+        if rd.dense_pool is not None:
+            rd.dense_pool.close()
 
 
 def configure_thread_pools(cfg, io_thread_count: int | None,
@@ -10188,7 +10307,19 @@ def run_compute(
         _precompile.prepare(cfg, device, pc_plan, plan_error=pc_error)
     setup_secs = time.perf_counter() - setup_t0
 
+    # The buffers natively decoded dense files land in, reused file after
+    # file and, when this scan ends normally, by the process's next scan (see
+    # `nova_bf.host_pool`); handed back or closed in the scan's `finally`.
+    # Fetched before the clock resumes, so replacing or trimming a pool kept
+    # from an earlier scan is not timed.
+    dense_pool = dense_pool_key = None
+    scan_ok = False
+    # The `per-file-extra` line's state; made in the scan's `try`, closed in
+    # its `finally`.
+    fstats = None
     try:
+        dense_pool, dense_pool_key = _dense_host_pool(
+            io_workers, device, "dense" in vts_needed and use_native_dense)
         # Timing hook (observe only): the scan's corpus readers start below.
         if hooks_started:
             hooks.resume()
@@ -10202,15 +10333,19 @@ def run_compute(
             rank_thread.start()
     except BaseException:
         # The scan's own `finally` below does this from here on.
-        _precompile.finish()
+        try:
+            _precompile.finish()
+        finally:
+            if dense_pool is not None:
+                _finish_dense_host_pool(dense_pool, dense_pool_key, False, device)
         raise
-    # The `per-file-extra` line's state; closed in the scan's `finally`.
-    from nova_bf import sparse_block_skip as _sbs_stats
-    fstats = file_stats.FileStats(
-        device, specs, rust_fetch_fetch_stats, rust_fetch_decode_stats,
-        {"file_skip": file_skip.counters, "block_skip": _sbs_stats.counters,
-         "mv_prune": mv_prune_counters, "feed": feed_wait_counters})
     try:
+        from nova_bf import sparse_block_skip as _sbs_stats
+        fstats = file_stats.FileStats(
+            device, specs, rust_fetch_fetch_stats, rust_fetch_decode_stats,
+            {"file_skip": file_skip.counters, "block_skip": _sbs_stats.counters,
+             "mv_prune": mv_prune_counters, "feed": feed_wait_counters,
+             "host_pool": dense_pool.counters_snapshot if dense_pool is not None else dict})
         _start_threshold_exchange()
         # The files to read, the `2 * io_workers` window of files in flight (read
         # start through consume, including files waiting for or in the
@@ -10226,7 +10361,8 @@ def run_compute(
             use_native_sparse=use_native_sparse, use_native_multivector=use_native_multivector,
             corpus_date_fmts=corpus_date_fmts, need_sparse_norms=need_sparse_norms,
             sparse_q_nonneg=sparse_q_nonneg, sparse_q_min_pos=sparse_q_min_pos,
-            query_vocab=query_vocab, query_vocab_lut=query_vocab_lut)
+            query_vocab=query_vocab, query_vocab_lut=query_vocab_lut,
+            dense_pool=dense_pool)
         _scan_read_ahead(rd, mine)
 
         # Separate reading and filtering so downloads continue during filter
@@ -10370,7 +10506,8 @@ def run_compute(
             raw_stats: dict[str, tuple[int, int]] = {}
             batch_orig_rows: dict[str, np.ndarray | None] = {}
             if "dense" in vts_needed:
-                b = DenseCorpusBatch(arrs["dense"])
+                # Compacted in place, in its pool buffer when it has one.
+                b = DenseCorpusBatch(arrs["dense"], arrs.pop("dense_buffer", None))
                 # Report float32-equivalent bytes because scoring always uses float32.
                 raw_stats["dense"] = (
                     b.n_rows, int(b.arr.shape[0]) * int(b.arr.shape[1]) * 4,
@@ -10767,6 +10904,20 @@ def run_compute(
                             g.release()
                             g = cp = None
 
+                # This file's dense rows are done with: a coalesced batch still
+                # waiting for later files takes a copy of its own, and the pool
+                # buffer goes back, to be reused once every GPU copy recorded
+                # on it has run.
+                file_buf = getattr(batches.get("dense"), "buffer", None)
+                if file_buf is not None:
+                    if "dense" in coalesce_buf:
+                        coalesce_buf["dense"] = [
+                            (e[0], e[1].detached(), *e[2:]) if e[1].buffer is file_buf else e
+                            for e in coalesce_buf["dense"]
+                        ]
+                    file_buf.release()
+                    file_buf = None
+
                 # This file's slices are all enqueued: return its lazy masks'
                 # resident `parts` buffers to the pool and drop their index
                 # tensors now, before the next file's masks take buffers,
@@ -10900,34 +11051,43 @@ def run_compute(
                 tail_gpu, profiling.PROFILE_FILES, *prof_window,
                 ", ".join(sorted(coalesce_eligible_vts)) or "none",
             )
+        scan_ok = True
     finally:
-        fstats.close()
-        # Stop counting kernel builds and restore Triton's hooks, on every exit.
-        _precompile.finish()
-        if thr_exchange is not None:
-            # No final publish from a failed scan; just stop the threads.
-            thr_exchange.close(final=False)
-        # A scan failure must not make the daemon coordinator fetch the rest
-        # of this rank's ids. Active reads are not interruptible, but queued
-        # reads are cancelled and no failure path joins the coordinator.
-        with id_rank_lock:
-            id_rank_cancel.set()
-            rank_pool = id_rank.get("pool")
-        if rank_pool is not None:
-            rank_pool.shutdown(wait=False, cancel_futures=True)
-        # No more filter work can be submitted after this point.
+        # The dense host pool is handled last and on every exit, even when
+        # an earlier cleanup step raises, so its page-locked buffers are
+        # always either kept for the next scan or closed.
         try:
-            filter_pool.shutdown()
-        finally:
-            # Release run-local two-pass device caches, including on failure.
+            if fstats is not None:
+                fstats.close()
+            # Stop counting kernel builds and restore Triton's hooks, on every exit.
+            _precompile.finish()
+            if thr_exchange is not None:
+                # No final publish from a failed scan; just stop the threads.
+                thr_exchange.close(final=False)
+            # A scan failure must not make the daemon coordinator fetch the rest
+            # of this rank's ids. Active reads are not interruptible, but queued
+            # reads are cancelled and no failure path joins the coordinator.
+            with id_rank_lock:
+                id_rank_cancel.set()
+                rank_pool = id_rank.get("pool")
+            if rank_pool is not None:
+                rank_pool.shutdown(wait=False, cancel_futures=True)
+            # No more filter work can be submitted after this point.
             try:
-                twopass.release()
+                filter_pool.shutdown()
             finally:
-                # Join the run-scoped dense staging helper on every exit path.
+                # Release run-local two-pass device caches, including on failure.
                 try:
-                    _close_dense_staging()
+                    twopass.release()
                 finally:
                     _close_resident_pools()
+        except BaseException:
+            # A failed cleanup counts as a failed scan: the pool is closed.
+            scan_ok = False
+            raise
+        finally:
+            if dense_pool is not None:
+                _finish_dense_host_pool(dense_pool, dense_pool_key, scan_ok, device)
 
     # NOVA_BF_STRICT_NO_COMPILE: a compile in the scan's last file ends the run.
     _precompile.check()
@@ -11439,13 +11599,17 @@ def run_compute(
         "multivector_budget_elements": mv_budget_elements,
         "multivector_derived_docs_per_slice": mv_docs_per_slice,
         "multivector_derived_queries_per_tile": mv_queries_per_tile,
-        # Dense H2D policy and actual use: 0 is pageable, 2 uses pinned memory
-        # with one-slice copy-stream overlap. `prefetch_inline` records
-        # NOVA_BF_PREFETCH_INLINE: mode-2 staging on the GPU-feeding thread
-        # (true) or on its helper thread (false, the default). Like `mode`, it
-        # is the resolved POLICY. It only had an effect if the pinned path ran,
-        # i.e. `pinned_slices > 0`. A CPU or pageable run records it unused.
+        # Dense H2D policy and actual use: 0 is pageable, 2 page-locks the
+        # host buffer pool and copies slices from it on the copy stream, one
+        # slice ahead. `mode` is the resolved POLICY: `pinned_slices` counts
+        # slices actually copied from page-locked memory (0 on a CPU or
+        # pageable run), `copy_stream_slices` those copied one ahead.
         "dense_transfer": dense_transfer_usage(),
+        # The host buffers native dense reads decoded into (`nova_bf.host_pool`):
+        # buffers allowed and created, page-locked or not, bytes held at the
+        # end, and created/grown/reused counts and reader wait seconds. Empty
+        # when no dense file was read natively.
+        "dense_host_pool": dict(_DENSE_POOL_USAGE),
         # RESOLVED pass-one pipelining (NOVA_BF_PIPELINE_PASS_ONE over the
         # config); `kernels.twopass.pipeline_*` says what it actually did.
         "pipeline_pass_one": twopass.pipeline_pass_one(),
@@ -11552,4 +11716,7 @@ def run_compute(
         "output_files": [e["output_file"] for e in manifest_searches],
     })
     run_manifest.write(out, run_manifest.manifest_name(cfg, "compute", job_rank, num_jobs), doc)
+    # After `done` and the manifest: readies the kept dense host pool for the
+    # process's next scan without touching any timed section.
+    _prepare_idle_dense_host_pool()
     return results

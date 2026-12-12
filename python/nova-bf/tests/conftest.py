@@ -185,6 +185,19 @@ def _tf32_flag_is_restored():
 
 
 @pytest.fixture(autouse=True)
+def _no_dense_host_pool_carried_between_tests():
+    """Close the process's idle dense host pool after every test, so no test
+    inherits another's buffers (or its page-locked memory). Only when
+    `nova_bf.compute` was imported: this never imports it."""
+    yield
+    import sys
+
+    compute = sys.modules.get("nova_bf.compute")
+    if compute is not None:
+        compute.close_dense_host_pool()
+
+
+@pytest.fixture(autouse=True)
 def _merge_env_is_hermetic(monkeypatch):
     """No test inherits the operator's run-rescue overrides.
 

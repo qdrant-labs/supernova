@@ -196,7 +196,7 @@ def test_scan_failure_before_id_coordinator_starts(ds, tmp_path, monkeypatch):
 
 def test_single_node_manifest_describes_the_run(ds, tmp_path, monkeypatch, caplog):
     monkeypatch.delenv("NOVA_BF_PINNED", raising=False)
-    monkeypatch.delenv("NOVA_BF_PREFETCH_INLINE", raising=False)
+    monkeypatch.delenv("NOVA_BF_HOST_POOL_POISON", raising=False)
     out = tmp_path / "single"
     out.mkdir()
     cfg = _cfg(ds, out)
@@ -215,8 +215,12 @@ def test_single_node_manifest_describes_the_run(ds, tmp_path, monkeypatch, caplo
         "mode": 2,
         "pinned_slices": 0,
         "copy_stream_slices": 0,
-        "prefetch_inline": False,
     }
+    # Two files through a CPU run's pageable pool (2 x io_workers + 1 allowed).
+    pool = doc["params"]["dense_host_pool"]
+    assert pool["buffers_max"] == 5 and pool["pinned"] is False and pool["poison"] is False
+    assert 1 <= pool["buffers"] <= 2 and pool["created"] == pool["buffers"]
+    assert pool["created"] + pool["reused"] == 2 and pool["grown"] == 0
     assert doc["sharding"] == {
         "num_jobs": None, "job_rank": None,
         "corpus_files_total": 2, "corpus_files_this_worker": 2,

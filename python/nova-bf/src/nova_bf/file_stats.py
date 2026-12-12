@@ -2,8 +2,9 @@
 
 Reports:
 - GPU-feeding thread activity: CPU time, scheduling delays, preemptions,
-  voluntary waits, page faults, and time spent waiting on the GPU or
-  staging helper and copying staged data.
+  voluntary waits, page faults, and time spent waiting on the GPU.
+- The dense host pool: reader seconds waiting for a buffer, buffers
+  created, grown and reused.
 - Reader backlog.
 - Row counts before and after filtering, and surviving queries.
 - Download, pruning, garbage collection, host memory, and GPU allocator counters.

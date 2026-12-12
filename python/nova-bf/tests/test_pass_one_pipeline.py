@@ -879,13 +879,11 @@ def test_the_drivers_issue_a_of_the_next_slice_before_b(monkeypatch):
                      ("T", 8), ("A", 8), ("B", 4), ("B", 8)]
 
 
-@pytest.mark.parametrize("inline", ["1", "0"])
-def test_the_prefetch_driver_order_and_device_backlog(monkeypatch, inline):
-    """The CUDA ring driver against a fake GPU that only progresses when the
-    host waits: A(N+1) precedes B(N), staging keeps one in flight, and the
+def test_the_prefetch_driver_order_and_device_backlog(monkeypatch):
+    """The CUDA prefetch driver against a fake GPU that only progresses when
+    the host waits: A(N+1) precedes B(N), one copy is enqueued ahead, and the
     device backlog is bounded at FOUR corpus slices (two scored, one with its
     pass one queued, one prefetched) -- one deeper than unpipelined."""
-    monkeypatch.setenv("NOVA_BF_PREFETCH_INLINE", inline)
     calls = []
     submitted = completed = allocated = peak = 0
     stream = object()
@@ -909,18 +907,11 @@ def test_the_prefetch_driver_order_and_device_backlog(monkeypatch, inline):
 
     class Batch:
         def prefetch(self, r0, r1, device):
-            self.stage_prefetch(self.prepare_prefetch(r0, r1, device))
-
-        def prepare_prefetch(self, r0, r1, device):
             nonlocal allocated, peak
             allocated += 1
             peak = max(peak, allocated - completed)
             assert allocated - completed <= 4, "unbounded device backlog"
             calls.append(("P", r0))
-            return r0
-
-        def stage_prefetch(self, plan):
-            pass
 
         def transfer(self, r0, r1, device):
             calls.append(("T", r0))
@@ -937,23 +928,20 @@ def test_the_prefetch_driver_order_and_device_backlog(monkeypatch, inline):
 
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
     monkeypatch.setattr(torch.cuda, "Event", Event)
-    try:
+    compute._run_dense_prefetch_pipelined(
+        Batch(), [(0, 1), (1, 2), (2, 3)], "cuda", launch, process)
+    assert calls == [
+        ("P", 0), ("T", 0), ("W", 0), ("A", 0), ("P", 1),
+        ("T", 1), ("W", 1), ("A", 1), ("P", 2), ("B", 0),
+        ("T", 2), ("W", 2), ("A", 2), ("B", 1),
+        ("B", 2),
+    ], calls
+    for count in (64, 1, 2, 9):
         compute._run_dense_prefetch_pipelined(
-            Batch(), [(0, 1), (1, 2), (2, 3)], "cuda", launch, process)
-        assert calls == [
-            ("P", 0), ("T", 0), ("W", 0), ("A", 0), ("P", 1),
-            ("T", 1), ("W", 1), ("A", 1), ("P", 2), ("B", 0),
-            ("T", 2), ("W", 2), ("A", 2), ("B", 1),
-            ("B", 2),
-        ], calls
-        for count in (64, 1, 2, 9):
-            compute._run_dense_prefetch_pipelined(
-                Batch(), [(i, i + 1) for i in range(count)], "cuda",
-                launch, process)
-            assert submitted == completed == allocated
-        assert peak == 4
-    finally:
-        compute._close_dense_staging()
+            Batch(), [(i, i + 1) for i in range(count)], "cuda",
+            launch, process)
+        assert submitted == completed == allocated
+    assert peak == 4
 
 
 # --- 4. config, env and manifest ------------------------------------------------

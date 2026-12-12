@@ -232,23 +232,24 @@ TRANSFER = [("2", "0"), ("2", "1"), ("0", "0")]
 
 @needs_cuda
 @pytest.mark.parametrize("name", ["f16", "many", "mixed"])
-@pytest.mark.parametrize("pinned,inline", TRANSFER, ids=["overlapped", "inline", "pageable"])
-def test_dense_transfer_modes_match_the_oracle(pinned, inline, name, dense_ds, monkeypatch):
-    """`NOVA_BF_PINNED` 2 (pinned staging ring + copy stream, prefetching the
-    next slice) / 0 (pageable), and `NOVA_BF_PREFETCH_INLINE`. float16 files
-    stay float16 across PCIe and widen on the device; the mixed corpus puts
-    float16/float32/float64 batches through the SAME pinned size class.
-    Catches: a prefetched slice consumed for the wrong (r0, r1) (`_prefetched`
-    key mix-up), the staging buffer reused before its copy finished, a
-    float16 slice widened from the wrong half of a staging buffer."""
+@pytest.mark.parametrize("pinned,poison", TRANSFER, ids=["overlapped", "poisoned", "pageable"])
+def test_dense_transfer_modes_match_the_oracle(pinned, poison, name, dense_ds, monkeypatch):
+    """`NOVA_BF_PINNED` 2 (page-locked host pool, slices copied from it on the
+    copy stream, prefetching the next slice) / 0 (pageable pool), the first
+    also with `NOVA_BF_HOST_POOL_POISON` (a buffer filled with NaN the moment
+    it is reusable). float16 files stay float16 across PCIe and widen on the
+    device; the mixed corpus puts float16/float32/float64 files through the
+    same pool. Catches: a prefetched slice consumed for the wrong (r0, r1)
+    (`_prefetched` key mix-up), a pool buffer reused before its copies
+    finished, a float16 slice widened from the wrong rows."""
     import nova_bf.compute as compute_mod
 
     monkeypatch.setenv("NOVA_BF_PINNED", pinned)
-    monkeypatch.setenv("NOVA_BF_PREFETCH_INLINE", inline)
+    monkeypatch.setenv("NOVA_BF_HOST_POOL_POISON", poison)
     ds = dense_ds[name]
     specs = [layouts.spec(f"d_{m}", metric=m, k=7) for m in ("dot", "cosine", "euclidean")]
-    with reach.LineRecorder(f"dense_transfer[{name},{pinned},{inline}]") as rec:
-        hits = layouts.run(ds, specs, tag=f"gpu_xfer_{name}_{pinned}_{inline}",
+    with reach.LineRecorder(f"dense_transfer[{name},{pinned},{poison}]") as rec:
+        hits = layouts.run(ds, specs, tag=f"gpu_xfer_{name}_{pinned}_{poison}",
                            device=DEV, params={"dense_batch_size": 8, "two_pass": "off"})
     usage = compute_mod.dense_transfer_usage()
     if pinned == "2":
@@ -257,8 +258,7 @@ def test_dense_transfer_modes_match_the_oracle(pinned, inline, name, dense_ds, m
                     "the overlapped prefetch loop did not run")
     else:
         assert usage["pinned_slices"] == 0, usage
-    assert usage["prefetch_inline"] == (inline == "1"), usage
-    _dense_vs_naive(ds, hits, f"[cuda] transfer {name} PINNED={pinned} INLINE={inline}", 7)
+    _dense_vs_naive(ds, hits, f"[cuda] transfer {name} PINNED={pinned} POISON={poison}", 7)
 
 
 @pytest.fixture

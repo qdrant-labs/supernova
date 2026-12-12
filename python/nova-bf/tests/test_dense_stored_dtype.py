@@ -101,10 +101,11 @@ def test_compact_preserves_the_stored_dtype(np_type):
     a = np.ascontiguousarray(
         np.random.default_rng(4).standard_normal((10, 3)).astype(np_type))
     keep = np.array([1, 0, 1, 1, 0, 0, 1, 0, 0, 1], dtype=bool)
+    want = a[keep].copy()  # compaction is in place: take the rows first
     b, orig = C.DenseCorpusBatch(a).compact(keep)
     assert b.arr.dtype == np_type
     np.testing.assert_array_equal(orig, np.flatnonzero(keep))
-    np.testing.assert_array_equal(b.arr, a[keep])
+    np.testing.assert_array_equal(b.arr, want)
 
 
 @pytest.mark.parametrize("np_type", [np.float16, np.float32])

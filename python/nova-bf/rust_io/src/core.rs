@@ -935,6 +935,11 @@ pub struct DecodeStats {
     /// column chunk's page groups decode on several threads).
     pub(crate) page_decodes_running: AtomicU64,
     pub peak_page_decodes: AtomicU64,
+    /// Dense finite check (`read_dense(.., check_finite=true)`)
+    pub finite_pages_scanned: AtomicU64,
+    pub finite_values_scanned: AtomicU64,
+    pub finite_dict_pages_skipped: AtomicU64,
+    pub finite_dicts_nonfinite: AtomicU64,
 }
 
 impl DecodeStats {
@@ -958,6 +963,10 @@ impl DecodeStats {
             ("mv_pages", g(&self.mv_pages)),
             ("mv_pages_general", g(&self.mv_pages_general)),
             ("peak_page_decodes", g(&self.peak_page_decodes)),
+            ("finite_pages_scanned", g(&self.finite_pages_scanned)),
+            ("finite_values_scanned", g(&self.finite_values_scanned)),
+            ("finite_dict_pages_skipped", g(&self.finite_dict_pages_skipped)),
+            ("finite_dicts_nonfinite", g(&self.finite_dicts_nonfinite)),
         ]
     }
 }

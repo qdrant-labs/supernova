@@ -342,6 +342,11 @@ def test_one_extra_line_per_file(tmp_path, caplog, monkeypatch, thresholds):
         if thresholds:
             name, triple = fields["thr"].split(":", 1)
             assert name == "dense_cosine" and int(triple.split("/")[2]) > 0
+    # The dense host pool's counters: by the first file, readers created
+    # buffers (one per file read so far, at most 2 x io_workers + 1).
+    first = dict(f.split("=", 1) for f in EXTRA.search(msgs[extra[0]])["rest"].split())
+    pool = dict(kv.split(":") for kv in first["host_pool"].split(","))
+    assert 1 <= int(pool["created"]) <= 5, msgs[extra[0]]
     import gc
     from nova_bf.file_stats import GcPauses
     assert not any(isinstance(cb, GcPauses) for cb in gc.callbacks), "GC hook left installed"

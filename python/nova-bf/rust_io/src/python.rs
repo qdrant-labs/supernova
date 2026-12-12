@@ -35,8 +35,16 @@ create_exception!(
     "The file decodes but its data is refused (e.g. a sparse row whose indices and values differ in length), or the output buffers do not fit it."
 );
 
+create_exception!(
+    rust_fetch,
+    NonFiniteValues,
+    PyValueError,
+    "A read asked to check that every decoded value is finite (`check_finite=True`) found a NaN or inf. The destination holds the whole decoded file."
+);
+
 fn dense_to_py(e: DenseError) -> PyErr {
     match e {
+        DenseError::NonFinite(m) => NonFiniteValues::new_err(m),
         DenseError::Unsupported(m) => UnsupportedLayout::new_err(m),
         DenseError::Corrupt(m) => CorruptParquet::new_err(m),
         DenseError::Invalid(m) => InvalidData::new_err(m),
@@ -603,7 +611,10 @@ impl Client {
     /// decode_backlog_bytes). Returns bytes written. On any error dest
     /// contents are unspecified.
     /// `landed`: a `Landed` raised once every chunk has downloaded.
-    #[pyo3(signature = (plan, dest, chunks_in_flight=8, landed=None))]
+    /// `check_finite`: also check, as the chunks decode, that every value of
+    /// the file is finite; a NaN/inf raises NonFiniteValues (naming the first
+    /// such row) after the whole file has decoded into dest. Off by default.
+    #[pyo3(signature = (plan, dest, chunks_in_flight=8, landed=None, check_finite=false))]
     fn read_dense_into(
         &self,
         py: Python<'_>,
@@ -611,13 +622,18 @@ impl Client {
         dest: &Bound<'_, PyAny>,
         chunks_in_flight: usize,
         landed: Option<&Landed>,
+        check_finite: bool,
     ) -> PyResult<u64> {
         self.check_pid()?;
         let (buf, d) = writable_dest(dest)?;
         let (f, p) = (self.f.clone(), plan.p.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let landed = landed.map(|l| l.l.clone());
-        let r = self.wait(py, stop.clone(), dense::read_dense(f, p, d, chunks_in_flight, stop, landed));
+        let r = self.wait(
+            py,
+            stop.clone(),
+            dense::read_dense(f, p, d, chunks_in_flight, check_finite, stop, landed),
+        );
         drop(buf);
         r?.map_err(dense_to_py)
     }
@@ -1264,6 +1280,7 @@ fn _rust_fetch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Landed>()?;
     m.add("UnsupportedLayout", m.py().get_type::<UnsupportedLayout>())?;
     m.add("CorruptParquet", m.py().get_type::<CorruptParquet>())?;
+    m.add("NonFiniteValues", m.py().get_type::<NonFiniteValues>())?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     // True only in test builds with the `pool-poison` feature, so a test run
     // can report which build it exercised.

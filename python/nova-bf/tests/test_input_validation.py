@@ -331,6 +331,38 @@ def test_dense_corpus_nonfinite_names_file_rows_and_count(tmp_path, rust_fetch, 
     assert NONFINITE in msg and "Qdrant" not in msg
 
 
+def test_stale_rust_fetch_without_finite_check_falls_back_and_still_checks(
+        tmp_path, monkeypatch, caplog):
+    """A rust_fetch built before the reader learnt to check values (no
+    `NonFiniteValues`): the dense read falls back to pyarrow with a rebuild
+    hint, and the Python finite check still fails the run -- no TypeError,
+    no AttributeError, never a skipped check."""
+    import sys
+    import types
+
+    from nova_bf import io as io_mod
+
+    real = pytest.importorskip("rust_fetch")
+    fake = types.ModuleType("rust_fetch")
+    fake.__dict__.update({k: v for k, v in vars(real).items() if k != "NonFiniteValues"})
+    assert not hasattr(fake, "NonFiniteValues")
+    monkeypatch.setitem(sys.modules, "rust_fetch", fake)
+    monkeypatch.setitem(io_mod._NATIVE, "warned", set())
+    caplog.set_level("INFO", logger="nova_bf")
+    (tmp_path / "c").mkdir()
+    v = _dense_rows(6, 1)
+    v[4, 2] = float("nan")
+    pq.write_table(pa.table({"dense_embedding": pa.array(v.tolist(), DENSE),
+                             "id": pa.array([f"b-{i}" for i in range(6)])}),
+                   str(tmp_path / "c" / "b.parquet"))
+    _queries(tmp_path / "q.parquet")
+    with pytest.raises(RuntimeError) as e:
+        run_compute(_cfg(tmp_path, rust_fetch=True))
+    assert "Rebuild python/nova-bf/rust_io (`make bf`)" in caplog.text
+    msg = str(e.value)
+    assert "b.parquet" in msg and "rows 4;" in msg and NONFINITE in msg
+
+
 def test_float64_overflow_to_inf_is_caught(tmp_path):
     """A float64 value too large for float32 decodes to inf -- also caught."""
     (tmp_path / "c").mkdir()

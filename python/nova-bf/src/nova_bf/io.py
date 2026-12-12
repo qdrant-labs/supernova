@@ -1039,7 +1039,7 @@ class Store:
             _native_exit()
 
     def read_dense_versioned(self, read_path: str, column: str, on_pinned=None,
-                             landed=None):
+                             landed=None, dest=None, finite_source: str | None = None):
         """Read a dense column as a contiguous array using the native reader.
 
             Returns (array, ETag), or None to fall back to PyArrow.
@@ -1051,6 +1051,16 @@ class Store:
 
             `landed` is raised once all column chunks have downloaded,
             allowing read-ahead before decoding completes.
+
+            `dest(n_rows, dim, dtype)`, if given, returns the C-contiguous
+            array to decode into (e.g. a view of a reused buffer); else a new
+            one is allocated. It is called at most once, once the layout is
+            known to be native-readable.
+
+            `finite_source` (e.g. "corpus file X"), if given, has the reader
+            check that every decoded value is finite as it decodes; a NaN/inf
+            raises the same ValueError as `check_finite(arr, finite_source,
+            column)`. Without it nothing is checked.
         """
         if self._native_failed:
             return None
@@ -1064,6 +1074,14 @@ class Store:
         if client is None:
             return None
         import rust_fetch
+        if finite_source is not None and not hasattr(rust_fetch, "NonFiniteValues"):
+            # An older rust_fetch build that cannot check values as it decodes.
+            # The pyarrow read is followed by the Python finite check, so the
+            # check is never skipped.
+            _warn_once("dense-finite-unsupported", "the installed rust_fetch cannot "
+                       "check dense values for NaN/inf as it decodes; reading dense "
+                       "columns with pyarrow. Rebuild python/nova-bf/rust_io (`make bf`)")
+            return None
 
         url = f"s3://{read_path}" if self.is_s3 else read_path
 
@@ -1075,13 +1093,20 @@ class Store:
         if not _native_enter():
             return None  # Interpreter shutting down.
         try:
-            return self._read_dense_native(client, rust_fetch, read_path, url, column,
-                                           on_pinned, landed)
+            got = self._read_dense_native(client, rust_fetch, read_path, url, column,
+                                          on_pinned, landed, dest, finite_source)
         finally:
             _native_exit()
+        if got is not None and len(got) == 3:
+            # The reader found a NaN/inf; the array holds the whole file, so
+            # the usual check names every bad row.
+            arr, _etag, err = got
+            check_finite(arr, finite_source, column)
+            raise ValueError(f"{finite_source}: {err}")
+        return got
 
     def _read_dense_native(self, client, rust_fetch, read_path, url, column, on_pinned=None,
-                           landed=None):
+                           landed=None, dest=None, finite_source=None):
         try:
             # Recheck object size and validate PyArrow schema compatibility.
             plan = client.dense_plan(url, column, None)
@@ -1114,11 +1139,20 @@ class Store:
             cap = _staging_cap_bytes(plan.max_chunk_bytes, plan.num_row_groups, in_flight)
             if cap is not None:
                 client.raise_staging_pool_bytes(cap)
-            out = np.empty((plan.n_rows, plan.dim), dtype=plan.dtype)
+            shape, dtype = (plan.n_rows, plan.dim), np.dtype(plan.dtype)
+            out = np.empty(shape, dtype=dtype) if dest is None else dest(*shape, dtype)
+            if out.shape != shape or out.dtype != dtype or not out.flags.c_contiguous:
+                raise RuntimeError(f"dense read destination must be C-contiguous {dtype} "
+                                   f"{shape}, got {out.dtype} {out.shape}")
             if on_pinned is not None:
                 on_pinned(plan.etag)
             kw = {"landed": native_landed(landed)} if native_landed(landed) is not None else {}
-            client.read_dense_into(plan, out.reshape(-1).view(np.uint8), in_flight, **kw)
+            if finite_source is not None:
+                kw["check_finite"] = True
+            try:
+                client.read_dense_into(plan, out.reshape(-1).view(np.uint8), in_flight, **kw)
+            except rust_fetch.NonFiniteValues as e:
+                return out, plan.etag, str(e).replace(url, "").lstrip(": ")
             return out, plan.etag
 
         except (ValueError, MemoryError, rust_fetch.CorruptParquet) as e:
