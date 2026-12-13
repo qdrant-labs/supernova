@@ -100,6 +100,27 @@ bash env/paper_run.sh --run-dir ~/res/pruning_env_mv -- \
 
 Run these as separate jobs when using temporary AWS credentials to avoid credential expiration.
 
+### Sparse at 100,000 queries
+
+At 10,000 queries the sparse scan is limited by S3 bandwidth, so block skip cannot shorten it. Scaling the queries makes scoring the bottleneck and shows what block skip saves. The 100,000 queries are the 10,000 sparse queries repeated 10 times with new ids (copy `r`'s `query_id` is the original + `r` × 1,000,000,000), so every copy of a query has the same top-k. It is a scaling experiment, not a benchmark of 100,000 distinct queries.
+
+Write the queries file from the full FineWeb queries file, into the stage's `data/`:
+
+```bash
+python bench/prep/prep_queries_fineweb_sparse_100k.py \
+    data/ms_marco_shared_queries_fp32.parquet data/ms_marco_sparse_100k_queries.parquet
+```
+
+Then run the sparse pair on it:
+
+```bash
+bash env/paper_run.sh --run-dir ~/res/pruning_env_sparse100k -- \
+    python experiments/ablation/pruning/run_ablation.py \
+    --modalities sparse --sparse-100k
+```
+
+`--sparse-100k` uses `data/ms_marco_sparse_100k_queries.parquet` (or `--queries PATH`), checks it holds exactly 100,000 `dense_sparse` rows, doubles the sparse runs' time limits, and names the run directory `novabf_pruning_ablation_sparse100k_<stamp>`. The configs are the same `sparse_on.yaml` / `sparse_off.yaml`. Expect each pass to spend several minutes after the scan writing 100,000 queries' results; that write is outside the timed search.
+
 ### Useful options
 
 | Option | Description |
@@ -111,6 +132,7 @@ Run these as separate jobs when using temporary AWS credentials to avoid credent
 | `--warmup-round-files 0` | Disable pre-round warmups. |
 | `--timeout S` | Override per-run time limits (0 = unlimited). |
 | `--queries PATH` | FineWeb queries file. |
+| `--sparse-100k` | Sparse only: run on the 100,000-query file (see above). |
 | `--mv-queries PATH` | PubMed-MV queries file. |
 | `--dry-run` | Validate configurations without executing. |
 

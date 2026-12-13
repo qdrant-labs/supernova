@@ -53,6 +53,10 @@ FW_QUERIES = os.path.join(CB, "data", "ms_marco_shared_queries_fp32.parquet")
 FW_QUERY_SETS = {"dense_sparse": 10000, "dense_only": 90000, "filtered_text": 5000,
                  "structured": 5000}
 FW_QUERY_COLUMNS = ("query_id", "query_set", "dense_embedding", "sparse_embedding")
+# --sparse-100k: the 10,000 sparse queries repeated 10 times (new ids), as
+# bench/prep/prep_queries_fineweb_sparse_100k.py writes them. Sparse only.
+FW_SPARSE_100K_QUERIES = os.path.join(CB, "data", "ms_marco_sparse_100k_queries.parquet")
+FW_SPARSE_100K_SETS = {"dense_sparse": 100000}
 MV_QUERIES = "~/data/queries_pubmed_mv.parquet"
 MV_COLUMN = "bge_m3_multivector_embedding"
 MV_QUERY_ROWS = {None: 10000}
@@ -92,6 +96,9 @@ CONFIG_INFO = {MODALITIES[m][v]: (m, v) for m in MODALITIES for v in ("on", "off
 TIMEOUT_S = {"dense_on": 3000, "dense_off": 4800, "sparse_on": 900, "sparse_off": 1000,
              "mv_on": 4500, "mv_off": 11400}
 WARMUP_TIMEOUT_S = 1800
+# --sparse-100k: ten times the queries, so more scoring and a much larger result write after
+# each pass (the in-process warmup writes its results too)
+SPARSE_100K_TIMEOUT_SCALE = 3
 
 # Environment variables that would change a mechanism's state behind the configs' back (or
 # turn off the selection kernel's threshold skip, which stays on in every variant). The driver
@@ -168,11 +175,12 @@ def validate_configs(cfg_dir: str, cenvs: dict, modalities: list[str]) -> list[s
     return problems
 
 
-def check_queries(mods: list[str], fw_queries: str, mv_queries: str, want_counts: bool) -> list[str]:
+def check_queries(mods: list[str], fw_queries: str, mv_queries: str, want_counts: bool,
+                  fw_sets: dict = FW_QUERY_SETS) -> list[str]:
     problems = []
     if any(MODALITIES[m]["family"] == "fineweb" for m in mods):
         problems += check_parquet(fw_queries, FW_QUERY_COLUMNS, "query_set",
-                                  FW_QUERY_SETS if want_counts else None,
+                                  fw_sets if want_counts else None,
                                   "the filtered stage's copy drops sparse_embedding; the sparse "
                                   "runs need the full file")
     if "mv" in mods:
@@ -367,7 +375,8 @@ def plan(a, cfg_dir: str, run_dir: str, cenvs: dict, write: str) -> list[dict]:
                 "clock", "--clock-json", os.path.join(run_dir, "legs", f"{tag}.clock.json"),
                 "--boundary"]
         limit = a.timeout if a.timeout is not None else (
-            WARMUP_TIMEOUT_S if kind == "warmup" else TIMEOUT_S[cfg])
+            WARMUP_TIMEOUT_S if kind == "warmup"
+            else TIMEOUT_S[cfg] * (SPARSE_100K_TIMEOUT_SCALE if a.sparse_100k else 1))
         runs.append({"tag": tag, "config": cfg, "modality": mod, "variant": variant,
                      "kind": kind, "round": rnd, "argv": argv, "out": out,
                      "env_add": run_env(a, cenvs[mod], out, max_files,
@@ -423,7 +432,12 @@ def main(argv=None) -> int:
     ap.add_argument("--part-mib", type=int, default=16, help="ranged GET size")
     ap.add_argument("--threads", type=int, default=32, help="OMP_NUM_THREADS")
     ap.add_argument("--device", default="cuda", help="NOVA_BF_DEVICE (cpu for a local check)")
-    ap.add_argument("--queries", default=FW_QUERIES, help="the FineWeb (MS MARCO) queries file")
+    ap.add_argument("--queries", default=None,
+                    help="the FineWeb (MS MARCO) queries file (default: the shared file, or the "
+                         "100k file with --sparse-100k)")
+    ap.add_argument("--sparse-100k", action="store_true",
+                    help="sparse only: run the sparse pair on the 10,000 sparse queries repeated "
+                         "10 times (bench/prep/prep_queries_fineweb_sparse_100k.py)")
     ap.add_argument("--mv-queries", default=MV_QUERIES, help="the PubMed MaxSim queries file")
     ap.add_argument("--corpus", default=None, help="FineWeb corpus URL (default: ${READ}/)")
     ap.add_argument("--mv-corpus", default=None,
@@ -445,6 +459,10 @@ def main(argv=None) -> int:
                     help="time limit of every run in seconds, overriding the per-config "
                          "defaults (0: none)")
     a = ap.parse_args(argv)
+    if a.sparse_100k and a.modalities != ["sparse"]:
+        ap.error("--sparse-100k runs the sparse modality only: pass --modalities sparse")
+    if a.queries is None:
+        a.queries = FW_SPARSE_100K_QUERIES if a.sparse_100k else FW_QUERIES
     a.configs = [c for c in CONFIGS if CONFIG_INFO[c][0] in a.modalities]
     require_engaged = not a.no_require_engaged and a.device.startswith("cuda")
 
@@ -473,11 +491,13 @@ def main(argv=None) -> int:
                            io_workers(m)) for m in MODALITIES}
 
     problems = validate_configs(CONFIGS_DIR, cenvs, a.modalities)
-    problems += check_queries(a.modalities, queries, mv_queries, not a.any_query_counts)
+    problems += check_queries(a.modalities, queries, mv_queries, not a.any_query_counts,
+                              FW_SPARSE_100K_SETS if a.sparse_100k else FW_QUERY_SETS)
     if not os.path.isfile(ADAPTER):
         problems.append(f"bench's nova-bf runner {ADAPTER} not found")
     stamp = utc_stamp()
-    run_dir = os.path.join(os.path.expanduser(a.res_root), f"{PREFIX}{stamp}")
+    run_dir = os.path.join(os.path.expanduser(a.res_root),
+                           f"{PREFIX}{'sparse100k_' if a.sparse_100k else ''}{stamp}")
     cfg_dir = os.path.join(run_dir, "configs")
     runs = plan(a, cfg_dir, run_dir, cenvs, write)
     foreign, bad_env = foreign_env(runs, a.allow_env)
