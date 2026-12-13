@@ -1,25 +1,16 @@
-//! Remap a decoded sparse file's CSR arrays into a query vocabulary in one
-//! pass: look every token id up in an id-indexed table, drop the entries the
-//! table maps to a negative position, and pack the rest in place order.
+//! Remap a sparse CSR file into the query vocabulary, dropping entries
+//! outside the vocabulary while preserving row and entry order.
 //!
-//! The outputs are sized to the entries kept, not to the input: a cheap
-//! first pass (`count_kept`) counts them so the caller can allocate exactly
-//! that much before the remap writes.
+//! `count_kept` first counts retained entries so the caller can allocate
+//! exactly the required output space.
 //!
-//! The same pass reports what the caller otherwise scans the arrays for
-//! again: whether every input value is finite, whether the kept columns are
-//! strictly increasing inside every row (so the output is a valid CSR with
-//! unique columns and needs no coalescing), and the smallest and largest
-//! kept value.
+//! The remap also checks input values for finiteness, verifies that retained
+//! columns are strictly increasing within each row, and records the minimum
+//! and maximum retained values.
 //!
-//! The table the caller passes has one 4-byte entry per vocabulary id, which
-//! is larger than a core's private cache, and both passes look up every
-//! entry of the file in it. When the table numbers its kept ids in id order
-//! (the query vocabulary is sorted, so it does), it is first condensed into a
-//! `RankTable` of about one bit per id, small enough to stay cache-resident:
-//! a kept id's column is then the number of kept ids below it. A table that
-//! does not number its ids that way takes the direct lookup instead; both
-//! give the same result.
+//! Order-preserving vocabulary mappings use a compact, cache-friendly
+//! `RankTable` (approximately one bit per token ID). Other mappings use
+//! direct table lookups. Both produce identical results.
 
 /// What one remap pass found.
 #[derive(Debug, Clone, Copy, PartialEq)]

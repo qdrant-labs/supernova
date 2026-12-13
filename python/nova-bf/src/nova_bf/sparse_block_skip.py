@@ -58,6 +58,11 @@ _ONES: dict = {}          # cached all-live masks (overhead mode)
 _ENV: dict = {}
 _ENV_DEFAULTS = {"min_dead": 0.15, "reprobe": 16, "budget_mib": 2048.0,
                  "check": False}
+# The run's skip counters, kept on the device: `cnt` (int64 [dead sub-blocks,
+# dead programs], added to by `_bound`) and `booked` (its value as of the
+# last slice scored skipped; see `_dev_counters`), the totals the last
+# adaptive probe saw, and the probe's reused pinned buffer.
+_DEVCNT: dict = {}
 INT32_LIMIT = (1 << 31) - 1
 
 try:
@@ -211,25 +216,26 @@ try:
 
     @triton.jit
     def _bound(QCROW, QCOL, QVAL, QMAP, BM, F, SIG, THR, LIVE, ROWANY, DEADCNT,
-               n_sub, NSP: tl.constexpr):
-        """Compute a block-max score bound and skip blocks below the top-k threshold.
+               CNT, n_sub, NSP: tl.constexpr, GS: tl.constexpr):
+        """Compute block-max score bounds and skip blocks below the top-k threshold.
 
         For positive weights, the sum of query-weighted block maxima bounds
-        every document's exact dot product. FP32 rounding can underestimate
-        this bound or overestimate a document's score.
-
-        To account for both errors, inflate the computed bound with a
-        multiplicative margin F and additive slack SIG:
+        every document's dot product. To account for FP32 rounding and underflow
+        (including flush-to-zero), inflate the bound using:
             F = 1 + (m + 1) * 2^-21
             SIG = (m + 1) * 2^-120
-        where m is the number of stored query tokens. These margins cover
-        FP32 accumulation error and underflow, including flush-to-zero,
-        for m <= MAX_QUERY_NNZ.
+        where m is the number of query tokens, capped by MAX_QUERY_NNZ.
 
         Skip only when the adjusted bound is strictly below the threshold,
-        preserving ties. Invalid thresholds, unfinished top-k states, and
-        queries exceeding MAX_QUERY_NNZ prevent skipping. The posting
-        kernel's magnitude guard prevents overflow.
+        preserving ties. Invalid thresholds, incomplete top-k results, and
+        queries exceeding MAX_QUERY_NNZ disable skipping. The posting kernel
+        guards against overflow.
+
+        Alongside LIVE, ROWANY, and DEADCNT, atomically update two run-wide counters:
+            CNT[0]: skipped sub-blocks
+            CNT[1]: posting-kernel programs with all GS sub-blocks skipped
+
+        These counters avoid per-slice reductions and do not affect skip decisions.
         """
         q = tl.program_id(0)
         s = tl.arange(0, NSP)
@@ -250,7 +256,16 @@ try:
         live = sm & (dead == 0)
         tl.store(LIVE + q.to(tl.int64) * n_sub + s, live.to(tl.int8), mask=sm)
         tl.store(ROWANY + q, (tl.sum(live.to(tl.int32)) > 0).to(tl.int8))
-        tl.store(DEADCNT + q, tl.sum(dead.to(tl.int32)))
+        n_dead = tl.sum(dead.to(tl.int32))
+        tl.store(DEADCNT + q, n_dead)
+        # Programs: groups of GS sub-blocks; a group past the slice's last
+        # sub-block is not a program.
+        NG: tl.constexpr = NSP // GS
+        grp_live = tl.max(tl.reshape(live.to(tl.int32), [NG, GS]), axis=1)
+        in_slice = tl.arange(0, NG) * GS < n_sub
+        n_dead_prog = tl.sum((in_slice & (grp_live == 0)).to(tl.int32))
+        tl.atomic_add(CNT, n_dead.to(tl.int64), sem="relaxed")
+        tl.atomic_add(CNT + 1, n_dead_prog.to(tl.int64), sem="relaxed")
 
 except Exception as exc:  # no triton, or an API that moved
     triton = tl = None
@@ -269,8 +284,9 @@ class SkipCheckMismatch(RuntimeError):
 # --- run state ---------------------------------------------------------------
 
 def counters() -> dict:
-    """A copy of this run's counters, for per-file logging. Entries still on
-    the device are copied as references, not read."""
+    """A copy of this run's host-side counters, for per-file logging (the
+    dead sub-block and dead program totals stay on the device; `usage`
+    reads them)."""
     return dict(_STATS)
 
 
@@ -280,8 +296,8 @@ def reset() -> None:
     _ENV_OVERRIDE = False
     _SUB, _ELIDE, _OFF = 64, True, None
     _STATS.clear()
-    _STATS.update({"slices": 0, "overhead_slices": 0, "subblocks": 0, "dead": None,
-                   "programs": 0, "dead_programs": None,
+    _STATS.update({"slices": 0, "overhead_slices": 0, "subblocks": 0,
+                   "programs": 0,
                    "checks": 0, "checked_dead_cells": 0, "check_failures": 0,
                    "model_probes": 0, "model_probe_tokens": 0,
                    "model_probe_failures": 0, "model_probe_worst": None,
@@ -290,10 +306,13 @@ def reset() -> None:
     for d in (_DECLINES, _GATES, _QPLAN, _ROWS, _ONES):
         d.clear()
     _ADAPT.clear()
-    # one pinned slot: (host buffer, event, total) of the latest dead count
+    # one probe slot: (host copy, event, total) of the latest dead count
     _ADAPT.update({"probe": None, "frac": None, "since_probe": 0})
     _ENV.clear()
     _ENV.update(_ENV_DEFAULTS)
+    _DEVCNT.clear()
+    _DEVCNT.update({"cnt": None, "booked": None, "dirty": False, "seen": (0, 0),
+                    "buf": None})
 
 
 reset()
@@ -376,15 +395,40 @@ def read_env() -> dict:
         v = num(name, cast, lo, hi)
         if v is not None:
             env[key] = v
-    for key, name in (("check", "CHECK"),):
-        raw = os.environ.get(f"NOVA_BF_SPARSE_BLOCK_SKIP_{name}")
-        if raw is not None:
-            env[key] = _parse_bool(raw, f"NOVA_BF_SPARSE_BLOCK_SKIP_{name}")
+    raw = os.environ.get("NOVA_BF_SPARSE_BLOCK_SKIP_CHECK")
+    if raw is not None:
+        env["check"] = _parse_bool(raw, "NOVA_BF_SPARSE_BLOCK_SKIP_CHECK")
     return env
 
 
 def mode() -> str:
     return _MODE
+
+
+def _dev_counters(dev):
+    """Lazily initialize the device counters used by the bound kernel.
+
+    The kernel updates working counters, and `book` commits them to the
+    reported counters. `_unbook` removes abandoned skip decisions so the
+    statistics count only pruning that was actually applied.
+    """
+    import torch
+
+    cnt = _DEVCNT["cnt"]
+    if cnt is None or cnt.device != torch.device(dev):
+        cnt = _DEVCNT["cnt"] = torch.zeros(2, dtype=torch.int64, device=dev)
+        _DEVCNT["booked"] = torch.zeros(2, dtype=torch.int64, device=dev)
+        _DEVCNT["dirty"] = False
+        _DEVCNT["seen"] = (0, 0)
+    return cnt
+
+
+def _unbook() -> None:
+    """Drop from the working counters whatever was added since the last
+    `book` (a bound whose slice was not scored skipped after all)."""
+    if _DEVCNT["dirty"] and _DEVCNT["cnt"] is not None:
+        _DEVCNT["cnt"].copy_(_DEVCNT["booked"])
+    _DEVCNT["dirty"] = False
 
 
 def elides() -> bool:
@@ -433,8 +477,9 @@ def _reprobe() -> int:
 def usage() -> dict:
     """Skip statistics; device counters are read back here, once."""
     st = _STATS
-    dead = 0 if st["dead"] is None else int(st["dead"])
-    dprog = 0 if st.get("dead_programs") is None else int(st["dead_programs"])
+    dead = dprog = 0
+    if _DEVCNT["booked"] is not None:
+        dead, dprog = (int(v) for v in _DEVCNT["booked"].tolist())
     tot = st["subblocks"]
     return {"mode": _MODE, "configured": _CONFIGURED, "env_override": _ENV_OVERRIDE,
             "sub": _SUB, "elide": _ELIDE,
@@ -479,11 +524,15 @@ class SkipMask:
     """
 
     def __init__(self, live, klive, rowany, deadcnt, thr_key, sub, n_sub, n_rows,
-                 elided, out):
+                 elided, out, bm_src="block_max"):
         self.live, self.klive, self.rowany = live, klive, rowany
         self.deadcnt, self.thr_key = deadcnt, thr_key
         self.sub, self.n_sub, self.n_rows = sub, n_sub, n_rows
         self.elided, self.out = elided, out
+        # Which kernel made the block maxima: "block_max" (`build_bm`) or
+        # "fused" (the layout build). Part of the compile key, so each source
+        # is self-checked by the model probe on its first use.
+        self.bm_src = bm_src
         self._materialized = not elided
         # Re-scores `out` with the UNSKIPPED hot kernel (every cell written);
         # set by `sparse_posting_triton.scores`. The fallback when
@@ -628,7 +677,9 @@ def check_unique(ptr, prow) -> None:
         return
     tok = torch.repeat_interleave(torch.arange(ptr.numel() - 1, device=ptr.device),
                                   ptr.diff(), output_size=n)
-    key = tok * (int(prow.max()) + 1) + prow.to(torch.int64)
+    # Sorted first: the fused layout build leaves the rows of one
+    # (token, block) group in no particular order.
+    key = (tok * (int(prow.max()) + 1) + prow.to(torch.int64)).sort().values
     if not bool((key[1:] > key[:-1]).all()):
         raise ValueError("sparse slice has duplicate (row, token) postings")
 
@@ -642,8 +693,12 @@ def _bm_meta(sub: int) -> dict:
 
 
 def _bound_meta(n_sub: int) -> dict:
+    from nova_bf import sparse_posting_triton as sp
+
     nsp = triton.next_power_of_2(n_sub)
-    return {"NSP": nsp, "num_warps": max(1, min(8, nsp // 32))}
+    # GS: sub-blocks per posting-kernel program, for the dead-program counter
+    return {"NSP": nsp, "num_warps": max(1, min(8, nsp // 32)),
+            "GS": min(nsp, triton.next_power_of_2(max(1, sp.DOC_BLOCK // _SUB)))}
 
 
 def _post_meta(sub: int, elide: bool) -> dict:
@@ -664,11 +719,12 @@ def block_max_call(qtok, hotidx, table, ptr, prow, pval, bm, n_rows: int, n_sub:
 
 
 def bound_call(qcrow, qcol, qval, qmap, bm_f32, F, SIG, thr_key, live, rowany, deadcnt,
-               n_q: int, n_sub: int):
-    """`(grid, args, kwargs)` of one `_bound` launch."""
+               n_q: int, n_sub: int, cnt):
+    """`(grid, args, kwargs)` of one `_bound` launch. `cnt` is the int64
+    counter pair the kernel adds its dead totals to."""
     return ((n_q,),
             (qcrow, qcol, qval, qmap, bm_f32, F, SIG, thr_key, live, rowany, deadcnt,
-             n_sub), _bound_meta(n_sub))
+             cnt, n_sub), _bound_meta(n_sub))
 
 
 def hot_skip_call(qcrow, qcol, qval, hot, bptr, prow, pval, out, klive, n_rows: int,
@@ -697,7 +753,10 @@ def build_bm(q_csr, ptr, prow, pval, hot, n_rows: int, sub: int, plan=None):
     return bm
 
 
-def run_bound(q_csr, bm, n_sub: int, thr_key, plan=None):
+def run_bound(q_csr, bm, n_sub: int, thr_key, plan=None, cnt=None):
+    """Launch the bound. The kernel also adds this slice's dead totals to
+    `cnt` (default: the run's counters; the model probe passes a scratch
+    pair so its synthetic rows are not counted)."""
     import torch
 
     qmap, _, F, SIG = plan or query_plan(q_csr)
@@ -706,15 +765,26 @@ def run_bound(q_csr, bm, n_sub: int, thr_key, plan=None):
     live = torch.empty((n_q, n_sub), dtype=torch.int8, device=dev)
     rowany = torch.empty(n_q, dtype=torch.int8, device=dev)
     deadcnt = torch.empty(n_q, dtype=torch.int32, device=dev)
+    if cnt is None:
+        # An earlier bound that was never booked must not be counted.
+        _unbook()
+        cnt = _dev_counters(dev)
+        _DEVCNT["dirty"] = True
     grid, args, kwargs = bound_call(q_csr.crow_indices(), q_csr.col_indices(),
                                     q_csr.values(), qmap, bm.view(torch.float32), F, SIG,
-                                    thr_key, live, rowany, deadcnt, n_q, n_sub)
+                                    thr_key, live, rowany, deadcnt, n_q, n_sub, cnt)
     _bound[grid](*args, **kwargs)
     return live, rowany, deadcnt
 
 
-def prepare(q_csr, ptr, prow, pval, hot, n_rows: int, thr_key, out):
-    """Build BM, run the bound; returns a `SkipMask` or None (declined)."""
+def sub_block() -> int:
+    """Documents per sub-block of the bound."""
+    return _SUB
+
+
+def prepare(q_csr, ptr, prow, pval, hot, n_rows: int, thr_key, out, bm=None):
+    """Build BM, run the bound; returns a `SkipMask` or None (declined).
+    `bm`: the slice's maxima when the layout build already made them."""
     import torch
 
     sub = _SUB
@@ -733,7 +803,9 @@ def prepare(q_csr, ptr, prow, pval, hot, n_rows: int, thr_key, out):
         check_unique(ptr, prow)
     dev = prow.device
     thr_key = thr_key.to(dev).clone()          # snapshot: the state rises in place
-    bm = build_bm(q_csr, ptr, prow, pval, hot, n_rows, sub)
+    bm_src = "block_max" if bm is None else "fused"
+    if bm is None:
+        bm = build_bm(q_csr, ptr, prow, pval, hot, n_rows, sub)
     live, rowany, deadcnt = run_bound(q_csr, bm, n_sub, thr_key)
     del bm
     if _MODE == "overhead":
@@ -745,7 +817,7 @@ def prepare(q_csr, ptr, prow, pval, hot, n_rows: int, thr_key, out):
         klive = live
     elided = elides()
     return SkipMask(live, klive, rowany, deadcnt, thr_key, sub, n_sub, n_rows,
-                    elided, out)
+                    elided, out, bm_src=bm_src)
 
 
 def launch(q_csr, prow, pval, n_rows, out, hot, bptr, ctx, elide=None):
@@ -760,23 +832,35 @@ def launch(q_csr, prow, pval, n_rows, out, hot, bptr, ctx, elide=None):
     return _posting_scores_hot_skip[grid](*args, **kwargs)
 
 
-def compile_key(dev, q_csr, ptr, prow, pval, out, hot, bptr, ctx, plan=None):
+def compile_key(dev, q_csr, ptr, prow, pval, out, hot, bptr, ctx, plan=None, cb=None):
     """Identify compiled skip-kernel variants by constexprs, warp counts,
     pointer alignment and dtype, and size specialization classes.
 
     Recheck only when these properties change, not when sizes change
     within the same class. Reject sizes that exceed int32 limits.
+
+    `cb`: the slice's corpus CSR, required when the maxima came from the
+    fused layout build: that build reads it, so its index dtypes and
+    alignment select the layout kernels' compiled variant.
     """
     from nova_bf import sparse_posting_triton as sp
 
     qmap, qtok, F, SIG = plan or query_plan(q_csr)
-    metas = (("bm", _bm_meta(ctx.sub)), ("bound", _bound_meta(ctx.n_sub)),
+    tensors = (q_csr.crow_indices(), q_csr.col_indices(), q_csr.values(), hot[0], hot[1],
+               bptr[0], ptr, prow, pval, out, ctx.klive, ctx.live, ctx.rowany,
+               ctx.deadcnt, ctx.thr_key, qmap, qtok, F, SIG)
+    if ctx.bm_src == "fused":
+        if cb is None:
+            raise ValueError("compile_key: fused block maxima need the corpus CSR (cb)")
+        # The maxima came from the layout build (always with a hot table).
+        bm_meta = ("bm_fused", sp._layout_meta(sp.DOC_BLOCK, True, ctx.sub))
+        tensors += (cb.crow_indices(), cb.col_indices(), cb.values())
+    else:
+        bm_meta = ("bm", _bm_meta(ctx.sub))
+    metas = (bm_meta, ("bound", _bound_meta(ctx.n_sub)),
              ("post", _post_meta(ctx.sub, ctx.elided)))
     return sp._compile_key(
-        dev, (ctx.n_rows, out.stride(0), ctx.n_sub),
-        (q_csr.crow_indices(), q_csr.col_indices(), q_csr.values(), hot[0], hot[1],
-         bptr[0], ptr, prow, pval, out, ctx.klive, ctx.live, ctx.rowany, ctx.deadcnt,
-         ctx.thr_key, qmap, qtok, F, SIG),
+        dev, (ctx.n_rows, out.stride(0), ctx.n_sub), tensors,
         ("hot_skip",) + tuple((name, tuple(sorted(m.items()))) for name, m in metas))
 
 
@@ -919,9 +1003,28 @@ def _f32_down(x: float) -> float:
     return float(y)
 
 
-def model_probe(real_key, dev, q_csr, n_rows: int, out, hot, ctx) -> None:
+def _mirror(t, real, dev):
+    """`t` copied to `dev` in `real`'s dtype, at a 16-byte aligned address
+    exactly when `real` is: Triton compiles a separate variant per pointer
+    alignment, and the probe must run the one the slice ran. (A one-element
+    offset into a fresh allocation is never 16-byte aligned for the 4- and
+    8-byte types used here.)"""
+    import torch
+
+    n = int(t.numel())
+    if real.data_ptr() % 16 == 0:
+        return t.to(device=dev, dtype=real.dtype)
+    buf = torch.empty(n + 1, dtype=real.dtype, device=dev)
+    out = buf[1:]
+    out.copy_(t.to(real.dtype))
+    return out
+
+
+def model_probe(real_key, dev, q_csr, n_rows: int, out, hot, ctx, real_cb=None) -> None:
     """Run the model probe through the compiled variant `real_key` (the
-    variant `ctx`'s slice just used). Raises `SkipCheckMismatch` on any
+    variant `ctx`'s slice just used). `real_cb`: the slice's corpus CSR; the
+    probe's corpus takes its index dtypes, so a fused layout build runs the
+    same compiled variant the slice did; their alignment too. Raises `SkipCheckMismatch` on any
     violated inequality, or if the probe cannot reproduce the variant."""
     import math
 
@@ -965,11 +1068,15 @@ def model_probe(real_key, dev, q_csr, n_rows: int, out, hot, ctx) -> None:
     if comp is not None:
         cnt[comp + 1] = len(dc)
     docs = dv + dc                          # rows in order: v < comp
-    Cb = torch.sparse_csr_tensor(
-        torch.cumsum(cnt, 0).to(dev),
-        torch.tensor([t for t, _ in docs], dtype=torch.int64, device=dev),
-        torch.tensor([c for _, c in docs], dtype=torch.float32, device=dev),
-        size=(n_rows, vocab), check_invariants=False)
+    crow_p = torch.cumsum(cnt, 0)
+    col_p = torch.tensor([t for t, _ in docs], dtype=torch.int64)
+    val_p = torch.tensor([c for _, c in docs], dtype=torch.float32)
+    if real_cb is not None:
+        crow_p = _mirror(crow_p, real_cb.crow_indices(), dev)
+        col_p = _mirror(col_p, real_cb.col_indices(), dev)
+        val_p = _mirror(val_p, real_cb.values(), dev)
+    Cb = torch.sparse_csr_tensor(crow_p.to(dev), col_p.to(dev), val_p.to(dev),
+                                 size=(n_rows, vocab), check_invariants=False)
     ptr, prow, pval = sp.corpus_postings(Cb)
     bptr = sp.block_ptr(ptr, prow, vocab, n_rows, sp.DOC_BLOCK)
     hotidx = torch.full((vocab,), -1, dtype=hot[0].dtype, device=dev)
@@ -978,17 +1085,25 @@ def model_probe(real_key, dev, q_csr, n_rows: int, out, hot, ctx) -> None:
     hot_p = (hotidx, sp.hot_table(ptr, prow, pval, hotidx, n_hot, n_rows, vocab))
     plan = make_plan(q_p)
     o = torch.empty((n_qp, int(out.stride(0))), dtype=torch.float32, device=dev)[:, :n_rows]
-    bm = build_bm(q_p, ptr, prow, pval, hot_p, n_rows, sub, plan)
+    # Build the maxima with the same kernel the slice used, so (D) checks it.
+    if ctx.bm_src == "fused":
+        bm = sp.build_layout_fused(Cb, hotidx, n_hot, qmap=plan[0],
+                                   n_qv=int(plan[1].numel()), sub=sub)[5]
+    else:
+        bm = build_bm(q_p, ptr, prow, pval, hot_p, n_rows, sub, plan)
     zero = torch.zeros(n_qp, dtype=torch.int64, device=dev)
     fails = []
 
+    scratch = torch.zeros(2, dtype=torch.int64, device=dev)
+
     def bound(thr):
         tk = pack(torch.tensor(thr, dtype=torch.float32, device=dev), zero)
-        live, rowany, dcnt = run_bound(q_p, bm, n_sub, tk, plan)
+        live, rowany, dcnt = run_bound(q_p, bm, n_sub, tk, plan, cnt=scratch)
         if not _flags_consistent(live, rowany, dcnt):
             fails.append("the bound's ROWANY / DEADCNT disagree with its LIVE flags")
         klive = torch.ones_like(live) if overhead else live
-        return SkipMask(live, klive, rowany, dcnt, tk, sub, n_sub, n_rows, elided, o)
+        return SkipMask(live, klive, rowany, dcnt, tk, sub, n_sub, n_rows, elided, o,
+                        bm_src=ctx.bm_src)
 
     def post(c):
         o.fill_(float("nan"))
@@ -1008,7 +1123,7 @@ def model_probe(real_key, dev, q_csr, n_rows: int, out, hot, ctx) -> None:
 
     # Launch 1: thr = -inf, everything live (the all-live path).
     c1 = bound([float("-inf")] * n_qp)
-    key = compile_key(dev, q_p, ptr, prow, pval, o, hot_p, bptr, c1, plan=plan)
+    key = compile_key(dev, q_p, ptr, prow, pval, o, hot_p, bptr, c1, plan=plan, cb=Cb)
     if key != real_key:
         raise SkipCheckMismatch("model probe could not reproduce the compiled "
                                 "variant it must check (alignment / size class)")
@@ -1090,16 +1205,20 @@ def model_probe(real_key, dev, q_csr, n_rows: int, out, hot, ctx) -> None:
                                 + (f" (+{len(fails) - 1} more)" if len(fails) > 1 else ""))
 
 
-def _probe_async(cnt, total: int) -> None:
-    """Start a non-blocking read of a slice's dead count into the single
-    pinned slot, unless an earlier read is still in flight (that one is
-    kept; this slice's count is simply not sampled)."""
+def _probe() -> None:
+    """The adaptive gate's probe: a non-blocking read of the run's
+    cumulative counters into one reused pinned buffer, unless an earlier
+    read is still in flight (that one is kept; this slice is then simply
+    not sampled). No device reduction is launched for it."""
     import torch
 
     if _ADAPT["probe"] is not None:
         return
+    cnt, total = _DEVCNT["booked"], _STATS["subblocks"]
     if cnt.is_cuda:
-        h = torch.empty((), dtype=torch.int64, pin_memory=True)
+        h = _DEVCNT["buf"]
+        if h is None:
+            h = _DEVCNT["buf"] = torch.empty(2, dtype=torch.int64, pin_memory=True)
         stream = torch.cuda.current_stream(cnt.device)
         with torch.cuda.stream(stream):
             h.copy_(cnt, non_blocking=True)
@@ -1107,7 +1226,7 @@ def _probe_async(cnt, total: int) -> None:
         ev.record(stream)
         _ADAPT["probe"] = (h, ev, total)
     else:
-        _ADAPT["probe"] = (cnt, None, total)
+        _ADAPT["probe"] = (cnt.clone(), None, total)
 
 
 def _poll_probes() -> None:
@@ -1119,54 +1238,89 @@ def _poll_probes() -> None:
     if ev is not None and not ev.query():
         return
     _ADAPT["probe"] = None
-    _ADAPT["frac"] = int(h) / max(1, total)
+    # `h` holds the run's cumulative dead count as of `total` sub-blocks:
+    # the fraction is over everything bounded since the previous probe.
+    dead = int(h[0])
+    dead0, total0 = _DEVCNT["seen"]
+    _DEVCNT["seen"] = (dead, total)
+    _ADAPT["frac"] = (dead - dead0) / max(1, total - total0)
+
+
+def _gate_step(frac, since_probe: int) -> tuple[str, int]:
+    """Decide whether to compute block bounds for the next slice.
+
+    Returns the decision and updated slices-since-probe count:
+    - "pass": no sample yet, or enough sub-blocks can be skipped.
+    - "reprobe": enough slices have passed to sample pruning effectiveness again.
+    - "decline": too few sub-blocks can be skipped; bypass bound computation.
+
+    Does not modify the gate's state.
+    """
+    if frac is None or frac >= _min_dead():
+        return "pass", 0
+    since_probe += 1
+    if since_probe >= _reprobe():
+        return "reprobe", 0
+    return "decline", since_probe
 
 
 def _adaptive_skip() -> bool:
     """True: decline building tables for this slice because the latest
-    sampled slice proved too little dead. Re-probe every `_reprobe()`."""
+    sample proved too little dead. Re-probe every `_reprobe()`."""
     _poll_probes()
-    frac = _ADAPT["frac"]
-    if frac is None or frac >= _min_dead():
-        _ADAPT["since_probe"] = 0
-        return False
-    _ADAPT["since_probe"] += 1
-    if _ADAPT["since_probe"] >= _reprobe():
-        _ADAPT["since_probe"] = 0
+    verdict, _ADAPT["since_probe"] = _gate_step(_ADAPT["frac"], _ADAPT["since_probe"])
+    if verdict == "reprobe":
         _STATS["adaptive_probes"] += 1
-        return False
-    return True
+    return verdict == "decline"
+
+
+def likely_to_skip() -> bool:
+    """Predict whether try_skip will pass the adaptive gate for the next
+    slice without changing its state.
+
+    A new probe may change the decision. Use only to guide preparation
+    of upcoming slices.
+    """
+    return _gate_step(_ADAPT["frac"], _ADAPT["since_probe"])[0] != "decline"
 
 
 def book(ctx, n_q: int) -> None:
-    import torch
-
-    cnt = ctx.deadcnt.sum(dtype=torch.int64)
-    _STATS["dead"] = cnt if _STATS["dead"] is None else _STATS["dead"] + cnt
-    _STATS["subblocks"] += n_q * ctx.n_sub
-    # Dead programs: group the bound's verdict into the posting kernel's
-    # (query, DOC_BLOCK) programs. Padding past n_sub counts as not live,
-    # matching the kernel's all-dead test (bits == 0 over in-slice flags).
-    # Device-side only (no sync); read back once in usage().
+    """Count a slice that was scored skipped. The bound kernel already
+    added its dead totals to the device counters: only host integers are
+    updated here, and the working counters become the booked ones."""
     from nova_bf import sparse_posting_triton as sp
+
     nsb = max(1, sp.DOC_BLOCK // ctx.sub)
-    nblk = -(-ctx.n_sub // nsb)
-    lv = ctx.live.view(n_q, ctx.n_sub)
-    if nblk * nsb != ctx.n_sub:
-        lv = torch.nn.functional.pad(lv, (0, nblk * nsb - ctx.n_sub))
-    dprog = (lv.view(n_q, nblk, nsb).amax(dim=2) == 0).sum(dtype=torch.int64)
-    _STATS["dead_programs"] = (dprog if _STATS.get("dead_programs") is None
-                               else _STATS["dead_programs"] + dprog)
-    _STATS["programs"] = _STATS.get("programs", 0) + n_q * nblk
+    _STATS["subblocks"] += n_q * ctx.n_sub
+    _STATS["programs"] = _STATS.get("programs", 0) + n_q * -(-ctx.n_sub // nsb)
     _STATS["overhead_slices" if _MODE == "overhead" else "slices"] += 1
     _STATS["elided_slices"] += int(ctx.elided)
-    _probe_async(cnt, n_q * ctx.n_sub)
+    _DEVCNT["booked"].copy_(_DEVCNT["cnt"])
+    _DEVCNT["dirty"] = False
+    _probe()
 
 
-def try_skip(q_csr, Cb, ptr, prow, pval, bptr, hot, n_rows, out, thr_key, cmin=None):
+def try_skip(q_csr, Cb, ptr, prow, pval, bptr, hot, n_rows, out, thr_key, cmin=None,
+             bm=None):
     """Score the slice with skipping into `out`; returns the `SkipMask`, or
     None when the caller must score it without skipping (declined, adaptive
-    gate, out of memory, or skipping just switched off by a failure)."""
+    gate, out of memory, or skipping just switched off by a failure).
+    `bm`: block maxima the layout build already made for this slice (see
+    `prepare`)."""
+    try:
+        return _try_skip(q_csr, Cb, ptr, prow, pval, bptr, hot, n_rows, out, thr_key,
+                         cmin, bm)
+    finally:
+        # A bound that ran for a slice which was then not scored skipped
+        # (declined, failed a check, out of memory) is not counted.
+        if _DEVCNT.get("dirty"):
+            try:
+                _unbook()
+            except Exception:  # noqa: BLE001 - statistics only
+                _DEVCNT["dirty"] = False
+
+
+def _try_skip(q_csr, Cb, ptr, prow, pval, bptr, hot, n_rows, out, thr_key, cmin, bm):
     from nova_bf import profiling
     from nova_bf import sparse_posting_triton as sp
     from nova_bf.twopass import is_oom
@@ -1184,14 +1338,14 @@ def try_skip(q_csr, Cb, ptr, prow, pval, bptr, hot, n_rows, out, thr_key, cmin=N
             _STATS["adaptive_declines"] += 1
             return None
         with profiling.slice_mark("bf_sparse_block_bound"):
-            ctx = prepare(q_csr, ptr, prow, pval, hot, n_rows, thr_key, out)
+            ctx = prepare(q_csr, ptr, prow, pval, hot, n_rows, thr_key, out, bm=bm)
         if ctx is None:
             return None
         with profiling.slice_mark("bf_sparse_posting_kernel"):
             launch(q_csr, prow, pval, n_rows, out, hot, bptr, ctx)
-        key = compile_key(Cb.device, q_csr, ptr, prow, pval, out, hot, bptr, ctx)
+        key = compile_key(Cb.device, q_csr, ptr, prow, pval, out, hot, bptr, ctx, cb=Cb)
         if key not in sp._CHECKED:
-            model_probe(key, Cb.device, q_csr, n_rows, out, hot, ctx)
+            model_probe(key, Cb.device, q_csr, n_rows, out, hot, ctx, real_cb=Cb)
             first_check(q_csr, Cb, out, ctx)
             sp._CHECKED.add(key)
         book(ctx, n_q)

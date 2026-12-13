@@ -256,6 +256,33 @@ def test_block_skip_launches_are_planned(record, elide):
     assert not recorded_keys(rps) & planned_keys(other, "block-skip-posting")
 
 
+@pytest.mark.skipif(sp._layout_count is None, reason="triton is not installed")
+@pytest.mark.parametrize("block_skip", [False, True])
+@pytest.mark.parametrize("hot", [False, True])
+def test_fused_layout_launches_are_planned(record, block_skip, hot):
+    """The two layout kernels, with and without the hot table and block
+    skip's maxima, are compiled ahead of the scan."""
+    rc, rp = record(sp, "_layout_count"), record(sp, "_layout_place")
+    sub, n_rows = 16, 40
+    q_csr, Cb = _sparse_inputs(n_rows=n_rows)
+    # The scan copies each CSR part to the device as its own allocation;
+    # `to_sparse_csr` on the CPU packs them into one, leaving the column ids
+    # off a 16-byte boundary.
+    Cb = torch.sparse_csr_tensor(Cb.crow_indices().clone(), Cb.col_indices().clone(),
+                                 Cb.values().clone(), Cb.shape)
+    hotidx, n_hot = sp.hot_plan(q_csr) if hot else (None, 0)
+    kw = {}
+    if block_skip and hot:
+        qmap, qtok, _, _ = sb.query_plan(q_csr)
+        kw = {"qmap": qmap, "n_qv": int(qtok.numel()), "sub": sub}
+    sp.build_layout_fused(Cb, hotidx, n_hot, **kw)
+    plan = _sparse_plan(int(q_csr.shape[0]), {n_rows}, int(Cb.shape[1]),
+                        block_skip=block_skip, sub=sub)
+    got = recorded_keys(rc) | recorded_keys(rp)
+    assert rc.calls and rp.calls
+    assert got <= planned_keys(plan, "sparse-layout")
+
+
 def test_block_skip_elision_is_one_setting_per_run(monkeypatch):
     monkeypatch.setattr(sb, "_ELIDE", True)
     monkeypatch.setattr(sb, "_MODE", "on")

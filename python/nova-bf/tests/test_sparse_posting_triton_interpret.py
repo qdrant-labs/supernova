@@ -637,6 +637,8 @@ if _CHILD:
 
         def boom(*a, **k):
             raise IndexError("postings broke")
+        # the tensor-operation build (the layout kernels' fallback) fails
+        monkeypatch.setattr(sp, "fused_layout_reason", lambda *a, **k: "forced (test)")
         monkeypatch.setattr(sp, "corpus_postings", boom)
         cache = _SparseQueryCache()
         cache.kernel = "auto"
@@ -1352,7 +1354,27 @@ if _CHILD:
         q = _pos_csr(12, 30, 2, 5, g)
         c = _pos_csr(120, 30, 2, 6, g)
         real = sp.hot_table
+        # the tensor-operation build, where `hot_table` makes the table
+        monkeypatch.setattr(sp, "fused_layout_reason", lambda *a, **k: "forced (test)")
         monkeypatch.setattr(sp, "hot_table", lambda *a, **k: real(*a, **k) * 1.5)
+        with pytest.raises(sp.KernelMismatch):
+            sp.scores(q, c, cmin=1e-3)
+
+    def test_selfcheck_catches_a_bad_fused_hot_table(monkeypatch):
+        """The same check on the layout kernels' build (the default where
+        they are supported)."""
+        _layout(monkeypatch, 64)
+        _hot(monkeypatch, 4)
+        g = torch.Generator().manual_seed(64)
+        q = _pos_csr(12, 30, 2, 5, g)
+        c = _pos_csr(120, 30, 2, 6, g)
+        assert sp.fused_layout_reason(c) is None
+        real = sp.build_layout_fused
+
+        def bad(*a, **k):
+            ptr, prow, pval, bptr, table, bm = real(*a, **k)
+            return ptr, prow, pval, bptr, table * 1.5, bm
+        monkeypatch.setattr(sp, "build_layout_fused", bad)
         with pytest.raises(sp.KernelMismatch):
             sp.scores(q, c, cmin=1e-3)
 

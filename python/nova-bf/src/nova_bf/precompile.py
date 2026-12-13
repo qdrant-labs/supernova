@@ -615,6 +615,38 @@ def _sparse_items(plan: RunPlan) -> list[WarmItem]:
             if plan.block_skip and bptr is not None:
                 items += _block_skip_items(plan, n_q, n_rows, qcrow, qcol, qval, ptr,
                                            prow, pval, out, bptr, vocab)
+            if bptr is not None:
+                items += _fused_layout_items(plan, n_rows, bptr, hots, vocab)
+    return items
+
+
+def _fused_layout_items(plan, n_rows, bptr, hots, vocab) -> list[WarmItem]:
+    """The two layout kernels (`sparse_posting_triton.build_layout_fused`),
+    for int32 and int64 corpus CSR indices, with and without the hot table
+    and block skip's maxima."""
+    from nova_bf import sparse_posting_triton as sp
+    if sp._layout_count is None or sp.DOC_BLOCK & (sp.DOC_BLOCK - 1):
+        return []
+    torch = _torch()
+    cnt, nblk = bptr
+    sub = plan.block_skip_sub if plan.block_skip else None
+    with_bm = bool(sub) and sub & (sub - 1) == 0
+    n_sub = -(-n_rows // sub) if with_bm else 0
+    prow = SpecTensor(torch.int32, (1,))
+    pval = SpecTensor(torch.float32, (1,))
+    items = []
+    for idx_dt in (torch.int32, torch.int64):
+        crow = SpecTensor(idx_dt, (n_rows + 1,))
+        col = SpecTensor(idx_dt, (1,))
+        for hot in hots:
+            for bm in ([None, SpecTensor(torch.int32, (1,))] if with_bm and hot else [None]):
+                calls = sp.layout_calls(
+                    crow, col, pval, cnt, cnt, prow, pval,
+                    hot[0] if hot else None, hot[1] if hot else None,
+                    SpecTensor(torch.int32, (vocab,)) if bm is not None else None, bm,
+                    n_rows, nblk, n_sub, sp.DOC_BLOCK, sub)
+                for kernel, grid, args, kw in calls:
+                    items.append(WarmItem("sparse-layout", kernel, grid, args, kw))
     return items
 
 
@@ -639,7 +671,7 @@ def _block_skip_items(plan, n_q, n_rows, qcrow, qcol, qval, ptr, prow, pval, out
         SpecTensor(torch.float32, (n_sub,)), SpecTensor(torch.float32, (n_q,)),
         SpecTensor(torch.float32, (n_q,)), SpecTensor(torch.int64, (n_q,)),
         SpecTensor(torch.int8, (n_q, n_sub)), SpecTensor(torch.int8, (n_q,)),
-        SpecTensor(torch.int32, (n_q,)), n_q, n_sub)
+        SpecTensor(torch.int32, (n_q,)), n_q, n_sub, SpecTensor(torch.int64, (2,)))
     items.append(WarmItem("block-bound", sb._bound, grid, args, kw))
     # One write-elision setting per run (`sparse_block_skip.elides`).
     grid, args, kw = sb.hot_skip_call(

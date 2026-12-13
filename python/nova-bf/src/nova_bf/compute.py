@@ -89,6 +89,7 @@ from nova_bf.timing_hooks import NO_HOOKS
 from nova_bf.tiebreak import (
     MAX_ROWS_PER_WORKER,
     NEUTRAL_KEY,
+    SENTINEL_KEY,
     _is_oom,
     build_ordinals,
     id_order_scalar,
@@ -803,6 +804,213 @@ def _remap_sparse_file(
     return np.concatenate(([0], np.cumsum(counts))).astype(np.int64), m_idx, m_val
 
 
+# Remap sparse files into the query vocabulary using the native extension,
+# falling back to _remap_sparse_file when unsupported. The native path
+# releases the GIL, writes directly into pooled buffers when available,
+# and checks for non-finite values, rows needing coalescing, and weight
+# ranges. Both paths produce identical arrays.
+#
+# NOVA_BF_NO_SPARSE_NATIVE_REMAP disables the native path for debugging.
+_NATIVE_REMAP_LOCK = threading.Lock()
+_NATIVE_REMAP_STATS: dict = {"files": 0, "fallback": {}}
+
+# Whether this scan has warned about missing native remap support.
+_NATIVE_REMAP_WARNED: list = []
+
+# Per-scan sparse entry counts before and after vocabulary remapping.
+_REMAP_NNZ: dict = {"files": 0, "nnz_in": 0, "nnz_kept": 0}
+
+# Cache rust_fetch import results once per scan to avoid repeated imports
+# and partially initialized modules across reader threads.
+_RUST_FETCH_MOD: list = []
+
+
+def _rust_fetch_module():
+    """The `rust_fetch` module, or None when it does not import; the import
+    is tried only on the first call after `_native_remap_reset`."""
+    with _NATIVE_REMAP_LOCK:
+        if not _RUST_FETCH_MOD:
+            try:
+                import rust_fetch
+            except Exception:  # noqa: BLE001 - the extension is optional
+                rust_fetch = None
+            _RUST_FETCH_MOD.append(rust_fetch)
+        return _RUST_FETCH_MOD[0]
+
+
+def _native_remap_reset() -> None:
+    """Per-scan reset. Called on the scan's own thread before any reader
+    starts, so the import decision below is made there, once."""
+    with _NATIVE_REMAP_LOCK:
+        _NATIVE_REMAP_STATS.update({"files": 0, "fallback": {}})
+        _REMAP_NNZ.update({"files": 0, "nnz_in": 0, "nnz_kept": 0})
+        _NATIVE_REMAP_WARNED.clear()
+        _RUST_FETCH_MOD.clear()
+    _rust_fetch_module()
+
+
+def _note_remap_nnz(key, nnz_in: int, nnz_kept: int) -> None:
+    """Record how many of one file's sparse entries the remap kept."""
+    with _NATIVE_REMAP_LOCK:
+        _REMAP_NNZ["files"] += 1
+        _REMAP_NNZ["nnz_in"] += nnz_in
+        _REMAP_NNZ["nnz_kept"] += nnz_kept
+    logger.info("sparse-remap file=%s nnz_in=%d nnz_kept=%d kept=%.4f",
+                key, nnz_in, nnz_kept, nnz_kept / nnz_in if nnz_in else 1.0)
+
+
+def _remap_nnz_usage() -> dict:
+    with _NATIVE_REMAP_LOCK:
+        out = dict(_REMAP_NNZ)
+    out["kept_fraction"] = (round(out["nnz_kept"] / out["nnz_in"], 6)
+                            if out["nnz_in"] else None)
+    return out
+
+
+def _native_remap_usage() -> dict:
+    with _NATIVE_REMAP_LOCK:
+        return {"files": _NATIVE_REMAP_STATS["files"],
+                "fallback": dict(_NATIVE_REMAP_STATS["fallback"])}
+
+
+def _native_remap_declined(reason: str) -> None:
+    with _NATIVE_REMAP_LOCK:
+        fb = _NATIVE_REMAP_STATS["fallback"]
+        fb[reason] = fb.get(reason, 0) + 1
+
+
+def _native_remap_fn():
+    """The extension's remap entry points `(count, remap)`, or None when the
+    extension is not installed or does not have both (the remap needs the
+    count to size its outputs)."""
+    rust_fetch = _rust_fetch_module()
+    if rust_fetch is None:
+        return None
+    count = getattr(rust_fetch, "remap_sparse_count", None)
+    remap = getattr(rust_fetch, "remap_sparse_into", None)
+    return None if count is None or remap is None else (count, remap)
+
+
+def _rust_fetch_importable() -> bool:
+    return _rust_fetch_module() is not None
+
+
+def _warn_stale_remap_extension() -> None:
+    """Warn once per run that the installed extension predates the native
+    remap. Worded so that benchmark log checks count it as a fallback."""
+    with _NATIVE_REMAP_LOCK:
+        if _NATIVE_REMAP_WARNED:
+            return
+        _NATIVE_REMAP_WARNED.append(True)
+    logger.warning(
+        "the installed rust_fetch extension has no remap_sparse_count / "
+        "remap_sparse_into (an older build than this nova-bf): sparse files "
+        "fell back to the slower Python remap for the rest of the run. Rebuild "
+        "it with `make bf`.")
+
+
+def _native_remap_reason(row_offsets, indices, values, vocab, lut) -> str | None:
+    """Why the native remap cannot take this file, or None."""
+    if os.environ.get("NOVA_BF_NO_SPARSE_NATIVE_REMAP"):
+        return "NOVA_BF_NO_SPARSE_NATIVE_REMAP"
+    if lut is None or len(vocab) == 0:
+        return "no lookup table"
+    if indices.dtype not in (np.dtype(np.uint32), np.dtype(np.int32)):
+        return f"token id type {indices.dtype}"
+    if values.dtype != np.dtype(np.float32):
+        return f"value type {values.dtype}"
+    if row_offsets.dtype != np.dtype(np.int64):
+        return f"offset type {row_offsets.dtype}"
+    if not (row_offsets.flags.c_contiguous and indices.flags.c_contiguous
+            and values.flags.c_contiguous):
+        return "arrays not contiguous"
+    if _native_remap_fn() is None:
+        if not _rust_fetch_importable():
+            return "no rust_fetch extension"
+        _warn_stale_remap_extension()
+        return "extension lacks the remap"
+    return None
+
+
+def _remap_sparse_native(row_offsets, indices, values, vocab, lut, pool=None):
+    """Remap a decoded sparse file using the native extension.
+
+    Returns (result, pool_declined). If the pool declined a buffer request,
+    the caller must not retry it.
+
+    result is None if native remapping is unsupported or rows require
+    coalescing, in which case the caller falls back to _remap_sparse_file.
+    Otherwise, it contains:
+        offsets, indices, values  remapped CSR arrays
+        finite                   whether all input values are finite
+        range                    minimum and maximum retained weights
+        buffer, pool_offsets     buffer metadata, if pooled
+
+    The caller must check _native_remap_reason first.
+    """
+    from nova_bf import sparse_host_pool
+
+    def refused(exc):
+        # Keyed without its numbers, so one reason is one entry.
+        _native_remap_declined(
+            "refused: " + "".join("N" if c.isdigit() else c for c in str(exc)))
+
+    count_fn, fn = _native_remap_fn()
+    table = _lut_table_for(lut, vocab)
+    n_rows = len(row_offsets) - 1
+    # Count the entries the remap keeps first, so the outputs (a pool buffer
+    # or arrays of their own) hold exactly those rather than the whole file.
+    try:
+        nnz_kept = int(count_fn(indices.view(np.uint8), table))
+    except ValueError as exc:
+        refused(exc)
+        return None, False
+    new_offsets = np.empty(n_rows + 1, dtype=np.int64)
+    held = sparse_host_pool.reserve(pool, n_rows, nnz_kept, table.dtype, values.dtype)
+    pool_declined = pool is not None and held is None
+    if held is not None:
+        buf, pool_offsets, out_idx, out_val = held
+    else:
+        buf = pool_offsets = None
+        out_idx = np.empty(nnz_kept, dtype=table.dtype)
+        out_val = np.empty(nnz_kept, dtype=np.float32)
+    try:
+        try:
+            nnz, sorted_unique, finite, vmin, vmax = fn(
+                row_offsets, indices.view(np.uint8), values.view(np.uint8), table,
+                new_offsets, out_idx.view(np.uint8), out_val.view(np.uint8),
+                indices.dtype == np.dtype(np.int32))
+        except ValueError as exc:
+            refused(exc)
+            sorted_unique = None
+        if sorted_unique is False:
+            _native_remap_declined("rows need coalescing")
+        if not sorted_unique:
+            if buf is not None:
+                buf.release()
+            return None, pool_declined
+        if nnz != nnz_kept:
+            raise RuntimeError(f"native sparse remap kept {nnz} entries, counted {nnz_kept}")
+        out = {"offsets": new_offsets, "indices": out_idx, "values": out_val,
+               "finite": bool(finite), "buffer": buf, "pool_offsets": pool_offsets,
+               "range": (None if nnz == 0 else
+                         (float(max(vmax, -vmin)), float(vmin)))}
+        if buf is not None:
+            np.copyto(pool_offsets, new_offsets, casting="unsafe")
+    except BaseException:
+        if buf is not None and not buf.released:
+            buf.release()
+        raise
+    # A file with a non-finite value is an error the caller raises, so only
+    # a finite file counts as remapped (and, in the pool, as pooled).
+    if finite:
+        if buf is not None:
+            sparse_host_pool.note_direct(n_rows, nnz, table.dtype, values.dtype)
+        with _NATIVE_REMAP_LOCK:
+            _NATIVE_REMAP_STATS["files"] += 1
+    return out, pool_declined
+
+
 class _PinnedStagingRing:
     """Use two reusable pinned host buffers per array type for asynchronous
     GPU transfers. Wait for each buffer's previous copy before reusing it.
@@ -1406,6 +1614,37 @@ class DenseBatchSlice:
         return d2.clamp_min_(0).sqrt_().neg_()
 
 
+def _sparse_value_range(values: np.ndarray) -> tuple[float, float] | None:
+    """Return (max absolute weight, min weight), or None for an empty file.
+
+    Computed once per file in the reader thread to avoid per-slice reductions
+    in the scan thread.
+    """
+    if values.size == 0:
+        return None
+    vmax, vmin = values.max(), values.min()
+    return float(np.maximum(vmax, -vmin)), float(vmin)
+
+
+# Smallest normal float32: below it the block-skip margins do not hold.
+_MIN_NORMAL_F32 = float(np.finfo(np.float32).tiny)
+
+
+def _usable_value_range(rng) -> bool:
+    """Whether the file-wide weight range can replace per-slice reductions.
+
+    Finite, strictly positive, normal weights allow every slice to use
+    the file-wide range. Otherwise, compute each slice's range separately.
+
+    The file-wide maximum makes the overflow guard more conservative:
+    near the FP32 limit, it may reject slices that would otherwise pass.
+    """
+    if rng is None:
+        return False
+    vmax, vmin = rng
+    return vmax == vmax and vmax != float("inf") and vmin >= _MIN_NORMAL_F32
+
+
 class SparseCorpusBatch:
     """Decoded sparse corpus CSR parts for one file — ALREADY remapped into
     the query vocabulary, per-row sorted and deduped (`_remap_sparse_file`,
@@ -1438,6 +1677,31 @@ class SparseCorpusBatch:
         # through `.compact()`/`_concat_sparse_batches` like `vocab`.
         self.zero_gate_ok = zero_gate_ok
         self.q_cache = q_cache
+        # Optional file-wide weight range (max |weight|, min weight),
+        # reused by transfer() to avoid per-slice reductions.
+        self.value_range: tuple[float, float] | None = None
+
+        # Optional pooled buffer and packed row offsets. Indices and values
+        # are views of the buffer; row_offsets remains reader-owned.
+        self.buffer = None
+        self.pool_offsets: np.ndarray | None = None
+
+        # GPU transfer stream (None: no transfers; False: multiple streams).
+        self._read_stream = None
+
+    def attach_buffer(self, buffer, pool_offsets: np.ndarray) -> None:
+        self.buffer, self.pool_offsets = buffer, pool_offsets
+
+    def detached(self) -> "SparseCorpusBatch":
+        """This batch with arrays of its own, for a batch kept beyond its
+        file's pool buffer."""
+        out = SparseCorpusBatch(
+            self.row_offsets, np.array(self.indices, copy=True),
+            np.array(self.values, copy=True), self.norms, self.vocab,
+            self.need_row_norms, self.zero_gate_ok, self.q_cache,
+        )
+        out.value_range = self.value_range
+        return out
 
     @property
     def n_rows(self) -> int:
@@ -1454,18 +1718,69 @@ class SparseCorpusBatch:
         row_offsets, indices, values, norms, orig_rows = _compact_sparse_rows(
             self.row_offsets, self.indices, self.values, self.norms, keep
         )
-        return (
-            SparseCorpusBatch(
-                row_offsets, indices, values, norms, self.vocab, self.need_row_norms,
-                self.zero_gate_ok, self.q_cache,
-            ),
-            orig_rows,
+        if self.buffer is not None:
+            # The compacted batch must not see the pool buffer, which goes
+            # back to the pool independently of it.
+            if np.may_share_memory(indices, self.indices):
+                indices = np.array(indices, copy=True)
+            if np.may_share_memory(values, self.values):
+                values = np.array(values, copy=True)
+        out = SparseCorpusBatch(
+            row_offsets, indices, values, norms, self.vocab, self.need_row_norms,
+            self.zero_gate_ok, self.q_cache,
         )
+        out.value_range = self.value_range      # still bounds the kept rows
+        return out, orig_rows
+
+    def _pooled_csr(self, r0: int, r1: int, device: str):
+        """Transfer a CSR row slice directly from its pooled host buffer to
+        device, rebasing row offsets on the device without extra host copies.
+
+        CUDA events prevent buffer reuse until all transfers complete.
+        """
+        import torch
+
+        if self.buffer.released:
+            raise RuntimeError("sparse batch read after its host buffer was released")
+        lo, hi = int(self.row_offsets[r0]), int(self.row_offsets[r1])
+        crow = torch.from_numpy(self.pool_offsets[r0 : r1 + 1]).to(device, non_blocking=True)
+        col = torch.from_numpy(self.indices[lo:hi]).to(device, non_blocking=True)
+        val = torch.from_numpy(self.values[lo:hi]).to(device, non_blocking=True)
+        if crow.is_cuda:
+            # From page-locked memory these copies are asynchronous (a pool
+            # kept pageable by NOVA_BF_NO_SPARSE_PINNED copies synchronously);
+            # the event covers them either way.
+            stream = torch.cuda.current_stream(crow.device)
+            done = torch.cuda.Event()
+            done.record(stream)
+            if self._read_stream == stream:
+                # Same stream as every earlier slice: the latest event
+                # covers them all.
+                self.buffer.record_latest_read(done)
+            elif self._read_stream is None:
+                self.buffer.record_read(done)
+                self._read_stream = stream
+            else:
+                self.buffer.record_read(done)
+                self._read_stream = False     # mixed streams: keep every event
+            crow = crow.sub_(lo) if lo else crow
+        else:
+            # On the CPU `.to` returns the pool's own memory: score from
+            # copies, so nothing can see the buffer after its reuse.
+            crow, col, val = crow - lo, col.clone(), val.clone()
+        return torch.sparse_csr_tensor(crow, col, val, size=(r1 - r0, len(self.vocab)),
+                                       check_invariants=False)
 
     def transfer(self, r0: int, r1: int, device: str) -> "SparseBatchSlice":
         import torch
 
-        Cb = _sparse_batch_to_csr(self.row_offsets, self.indices, self.values, r0, r1, self.vocab, device)
+        from nova_bf import sparse_host_pool
+
+        if self.buffer is not None:
+            Cb = self._pooled_csr(r0, r1, device)
+        else:
+            Cb = _sparse_batch_to_csr(self.row_offsets, self.indices, self.values, r0, r1, self.vocab, device)
+        sparse_host_pool.note_slice(self.buffer is not None)
         row_norms = (
             torch.from_numpy(self.norms[r0:r1]).to(device, non_blocking=True)
             if self.need_row_norms else None
@@ -1476,8 +1791,11 @@ class SparseCorpusBatch:
         # when the run never uses the kernel.
         vmax = vmin = None
         if self.q_cache is None or self.q_cache.kernel != "cusparse":
-            v = self.values[int(self.row_offsets[r0]):int(self.row_offsets[r1])]
-            if v.size:
+            lo, hi = int(self.row_offsets[r0]), int(self.row_offsets[r1])
+            if hi > lo and _usable_value_range(self.value_range):
+                vmax, vmin = self.value_range
+            elif hi > lo:
+                v = self.values[lo:hi]
                 vmax, vmin = v.max(), v.min()
                 vmax, vmin = float(np.maximum(vmax, -vmin)), float(vmin)
         return SparseBatchSlice(Cb, row_norms, self.zero_gate_ok, self.q_cache,
@@ -2136,12 +2454,16 @@ def _concat_sparse_batches(batches: list[SparseCorpusBatch]) -> SparseCorpusBatc
     if len(batches) == 1:
         # Nothing to join: reuse the file's arrays instead of copying them.
         b = batches[0]
-        return SparseCorpusBatch(
+        out = SparseCorpusBatch(
             b.row_offsets.astype(np.int64, copy=False), np.ascontiguousarray(b.indices),
             np.ascontiguousarray(b.values),
             None if b.norms is None else np.ascontiguousarray(b.norms),
             b.vocab, b.need_row_norms, bool(b.zero_gate_ok), b.q_cache,
         )
+        out.value_range = b.value_range
+        if b.buffer is not None:
+            out.attach_buffer(b.buffer, b.pool_offsets)
+        return out
     indices = np.concatenate([b.indices for b in batches])
     values = np.concatenate([b.values for b in batches])
     norms = np.concatenate([b.norms for b in batches]) if batches[0].norms is not None else None
@@ -2151,12 +2473,18 @@ def _concat_sparse_batches(batches: list[SparseCorpusBatch]) -> SparseCorpusBatc
         offsets_parts.append(b.row_offsets[1:] + running_nnz)
         running_nnz += int(b.row_offsets[-1])
     row_offsets = np.concatenate(offsets_parts).astype(np.int64)
-    return SparseCorpusBatch(
+    out = SparseCorpusBatch(
         row_offsets, indices, values, norms, batches[0].vocab, batches[0].need_row_norms,
         # A coalesced group may mix files: the cheap gate needs EVERY part
         # to qualify; the indicator holder is run-wide, any part's copy works.
         all(b.zero_gate_ok for b in batches), batches[0].q_cache,
     )
+    # The joined range bounds every part; parts with no values add nothing,
+    # and a part with values but no range leaves the join without one.
+    ranges = [b.value_range for b in batches if len(b.values)]
+    if ranges and all(r is not None for r in ranges):
+        out.value_range = (max(r[0] for r in ranges), min(r[1] for r in ranges))
+    return out
 
 
 @dataclass
@@ -2501,6 +2829,17 @@ def _subset_for(cache: dict, ordinals, sel_cols):
     sub = ordinals[sel_cols]
     cache[id(sel_cols)] = (sel_cols, sub)
     return sub
+
+
+def _seed_ascending_rank(cache: dict, ordinals) -> None:
+    """Enter the rank of strictly ascending `ordinals` in a `_rank_for` cache.
+
+    The rank of strictly ascending ordinals is 0, 1, 2, ..., so this is the
+    vector `rank_of` would return, made without its device sort."""
+    import torch
+
+    cache[id(ordinals)] = (ordinals, torch.arange(
+        ordinals.numel(), dtype=torch.int32, device=ordinals.device))
 
 
 def _rank_for(cache: dict, ordinals):
@@ -5075,6 +5414,12 @@ def _dense_host_pool(io_workers: int, device, dense_native: bool):
     return DenseHostPool(count, cudart=cudart), key
 
 
+def _sparse_host_pool_usage() -> dict:
+    from nova_bf import sparse_host_pool
+
+    return sparse_host_pool.usage()
+
+
 def _device_sync(device):
     """A callable that waits for all work on `device`; None off CUDA."""
     if not str(device).startswith("cuda"):
@@ -5796,6 +6141,8 @@ def _process_batch_group(
                 rows = torch.arange(a, a + n_sl, dtype=torch.int64, device=device)
             else:
                 rows = torch.from_numpy(true_rows).to(device, non_blocking=True)
+        # `rows` is a counter from some start exactly when `true_rows` is a slice.
+        rows_ascending = isinstance(true_rows, slice)
 
         if encoded_row_ids is None:
             encoded_rows = gidx * MAX_ROWS_PER_FILE + rows
@@ -5848,6 +6195,9 @@ def _process_batch_group(
         # keyed by whatever the plain `select` memoizes on; unused with `sf`
         cache: dict[object, object] | None = {} if sf is None else None
         rank_cache: dict[int, tuple] = {}
+        if rows_ascending and ordinal_row_ids is None:
+            # ordinals = a constant + consecutive rows: strictly ascending
+            _seed_ascending_rank(rank_cache, ordinals)
         subset_cache: dict[int, tuple] = {}
 
         tp_plan = {}
@@ -6447,6 +6797,15 @@ def _skip_threshold(readers, spec_thr, spec_qsel, n_raw: int, device):
 
     if len(readers) == 1 and spec_qsel[readers[0]] is None:
         return spec_thr[readers[0]]
+    if len(readers) == 1 and isinstance(spec_qsel[readers[0]], slice):
+        # One reader over a slice of rows: its rows take its threshold, the
+        # rest the sentinel. The same keys as the general path below, built
+        # without the minimum and the sentinel tensor.
+        if _whole_selection(spec_qsel[readers[0]], n_raw):
+            return spec_thr[readers[0]]          # every row, in order
+        comb = torch.full((n_raw,), SENTINEL_KEY, dtype=torch.int64, device=device)
+        comb[spec_qsel[readers[0]]] = spec_thr[readers[0]]
+        return comb
     big = torch.iinfo(torch.int64).max
     comb = torch.full((n_raw,), big, dtype=torch.int64, device=device)
     for m in readers:
@@ -8151,6 +8510,9 @@ class _CorpusRead:
     # The `host_pool.DenseHostPool` native dense reads decode into, or None
     # for a fresh array per file.
     dense_pool: object = None
+    # The sparse host pool remapped sparse files are placed in
+    # (`nova_bf.sparse_host_pool`), or None for the file's own arrays.
+    sparse_pool: object = None
 
 
 def _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_col,
@@ -8231,6 +8593,8 @@ def _read_corpus_file(rd: "_CorpusRead", gidx: int, f, downloads=None) -> list:
     except BaseException:
         if held.get("dense_buffer") is not None:
             held.pop("dense_buffer").release()
+        if held.get("sparse_buffer") is not None:
+            held.pop("sparse_buffer").release()
         raise
 
 
@@ -8474,10 +8838,21 @@ def _read_corpus_file_body(rd: "_CorpusRead", gidx: int, f, downloads, held: dic
                                       else sparse_to_coo_parts(
             table[sparse_col],
             source=f"corpus file {f.key} (corpus.sparse_column `{sparse_col}`)"))
+        # The native remap looks at every value anyway and reports a
+        # non-finite one, so the separate pass over them is left to it.
+        native_remap = False
+        if query_vocab is not None:
+            why = _native_remap_reason(sp_offsets, sp_idx, sp_val, query_vocab,
+                                       query_vocab_lut)
+            if why is None:
+                native_remap = True
+            else:
+                _native_remap_declined(why)
         # Original (pre-remap) values: a NaN anywhere in the file
         # is an error, even on a token no query uses.
-        check_finite(sp_val, f"corpus file {f.key}", f"{sparse_col}.values",
-                     row_offsets=sp_offsets)
+        if not native_remap:
+            check_finite(sp_val, f"corpus file {f.key}", f"{sparse_col}.values",
+                         row_offsets=sp_offsets)
         if rt is not None:
             rt["sparse_decode"] = time.perf_counter() - ts
             ts = time.perf_counter()
@@ -8490,13 +8865,53 @@ def _read_corpus_file_body(rd: "_CorpusRead", gidx: int, f, downloads, held: dic
         if rt is not None:
             rt["sparse_gate"] = time.perf_counter() - ts
             ts = time.perf_counter()
-        # The scan always has a query vocabulary; `read_corpus` (no queries) has none
-        # and stops at the decoded file.
+        raw_nnz = int(len(sp_idx))
+        remapped = None
+        pool_declined = False
+        if native_remap:
+            remapped, pool_declined = _remap_sparse_native(
+                sp_offsets, sp_idx, sp_val, query_vocab, query_vocab_lut, rd.sparse_pool)
+            if remapped is not None and remapped["buffer"] is not None:
+                held["sparse_buffer"] = remapped["buffer"]
+            if remapped is None or not remapped["finite"]:
+                # Raises for a non-finite value, naming its rows.
+                check_finite(sp_val, f"corpus file {f.key}", f"{sparse_col}.values",
+                             row_offsets=sp_offsets)
+            if remapped is not None and not remapped["finite"]:
+                if held.get("sparse_buffer") is not None:
+                    held.pop("sparse_buffer").release()
+                remapped = None
+        sp_range = None
+        if remapped is not None:
+            sp_offsets, sp_idx, sp_val = (remapped["offsets"], remapped["indices"],
+                                          remapped["values"])
+            sp_range = remapped["range"]
+            if remapped["buffer"] is not None:
+                arrs["sparse_pool_offsets"] = remapped["pool_offsets"]
+        else:
+            # The scan always has a query vocabulary; `read_corpus` (no queries)
+            # has none and stops at the decoded file.
+            if query_vocab is not None:
+                sp_offsets, sp_idx, sp_val = _remap_sparse_file(
+                    sp_offsets, sp_idx, sp_val, query_vocab, query_vocab_lut
+                )
+            if rd.sparse_pool is not None and not pool_declined:
+                # Place the file's final CSR arrays in a pool buffer, here in the
+                # reader thread, so the scan thread copies slices to the GPU
+                # straight from it. None: the file keeps its own arrays. A file
+                # the pool already declined for the native remap is not offered
+                # again (it is counted once).
+                from nova_bf import sparse_host_pool
+
+                packed = sparse_host_pool.pack(rd.sparse_pool, sp_offsets, sp_idx, sp_val)
+                if packed is not None:
+                    held["sparse_buffer"], pool_offsets, sp_idx, sp_val = packed
+                    arrs["sparse_pool_offsets"] = pool_offsets
         if query_vocab is not None:
-            sp_offsets, sp_idx, sp_val = _remap_sparse_file(
-                sp_offsets, sp_idx, sp_val, query_vocab, query_vocab_lut
-            )
+            _note_remap_nnz(f.key, raw_nnz, int(len(sp_idx)))
         arrs["sparse"] = (sp_offsets, sp_idx, sp_val, sp_norms, sp_gate)
+        arrs["sparse_value_range"] = (sp_range if remapped is not None
+                                      else _sparse_value_range(sp_val))
         if rt is not None:
             rt["sparse_remap"] = time.perf_counter() - ts
     if rt is not None:
@@ -8551,6 +8966,8 @@ def _read_corpus_file_body(rd: "_CorpusRead", gidx: int, f, downloads, held: dic
     if held.get("dense_buffer") is not None:
         # From here the caller owns it.
         arrs["dense_buffer"] = held.pop("dense_buffer")
+    if held.get("sparse_buffer") is not None:
+        arrs["sparse_buffer"] = held.pop("sparse_buffer")
     return [gidx, f, table, arrs, ids, n_rows_file, t1 - t0]
 
 def _configure_rust_fetch(cfg, io_workers: int | None) -> None:
@@ -8684,6 +9101,9 @@ def _read_corpus_iter(rd: _CorpusRead, mine, io_workers: int):
                     state = _read_corpus_file(rd, *item, downloads=dl)
                     # The decoded vectors are discarded unread.
                     buf = state[3].pop("dense_buffer", None)
+                    if buf is not None:
+                        buf.release()
+                    buf = state[3].pop("sparse_buffer", None)
                     if buf is not None:
                         buf.release()
                     sr.fq.put((state[0], state[1], state[5]))
@@ -10313,6 +10733,7 @@ def run_compute(
     # Fetched before the clock resumes, so replacing or trimming a pool kept
     # from an earlier scan is not timed.
     dense_pool = dense_pool_key = None
+    sparse_pool = None
     scan_ok = False
     # The `per-file-extra` line's state; made in the scan's `try`, closed in
     # its `finally`.
@@ -10320,6 +10741,15 @@ def run_compute(
     try:
         dense_pool, dense_pool_key = _dense_host_pool(
             io_workers, device, "dense" in vts_needed and use_native_dense)
+        from nova_bf import sparse_host_pool
+        # Only whole-file sparse batches are served from the pool: a scan
+        # whose sparse searches are all filtered compacts every file first.
+        _native_remap_reset()
+        sparse_pool = sparse_host_pool.make_pool(
+            io_workers, device,
+            "sparse" in vts_needed and bool(has_baseline.get("sparse")),
+            "no sparse search" if "sparse" not in vts_needed
+            else "every sparse search is filtered (files are compacted)")
         # Timing hook (observe only): the scan's corpus readers start below.
         if hooks_started:
             hooks.resume()
@@ -10336,8 +10766,12 @@ def run_compute(
         try:
             _precompile.finish()
         finally:
-            if dense_pool is not None:
-                _finish_dense_host_pool(dense_pool, dense_pool_key, False, device)
+            try:
+                if sparse_pool is not None:
+                    sparse_host_pool.finish_pool(sparse_pool, False, _device_sync(device))
+            finally:
+                if dense_pool is not None:
+                    _finish_dense_host_pool(dense_pool, dense_pool_key, False, device)
         raise
     try:
         from nova_bf import sparse_block_skip as _sbs_stats
@@ -10362,7 +10796,7 @@ def run_compute(
             corpus_date_fmts=corpus_date_fmts, need_sparse_norms=need_sparse_norms,
             sparse_q_nonneg=sparse_q_nonneg, sparse_q_min_pos=sparse_q_min_pos,
             query_vocab=query_vocab, query_vocab_lut=query_vocab_lut,
-            dense_pool=dense_pool)
+            dense_pool=dense_pool, sparse_pool=sparse_pool)
         _scan_read_ahead(rd, mine)
 
         # Separate reading and filtering so downloads continue during filter
@@ -10534,6 +10968,10 @@ def run_compute(
                     sp_offsets, sp_idx, sp_val, sp_norms, query_vocab, need_sparse_norms,
                     sp_gate, sparse_q_cache,
                 )
+                b.value_range = arrs.get("sparse_value_range")
+                sparse_buf = arrs.pop("sparse_buffer", None)
+                if sparse_buf is not None:
+                    b.attach_buffer(sparse_buf, arrs.pop("sparse_pool_offsets"))
                 raw_stats["sparse"] = (b.n_rows, b.nbytes)
                 if has_baseline["sparse"]:
                     batches["sparse"], batch_orig_rows["sparse"] = b, None
@@ -10541,6 +10979,10 @@ def run_compute(
                     batches["sparse"], batch_orig_rows["sparse"] = b.compact(
                         _union_keep(vt_union_filters["sparse"], keeps, n_rows)
                     )
+                    if sparse_buf is not None:
+                        # The compacted batch has arrays of its own.
+                        sparse_buf.release()
+                sparse_buf = None
             # This frame's raw table and uncompacted vectors are dropped now, so a
             # reader may start another download. When an unfiltered search shares
             # a vector type (`has_baseline`), its batch is the whole file and is
@@ -10643,13 +11085,16 @@ def run_compute(
             for _ in range(io_workers):
                 Thread(target=builder, name="bf-build", daemon=True).start()
 
-        # Run-wide timing diagnostics. `io_wait` is consumer time blocked waiting for
-        # reader output; `gpu_secs` measures CPU enqueue time only, not CUDA execution.
-        # `read_secs` sums per-file read latency across readers; `filter_secs` sums
-        # filter evaluation and compaction across build threads (or the readers,
-        # when no search is filtered).
+        # Run-wide timing diagnostics:
+        # io_wait: time waiting for reader output.
+        # compute_stage_secs: scan-thread time spent uploading slices,
+        #   launching kernels, and performing host work (not GPU-busy time).
+        # read_secs: cumulative read time across reader threads.
+        # filter_secs: cumulative filter evaluation and compaction time.
+        # sync_secs: end-of-file bookkeeping and final GPU drain, primarily
+        # waiting for previously queued GPU work to complete.
         any_filter = any(s.filter is not None for s in specs)
-        io_wait = gpu_secs = read_secs = filter_secs = 0.0
+        io_wait = compute_stage_secs = read_secs = filter_secs = sync_secs = 0.0
         live_seen_prev: dict[int, tuple[int, int]] = {}
         rows_seen = 0
         # Decoded-byte accounting used for throughput metrics. Dense bytes are
@@ -10768,10 +11213,11 @@ def run_compute(
                 "live-heavy first files.",
                 profiling.PROFILE_FILES, *prof_window,
             )
-        prev_t, prev_gpu, prev_io = wall0, gpu_secs, io_wait
+        prev_t, prev_compute, prev_io = wall0, compute_stage_secs, io_wait
+        prev_sync = sync_secs
         # `twopass.stats()` is cumulative for the whole run, and the per-file
         # line reports DELTAS, so the previous reading has to be carried the
-        # same way `prev_gpu` is.
+        # same way `prev_compute` is.
         prev_tp = {"tile_pairs_full": 0, "tile_pairs_live": 0,
                    "slices_twopass": 0, "slices_plain": 0, "rows_full": 0,
                    "rows_live": 0, "rows_padded": 0}
@@ -10840,7 +11286,7 @@ def run_compute(
                         ))
                         coalesce_rows[vt] += batches[vt].n_rows
                         if coalesce_rows[vt] >= vt_batch_size[vt]:
-                            gpu_secs += _flush_coalesce_group(vt)
+                            compute_stage_secs += _flush_coalesce_group(vt)
                     else:
                         # File-level dead-query skip: score only the queries
                         # that can match this file (see `_compact_group`).
@@ -10860,7 +11306,7 @@ def run_compute(
                         if cp is _ALL_DEAD:
                             continue
                         g = cp
-                        gpu_secs += _process_shared_batch(
+                        compute_stage_secs += _process_shared_batch(
                             batches[vt], vt_spec_idxs[vt] if g is None else g.members,
                             specs, spec_Q if g is None else g.spec_Q,
                             spec_q_norms if g is None else g.spec_q_norms,
@@ -10904,6 +11350,7 @@ def run_compute(
                             g.release()
                             g = cp = None
 
+                t_book = time.perf_counter()
                 # This file's dense rows are done with: a coalesced batch still
                 # waiting for later files takes a copy of its own, and the pool
                 # buffer goes back, to be reused once every GPU copy recorded
@@ -10914,6 +11361,16 @@ def run_compute(
                         coalesce_buf["dense"] = [
                             (e[0], e[1].detached(), *e[2:]) if e[1].buffer is file_buf else e
                             for e in coalesce_buf["dense"]
+                        ]
+                    file_buf.release()
+                    file_buf = None
+                # The same for this file's sparse pool buffer.
+                file_buf = getattr(batches.get("sparse"), "buffer", None)
+                if file_buf is not None:
+                    if "sparse" in coalesce_buf:
+                        coalesce_buf["sparse"] = [
+                            (e[0], e[1].detached(), *e[2:]) if e[1].buffer is file_buf else e
+                            for e in coalesce_buf["sparse"]
                         ]
                     file_buf.release()
                     file_buf = None
@@ -10946,18 +11403,23 @@ def run_compute(
                                 f"{specs[m].name}={d_live / d_rows:.4f}"
                             )
                     live_seen_prev = live_seen
+                sync_secs += time.perf_counter() - t_book
 
                 # Log per-file deltas so startup and steady-state behavior can be separated.
-                # `dgpu` is CPU enqueue time, not CUDA device execution time.
+                # `dgpu` is this file's compute-stage time (see `compute_stage_secs`),
+                # not CUDA device execution time; `dsync` is its end-of-file
+                # bookkeeping (see `sync_secs`).
                 now = time.perf_counter()
                 logger.info(
                     "per-file file=%d n=%d/%d t=%.2f dwall=%.2f dgpu=%.2f "
-                    "dio_wait=%.2f read=%.2f filter=%.2f rows=%d%s",
+                    "dio_wait=%.2f read=%.2f filter=%.2f rows=%d dsync=%.2f%s",
                     gidx, bar.n, len(mine), now - wall0, now - prev_t,
-                    gpu_secs - prev_gpu, io_wait - prev_io, rsec, fsec, file_rows,
+                    compute_stage_secs - prev_compute, io_wait - prev_io, rsec, fsec, file_rows,
+                    sync_secs - prev_sync,
                     (" " + " ".join(parts_log)) if parts_log else "",
                 )
-                prev_t, prev_gpu, prev_io = now, gpu_secs, io_wait
+                prev_t, prev_compute, prev_io = now, compute_stage_secs, io_wait
+                prev_sync = sync_secs
                 logger.info("per-file-extra %s", fstats.line(
                     gidx, ready_ahead, rows_in, rows_kept, file_live, spec_thr))
                 profiling.stop(bar.n)
@@ -10987,17 +11449,17 @@ def run_compute(
                 prev_tp = {k: tp[k] for k in prev_tp}
 
                 if bar.n % 200 == 0:
-                    postfix = f"io_wait={io_wait:.0f}s gpu={gpu_secs:.0f}s"
+                    postfix = f"io_wait={io_wait:.0f}s compute={compute_stage_secs:.0f}s"
                     if any_filter:
                         postfix += f" filter={filter_secs:.0f}s"
                     bar.set_postfix_str(postfix, refresh=False)
 
         # Flush any coalesced tail that never reached its target batch size.
         # This happens after file-scoped profiling, so tail GPU work is not traced.
-        tail_gpu = 0.0
+        tail_compute = 0.0
         for vt in coalesce_eligible_vts:
-            tail_gpu += _flush_coalesce_group(vt)
-        gpu_secs += tail_gpu
+            tail_compute += _flush_coalesce_group(vt)
+        compute_stage_secs += tail_compute
         # The last scoring is done: put every reordered search's state back in
         # file row order, ONCE. From here on (final publish/apply, the applied
         # threshold, trim, sort, write) everything is file order, as before.
@@ -11040,7 +11502,7 @@ def run_compute(
                     if spec_thr_ext[m] is not None
                     else np.full(int(spec_thr[m].shape[0]), -np.inf, dtype=np.float32)
                 )
-        if prof_window is not None and tail_gpu > 0.0:
+        if prof_window is not None and tail_compute > 0.0:
             logger.warning(
                 "%.2fs of GPU work ran in the trailing coalesce flush, which is "
                 "AFTER the per-file loop and therefore outside the %s=%d:%d window "
@@ -11048,7 +11510,7 @@ def run_compute(
                 "buffer until `*_batch_size` rows; if a type never reaches it, all "
                 "of its work lands here. Lower the batch size for that type, or "
                 "profile a run with enough files to fill a group.",
-                tail_gpu, profiling.PROFILE_FILES, *prof_window,
+                tail_compute, profiling.PROFILE_FILES, *prof_window,
                 ", ".join(sorted(coalesce_eligible_vts)) or "none",
             )
         scan_ok = True
@@ -11086,8 +11548,12 @@ def run_compute(
             scan_ok = False
             raise
         finally:
-            if dense_pool is not None:
-                _finish_dense_host_pool(dense_pool, dense_pool_key, scan_ok, device)
+            try:
+                if sparse_pool is not None:
+                    sparse_host_pool.finish_pool(sparse_pool, scan_ok, _device_sync(device))
+            finally:
+                if dense_pool is not None:
+                    _finish_dense_host_pool(dense_pool, dense_pool_key, scan_ok, device)
 
     # NOVA_BF_STRICT_NO_COMPILE: a compile in the scan's last file ends the run.
     _precompile.check()
@@ -11095,15 +11561,18 @@ def run_compute(
     # Wait for GPU work to finish so search timing includes execution,
     # not just kernel launches. The final sort would wait anyway.
     if str(getattr(device, "type", device)).startswith("cuda") and torch.cuda.is_available():
+        t_drain = time.perf_counter()
         torch.cuda.synchronize()
+        sync_secs += time.perf_counter() - t_drain
     wall = time.perf_counter() - wall0
     gb = bytes_seen / 1e9
     wall_mbps = bytes_seen / 1e6 / max(wall, 1e-9)         # effective aggregate S3 throughput
     stream_mbps = bytes_seen / 1e6 / max(read_secs, 1e-9)  # avg single-connection throughput
     logger.info(
-        "timing: %d files / %d rows / %.2f GB in %.1fs | consumer io_wait=%.1fs gpu=%.1fs | "
+        "timing: %d files / %d rows / %.2f GB in %.1fs | consumer io_wait=%.1fs compute_stage=%.1fs "
+        "sync=%.1fs | "
         "read latency avg=%.3fs/file (summed %.0fs over %d threads)%s",
-        len(mine), rows_seen, gb, wall, io_wait, gpu_secs,
+        len(mine), rows_seen, gb, wall, io_wait, compute_stage_secs, sync_secs,
         read_secs / max(1, len(mine)), read_secs, io_workers,
         f" | filter eval avg={filter_secs / max(1, len(mine)):.3f}s/file "
         f"(summed {filter_secs:.0f}s over {io_workers} threads)" if any_filter else "",
@@ -11118,11 +11587,11 @@ def run_compute(
     filter_wall = filter_secs / max(1, io_workers)
     logger.info(
         "bf-bench io_workers=%d cpu_threads=%d files=%d rows=%d gb=%.3f wall_s=%.1f "
-        "wall_mbps=%.1f stream_mbps=%.1f io_wait_s=%.1f gpu_s=%.1f filter_s=%.1f "
-        "read_wall_s=%.1f filter_wall_s=%.1f setup_s=%.1f",
+        "wall_mbps=%.1f stream_mbps=%.1f io_wait_s=%.1f compute_stage_s=%.1f filter_s=%.1f "
+        "read_wall_s=%.1f filter_wall_s=%.1f setup_s=%.1f sync_s=%.1f",
         io_workers, cpu_n, len(mine), rows_seen, gb, wall,
-        wall_mbps, stream_mbps, io_wait, gpu_secs, filter_secs,
-        read_wall, filter_wall, setup_secs,
+        wall_mbps, stream_mbps, io_wait, compute_stage_secs, filter_secs,
+        read_wall, filter_wall, setup_secs, sync_secs,
     )
     _log_mv_prune_summary()
 
@@ -11166,9 +11635,9 @@ def run_compute(
     # Diagnose WHY the consumer starved (io_wait high), distinguishing the two
     # pipeline stages. `io_workers` sets both the reader and the build-thread
     # count, but more readers only help when reads are the bottleneck. Comparing
-    # io_wait against gpu_secs alone would mislabel a filter-bound run "IO-bound"
+    # io_wait against the compute stage alone would mislabel a filter-bound run "IO-bound"
     # and wrongly advise more readers.
-    if io_wait > 3 * max(gpu_secs, 1e-6):
+    if io_wait > 3 * max(compute_stage_secs, 1e-6):
         if filter_wall > read_wall:
             logger.info(
                 "FILTER-bound: build threads spend more wall filtering (~%.0fs) than "
@@ -11184,7 +11653,7 @@ def run_compute(
                 "and the consumer idles %.0f%% waiting — raise params.io_workers "
                 "(currently %d).",
                 read_wall, filter_wall,
-                100 * io_wait / max(io_wait + gpu_secs, 1e-9), io_workers,
+                100 * io_wait / max(io_wait + compute_stage_secs, 1e-9), io_workers,
             )
 
     # 4. decode each spec's final top-K into hit ids and write its own output.
@@ -11649,6 +12118,9 @@ def run_compute(
         # end, and created/grown/reused counts and reader wait seconds. Empty
         # when no dense file was read natively.
         "dense_host_pool": dict(_DENSE_POOL_USAGE),
+        "sparse_host_pool": _sparse_host_pool_usage(),
+        "sparse_native_remap": _native_remap_usage(),
+        "sparse_remap_nnz": _remap_nnz_usage(),
         # RESOLVED pass-one pipelining (NOVA_BF_PIPELINE_PASS_ONE over the
         # config); `kernels.twopass.pipeline_*` says what it actually did.
         "pipeline_pass_one": twopass.pipeline_pass_one(),
@@ -11748,7 +12220,10 @@ def run_compute(
             "write_wait_seconds": round(write_wait_secs, 3),
             "write_seconds_summed": round(write_secs_summed, 3),
             "io_wait_seconds": round(io_wait, 2),
-            "gpu_seconds": round(gpu_secs, 2),
+            # the scan thread's compute-stage wall time, not GPU-busy time
+            "compute_stage_seconds": round(compute_stage_secs, 2),
+            # end-of-file bookkeeping, mostly waiting for queued GPU work
+            "sync_seconds": round(sync_secs, 2),
             "read_seconds_summed": round(read_secs, 2),
             "filter_seconds_summed": round(filter_secs, 2),
             "rows_per_second": round(rows_seen / wall, 1) if wall > 0 else 0,
@@ -11770,4 +12245,7 @@ def run_compute(
     # After `done` and the manifest: readies the kept dense host pool for the
     # process's next scan without touching any timed section.
     _prepare_idle_dense_host_pool()
+    from nova_bf import sparse_host_pool as _shp_idle
+
+    _shp_idle.prepare_idle()
     return results

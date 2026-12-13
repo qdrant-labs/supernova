@@ -201,9 +201,10 @@ def test_identity_on_gpu(sub, k, elide):
 def _poison(monkeypatch, value=3e38):
     real = bs.try_skip
 
-    def poisoned(q_csr, Cb, ptr, prow, pval, bptr, hot, n_rows, out, thr, cmin=None):
+    def poisoned(q_csr, Cb, ptr, prow, pval, bptr, hot, n_rows, out, thr, cmin=None,
+                 bm=None):
         out.fill_(value)
-        return real(q_csr, Cb, ptr, prow, pval, bptr, hot, n_rows, out, thr, cmin)
+        return real(q_csr, Cb, ptr, prow, pval, bptr, hot, n_rows, out, thr, cmin, bm=bm)
     monkeypatch.setattr(bs, "try_skip", poisoned)
 
 

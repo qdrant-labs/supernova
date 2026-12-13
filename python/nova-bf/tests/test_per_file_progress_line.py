@@ -27,7 +27,7 @@ LINE = re.compile(
     r"per-file file=(?P<gidx>\d+) n=(?P<n>\d+)/(?P<total>\d+) "
     r"t=(?P<t>[\d.]+) dwall=(?P<dwall>[\d.]+) dgpu=(?P<dgpu>[\d.]+) "
     r"dio_wait=(?P<dio>[\d.]+) read=(?P<read>[\d.]+) filter=(?P<filter>[\d.]+) "
-    r"rows=(?P<rows>\d+)(?P<rest>.*)$"
+    r"rows=(?P<rows>\d+) dsync=(?P<dsync>[\d.]+)(?P<rest>.*)$"
 )
 
 # The adjacent two-pass row, emitted only for files some of whose dense slices
@@ -152,11 +152,13 @@ def test_one_well_formed_line_per_file(tmp_path, caplog, n_files, monkeypatch):
         prev_t = t
         dwalls.append(float(m["dwall"]))
         # every delta is a non-negative slice of a monotone counter
-        for k in ("dgpu", "dio", "read", "filter"):
+        for k in ("dgpu", "dio", "read", "filter", "dsync"):
             assert float(m[k]) >= 0.0, k
-        # the consumer cannot spend more time enqueueing plus waiting than the
-        # file's whole wall clock, give or take the log call itself
-        assert float(m["dgpu"]) + float(m["dio"]) <= float(m["dwall"]) + 0.05
+        # the consumer cannot spend more time enqueueing, waiting and doing its
+        # end-of-file bookkeeping than the file's whole wall clock, give or take
+        # the log call itself
+        assert (float(m["dgpu"]) + float(m["dio"]) + float(m["dsync"])
+                <= float(m["dwall"]) + 0.05)
     # The per-row check above allows 0.05, which on a toy run exceeds the whole
     # scan -- so `dwall = now - wall0` (a running TOTAL, not a delta) passed it.
     # Across the run the deltas must add up to the last `t`, which a total
@@ -240,7 +242,9 @@ def test_deltas_sum_to_the_run_totals(tmp_path, caplog, monkeypatch):
     # filtered spec; `tests/test_prune_search_paths.py` has those fixtures.
     assert sum(float(r["filter"]) for r in rows) == pytest.approx(
         float(got["filter_wall_s"]) * workers, abs=slack)
-    assert sum(float(r["dgpu"]) for r in rows) <= float(got["gpu_s"]) + 0.05
+    assert sum(float(r["dgpu"]) for r in rows) <= float(got["compute_stage_s"]) + 0.05
+    # sync_s is the per-file bookkeeping plus the final drain after the last file
+    assert sum(float(r["dsync"]) for r in rows) <= float(got["sync_s"]) + 0.05 + 0.005 * len(rows)
     assert sum(float(r["dio"]) for r in rows) == pytest.approx(
         float(got["io_wait_s"]), abs=0.05)
 

@@ -246,6 +246,13 @@ class HostBuffer:
         self._check("record_read")
         self._events.append(event)
 
+    def record_latest_read(self, event) -> None:
+        """As `record_read`, for a copy enqueued on the same stream as, and
+        after, every read recorded so far: on one stream work completes in
+        order, so this event alone covers them and replaces them."""
+        self._check("record_latest_read")
+        self._events = [event]
+
     def release(self) -> None:
         """Give the buffer back. It becomes reusable once every recorded read
         has completed; until then nobody else gets it."""

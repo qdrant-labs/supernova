@@ -215,6 +215,8 @@ def reset() -> None:
     _POLICY = "auto"          # run_compute sets the run's policy after reset()
     _HOT_LAUNCHES = 0
     _HOT_PLAN.clear()
+    _FUSED_OFF.clear()
+    _FUSED_STATS.update({"slices": 0, "bm_slices": 0})
     from nova_bf import sparse_block_skip
 
     sparse_block_skip.reset()
@@ -278,6 +280,11 @@ def usage() -> dict:
             "hot_launches": _HOT_LAUNCHES,
             "hot_tokens": HOT_TOKENS,
             "declines": dict(_DECLINES),
+            # slices whose layout the layout kernels built (and how many of
+            # those also built block skip's maxima); why it stopped, if so
+            "fused_layout": {"slices": _FUSED_STATS["slices"],
+                             "bm_slices": _FUSED_STATS["bm_slices"],
+                             "disabled": _FUSED_OFF[0] if _FUSED_OFF else None},
             "block_skip": _block_skip_usage()}
 
 
@@ -475,6 +482,203 @@ def hot_table(ptr, prow, pval, hotidx, n_hot: int, n_rows: int, vocab: int):
     return table
 
 
+# --- fused layout build --------------------------
+
+LAYOUT_BLOCK = 256       # CSR entries per vectorised step of a row's program
+
+try:
+    if triton is None:
+        raise RuntimeError(_UNAVAILABLE)
+
+    @triton.jit(do_not_specialize=["nblk"])
+    def _layout_count(CROW, COL, CNT, nblk,
+                      DB_SHIFT: tl.constexpr, BLOCK: tl.constexpr):
+        """Program r: add one to `CNT[1 + token * nblk + block(r)]` for every
+        entry of CSR row r. A running sum over `CNT` then gives the
+        per-(token, block) posting offsets."""
+        r = tl.program_id(0)
+        p0 = tl.load(CROW + r)
+        p1 = tl.load(CROW + r + 1)
+        b = (r >> DB_SHIFT).to(tl.int64)
+        for p in range(p0, p1, BLOCK):
+            offs = p + tl.arange(0, BLOCK)
+            m = offs < p1
+            t = tl.load(COL + offs, mask=m, other=0).to(tl.int64)
+            tl.atomic_add(CNT + 1 + t * nblk + b, tl.full([BLOCK], 1, tl.int64),
+                          mask=m, sem="relaxed")
+
+    @triton.jit(do_not_specialize=["nblk", "n_rows", "n_sub"])
+    def _layout_place(CROW, COL, VAL, CUR, PROW, PVAL, HOTIDX, HOT, QMAP, BM,
+                      nblk, n_rows, n_sub,
+                      DB_SHIFT: tl.constexpr, BLOCK: tl.constexpr,
+                      HAS_HOT: tl.constexpr, SUB_SHIFT: tl.constexpr):
+        """Move each entry of CSR row r into its posting list.
+
+        Atomic updates to CUR group entries by token and block. Order within
+        each group does not affect scoring because each posting represents
+        a distinct document.
+
+        With HAS_HOT, also store hot-token weights in the dense table.
+        With SUB_SHIFT >= 0, update block-max weights in BM using integer
+        comparisons of positive FP32 bit patterns.
+        """
+        r = tl.program_id(0)
+        p0 = tl.load(CROW + r)
+        p1 = tl.load(CROW + r + 1)
+        b = (r >> DB_SHIFT).to(tl.int64)
+        for p in range(p0, p1, BLOCK):
+            offs = p + tl.arange(0, BLOCK)
+            m = offs < p1
+            t = tl.load(COL + offs, mask=m, other=0).to(tl.int64)
+            v = tl.load(VAL + offs, mask=m, other=0.0)
+            pos = tl.atomic_add(CUR + t * nblk + b, tl.full([BLOCK], 1, tl.int64),
+                                mask=m, sem="relaxed")
+            tl.store(PROW + pos, tl.full([BLOCK], 0, tl.int32) + r, mask=m)
+            tl.store(PVAL + pos, v, mask=m)
+            if HAS_HOT:
+                h = tl.load(HOTIDX + t, mask=m, other=-1)
+                tl.store(HOT + h.to(tl.int64) * n_rows + r, v, mask=m & (h >= 0))
+            if SUB_SHIFT >= 0:
+                c = tl.load(QMAP + t, mask=m, other=-1)
+                tl.atomic_max(BM + c.to(tl.int64) * n_sub + (r >> SUB_SHIFT),
+                              v.to(tl.int32, bitcast=True), mask=m & (c >= 0),
+                              sem="relaxed")
+
+except Exception:  # no triton, or an API that moved
+    _layout_count = None
+    _layout_place = None
+
+
+_FUSED_OFF: list = []     # [reason] once the fused build failed in this run
+_FUSED_STATS = {"slices": 0, "bm_slices": 0}
+
+
+def _build_fused(q_csr, Cb, hotidx, n_hot: int, want_bm: bool):
+    """`build_layout_fused` for `scores`, or None when the slice must take
+    the tensor-operation build (not supported, or the fused build failed:
+    then it stays off for the run). Out of memory propagates, as it does
+    from the other builders."""
+    if fused_layout_reason(Cb) is not None:
+        return None
+    qmap, n_qv, sub = None, 0, None
+    if want_bm and hotidx is not None:
+        from nova_bf import sparse_block_skip as sbs
+
+        s = sbs.sub_block()
+        if s and s & (s - 1) == 0:
+            qmap, qtok, _, _ = sbs.query_plan(q_csr)
+            n_qv, sub = int(qtok.numel()), s
+    try:
+        got = build_layout_fused(Cb, hotidx, n_hot, qmap=qmap, n_qv=n_qv, sub=sub)
+    except Exception as exc:
+        from nova_bf.twopass import is_oom
+
+        if is_oom(exc):
+            raise
+        _FUSED_OFF.append(f"{type(exc).__name__}: {exc}")
+        logger.warning("sparse fused layout build failed (%s); using the "
+                       "tensor-operation build for the rest of the run", _FUSED_OFF[0])
+        return None
+    _FUSED_STATS["slices"] += 1
+    _FUSED_STATS["bm_slices"] += int(got[5] is not None)
+    return got
+
+
+def fused_layout_reason(Cb, db: int | None = None) -> str | None:
+    """Why this slice's layout cannot be built by the layout kernels, or None."""
+    import torch
+
+    db = DOC_BLOCK if db is None else db
+    if _layout_count is None:
+        return "triton unavailable"
+    if _FUSED_OFF:
+        return _FUSED_OFF[0]
+    if not db or db & (db - 1):
+        return "document block is not a power of two"
+    if not (Cb.is_cuda or _INTERPRETED):
+        return "not on a GPU"
+    if Cb.col_indices().dtype not in (torch.int32, torch.int64):
+        return "column id type"
+    return None
+
+
+def _layout_meta(db: int, has_hot: bool, sub: int | None) -> dict:
+    return {"DB_SHIFT": db.bit_length() - 1, "BLOCK": LAYOUT_BLOCK,
+            "HAS_HOT": bool(has_hot),
+            "SUB_SHIFT": -1 if sub is None else sub.bit_length() - 1,
+            "num_warps": NUM_WARPS}
+
+
+def layout_calls(crow, col, vals, cnt, cur, prow, pval, hotidx, table, qmap, bm,
+                 n_rows: int, nblk: int, n_sub: int, db: int, sub: int | None):
+    """Return the two layout kernel launches as (kernel, grid, args, kwargs).
+
+    Shared by build_layout_fused and precompile to ensure matching kernel
+    specializations. When the hot table or block maxima are disabled,
+    unused arguments receive col/vals as placeholders.
+    """
+    meta = _layout_meta(db, hotidx is not None, sub if bm is not None else None)
+    count_meta = {"DB_SHIFT": meta["DB_SHIFT"], "BLOCK": meta["BLOCK"],
+                  "num_warps": meta["num_warps"]}
+    hi = hotidx if hotidx is not None else col
+    tb = table if table is not None else vals
+    qm = qmap if bm is not None else col
+    b = bm if bm is not None else col
+    return [
+        (_layout_count, (n_rows,), (crow, col, cnt, nblk), count_meta),
+        (_layout_place, (n_rows,),
+         (crow, col, vals, cur, prow, pval, hi, tb, qm, b, nblk, n_rows, n_sub), meta),
+    ]
+
+
+def build_layout_fused(Cb, hotidx=None, n_hot: int = 0, db: int | None = None,
+                       qmap=None, n_qv: int = 0, sub: int | None = None):
+    """Build the blocked posting layout from a CSR slice in two kernel launches.
+
+    Returns (ptr, prow, pval, (bptr, nblk), table, bm).
+    Matches the standard layout, except posting order within each
+    (token, block) group is unspecified and the hot table has no scratch
+    region. bm contains per-token sub-block maxima when qmap is provided,
+    otherwise None.
+
+    The caller must check fused_layout_reason first.
+    Runs entirely on the device without host synchronization.
+    """
+    import torch
+
+    db = DOC_BLOCK if db is None else db
+    n_rows, vocab = int(Cb.shape[0]), int(Cb.shape[1])
+    crow = Cb.crow_indices()
+    col = Cb.col_indices()
+    vals = Cb.values()
+    dev = col.device
+    nnz = int(vals.numel())
+    nblk = max(1, -(-n_rows // db))
+    cnt = torch.zeros(vocab * nblk + 1, dtype=torch.int64, device=dev)
+    prow = torch.empty(nnz, dtype=torch.int32, device=dev)
+    pval = torch.empty(nnz, dtype=torch.float32, device=dev)
+    table = None
+    if hotidx is not None:
+        table = torch.zeros(max(1, n_hot * n_rows), dtype=torch.float32, device=dev)
+    bm, n_sub = None, 0
+    if qmap is not None and sub:
+        n_sub = -(-n_rows // sub)
+        bm = torch.zeros(max(1, n_qv * n_sub), dtype=torch.int32, device=dev)
+    # `cur` is not known yet: the count launch only needs `cnt`.
+    calls = layout_calls(crow, col, vals, cnt, cnt, prow, pval, hotidx, table,
+                         qmap, bm, n_rows, nblk, n_sub, db, sub)
+    kernel, grid, args, kwargs = calls[0]
+    kernel[grid](*args, **kwargs)
+    bptr = cnt.cumsum_(0)
+    cur = bptr.clone()
+    kernel, grid, args, kwargs = layout_calls(
+        crow, col, vals, cnt, cur, prow, pval, hotidx, table, qmap, bm,
+        n_rows, nblk, n_sub, db, sub)[1]
+    kernel[grid](*args, **kwargs)
+    ptr = bptr[::nblk].contiguous()
+    return ptr, prow, pval, (bptr, nblk), table, bm
+
+
 def posting_call(qcrow, qcol, qval, ptr, prow, pval, n_rows: int, out, n_q: int,
                  bptr=None, hot=None):
     """`(kernel, grid, args, kwargs)` of one posting-kernel launch: the hot,
@@ -546,16 +750,36 @@ def scores(q_csr, Cb, cmin: float | None = None, skip_thr=None,
         # nothing to score: no launch, nothing to check
         return (out, None) if return_skip else out
     with slice_mark("bf_sparse_postings"):
-        ptr, prow, pval = corpus_postings(Cb)
-        bptr = (block_ptr(ptr, prow, int(Cb.shape[1]), n_rows, DOC_BLOCK)
-                if DOC_BLOCK and n_rows else None)
-        hot = None
         # The hot kernel's register block is `tl.arange(0, DOC_BLOCK)`, which
         # needs a power of two; other blocked sizes keep the plain kernel.
-        if (bptr is not None and cmin is not None and cmin > 0
+        hotidx, n_hot = None, 0
+        if (DOC_BLOCK and cmin is not None and cmin > 0
                 and DOC_BLOCK & (DOC_BLOCK - 1) == 0):
             hotidx, n_hot = hot_plan(q_csr)
+        hot = None
+        bm = None
+        fused = None
+        if DOC_BLOCK:
+            from nova_bf import sparse_block_skip as _sbs
+
+            # The maxima are only worth building for a slice the adaptive
+            # gate is expected to let through; if the guess is wrong the
+            # skip builds them itself.
+            fused = _build_fused(q_csr, Cb, hotidx, n_hot,
+                                 skip_thr is not None and _sbs.active()
+                                 and _sbs.likely_to_skip())
+        if fused is not None:
+            ptr, prow, pval, bptr, table, bm = fused
             if hotidx is not None:
+                hot = (hotidx, table)
+        else:
+            # Without the layout kernels (no Triton, not on a GPU, a block
+            # size that is not a power of two, or a failed build): the
+            # tensor-operation builders.
+            ptr, prow, pval = corpus_postings(Cb)
+            bptr = (block_ptr(ptr, prow, int(Cb.shape[1]), n_rows, DOC_BLOCK)
+                    if DOC_BLOCK and n_rows else None)
+            if bptr is not None and hotidx is not None:
                 hot = (hotidx, hot_table(ptr, prow, pval, hotidx, n_hot, n_rows,
                                          int(Cb.shape[1])))
     mask = None
@@ -567,7 +791,7 @@ def scores(q_csr, Cb, cmin: float | None = None, skip_thr=None,
             # (or declines this slice) and returns None, and the slice is
             # scored below exactly as without skipping.
             mask = sparse_block_skip.try_skip(q_csr, Cb, ptr, prow, pval, bptr, hot,
-                                              n_rows, out, skip_thr, cmin)
+                                              n_rows, out, skip_thr, cmin, bm=bm)
             if mask is not None:
                 def _rescore(q_csr=q_csr, Cb=Cb, ptr=ptr, prow=prow, pval=pval,
                              n_rows=n_rows, out=out, bptr=bptr, hot=hot):

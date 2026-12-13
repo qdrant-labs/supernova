@@ -195,6 +195,9 @@ def _no_dense_host_pool_carried_between_tests():
     compute = sys.modules.get("nova_bf.compute")
     if compute is not None:
         compute.close_dense_host_pool()
+        from nova_bf import sparse_host_pool
+
+        sparse_host_pool.close_idle()
 
 
 @pytest.fixture(autouse=True)

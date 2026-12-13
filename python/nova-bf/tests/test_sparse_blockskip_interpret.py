@@ -331,9 +331,10 @@ if _CHILD:
         monkeypatch.setenv("NOVA_BF_SPARSE_BLOCK_SKIP_CHECK", "1")
         real = bs.try_skip
 
-        def poisoned(q_csr, Cb, ptr, prow, pval, bptr, hot, n_rows, out, thr, cmin=None):
+        def poisoned(q_csr, Cb, ptr, prow, pval, bptr, hot, n_rows, out, thr, cmin=None,
+                     bm=None):
             out.fill_(POISON)
-            return real(q_csr, Cb, ptr, prow, pval, bptr, hot, n_rows, out, thr, cmin)
+            return real(q_csr, Cb, ptr, prow, pval, bptr, hot, n_rows, out, thr, cmin, bm=bm)
         monkeypatch.setattr(bs, "try_skip", poisoned)
         sp.reset()
         sp.set_policy("auto")
@@ -755,9 +756,10 @@ if _CHILD:
         live = torch.empty((1, 1), dtype=torch.int8)
         rowany = torch.empty(1, dtype=torch.int8)
         cnt = torch.empty(1, dtype=torch.int32)
+        totals = torch.zeros(2, dtype=torch.int64)
         bs._bound[(1,)](q.crow_indices(), q.col_indices(), q.values(), qmap, bm, F, SIG,
                         _thr_key(torch.tensor([thr], dtype=torch.float32)), live,
-                        rowany, cnt, 1, NSP=1)
+                        rowany, cnt, totals, 1, NSP=1, GS=1)
         return bool(live[0, 0] == 0), F, SIG
 
     def test_bound_test_is_strict():
@@ -979,8 +981,14 @@ if _CHILD:
         assert mk is None and "posting kernel outside the model" in bs.usage()["disabled"]
         assert torch.equal(out.view(torch.int32), base.view(torch.int32))
 
+    def _no_fused(monkeypatch):
+        """Make every slice take the tensor-operation layout build, so the
+        block maxima come from `build_bm`."""
+        monkeypatch.setattr(sp, "fused_layout_reason", lambda *a, **k: "test: off")
+
     def test_model_probe_catches_a_low_block_max(monkeypatch):
-        """BM one ulp under the true block maximum: (D)."""
+        """BM one ulp under the true block maximum, from `build_bm`: (D)."""
+        _no_fused(monkeypatch)
         real = bs.build_bm
 
         def low(*a, **k):
@@ -990,6 +998,140 @@ if _CHILD:
         monkeypatch.setattr(bs, "build_bm", low)
         out, mk, base = _probe_run(monkeypatch)
         assert mk is None and "exact block maximum" in bs.usage()["disabled"]
+        assert torch.equal(out.view(torch.int32), base.view(torch.int32))
+
+    def test_model_probe_catches_a_low_fused_block_max(monkeypatch):
+        """BM one ulp under the true block maximum, from the fused layout
+        build: the probe builds its maxima with the same kernel, so (D)
+        catches it even though `build_bm` is correct."""
+        real = sp.build_layout_fused
+
+        def low(*a, **k):
+            got = real(*a, **k)
+            if got[5] is not None:
+                got[5][got[5] > 0] -= 1
+            return got
+        monkeypatch.setattr(sp, "build_layout_fused", low)
+        out, mk, base = _probe_run(monkeypatch)
+        assert mk is None and "exact block maximum" in bs.usage()["disabled"]
+        assert torch.equal(out.view(torch.int32), base.view(torch.int32))
+
+    def _int32_csr(c):
+        return torch.sparse_csr_tensor(c.crow_indices().to(torch.int32),
+                                       c.col_indices().to(torch.int32), c.values(),
+                                       size=c.shape)
+
+    def test_model_probe_runs_the_fused_variant_of_the_slices_index_dtype(monkeypatch):
+        """Production corpora have int32 CSR indices, which the layout build
+        compiles separately from int64 ones. A fault in the int32 variant
+        only is caught: the probe's corpus takes the slice's index dtypes."""
+        _setup(monkeypatch, 64, 16, 64)
+        q, c, cmin = _slice(31, 300)
+        c = _int32_csr(c)
+        base = _base(q, c, cmin)
+        real = sp.build_layout_fused
+
+        def low_int32(Cb, *a, **k):
+            got = real(Cb, *a, **k)
+            if got[5] is not None and Cb.col_indices().dtype == torch.int32:
+                got[5][got[5] > 0] -= 1
+            return got
+        monkeypatch.setattr(sp, "build_layout_fused", low_int32)
+        out, mk = sp.scores(q, c, cmin=cmin, skip_thr=_thr_key(_kth(base, 2)),
+                            return_skip=True)
+        u = bs.usage()
+        assert mk is None and "exact block maximum" in u["disabled"], u
+        assert u["model_probe_failures"] == 1
+        assert torch.equal(out.view(torch.int32), base.view(torch.int32))
+
+    def _placed(t, unaligned):
+        """A copy of `t`; with `unaligned`, a one-element-offset view of a
+        fresh buffer, so its address is not 16-byte aligned."""
+        if not unaligned:
+            return t.clone()
+        out = torch.empty(t.numel() + 1, dtype=t.dtype)[1:]
+        out.copy_(t)
+        assert out.data_ptr() % 16 != 0
+        return out
+
+    def _unaligned_csr(c, which):
+        """`c` with int32 indices and the tensors named in `which` (crow /
+        col / val) at unaligned addresses."""
+        return torch.sparse_csr_tensor(
+            _placed(c.crow_indices().to(torch.int32), "crow" in which),
+            _placed(c.col_indices().to(torch.int32), "col" in which),
+            _placed(c.values(), "val" in which), size=c.shape, check_invariants=False)
+
+    @pytest.mark.parametrize("which", [("col",), ("val",), ("crow", "col", "val")])
+    def test_unaligned_slice_keeps_skipping(monkeypatch, which):
+        """Triton compiles the layout build per pointer alignment; the probe
+        reproduces an unaligned slice's variant, so skipping stays on, the
+        variant is probed once, and the contract holds."""
+        _setup(monkeypatch, 64, 16, 64)
+        for i, seed in enumerate((31, 41)):
+            q, c, cmin = _slice(seed, 300)
+            c = _unaligned_csr(c, which)
+            base = _base(q, c, cmin)
+            out, mk = _skip(q, c, cmin, _thr_key(_kth(base, 2)))
+            u = bs.usage()
+            assert mk is not None and mk.bm_src == "fused", u["disabled"]
+            _assert_contract(out, base, _kth(base, 2))
+            assert u["model_probes"] == 1 and u["model_probe_failures"] == 0
+
+    @pytest.mark.parametrize("which", ["col", "val"])
+    def test_alignment_only_fault_is_caught(monkeypatch, which):
+        """A fault in the fused maxima that appears only for an unaligned
+        corpus tensor is caught: the probe runs that same variant."""
+        _setup(monkeypatch, 64, 16, 64)
+        q, c, cmin = _slice(31, 300)
+        c = _unaligned_csr(c, (which,))
+        base = _base(q, c, cmin)
+        real = sp.build_layout_fused
+
+        def low(Cb, *a, **k):
+            got = real(Cb, *a, **k)
+            t = Cb.col_indices() if which == "col" else Cb.values()
+            if got[5] is not None and t.data_ptr() % 16 != 0:
+                got[5][got[5] > 0] -= 1
+            return got
+        monkeypatch.setattr(sp, "build_layout_fused", low)
+        out, mk = sp.scores(q, c, cmin=cmin, skip_thr=_thr_key(_kth(base, 2)),
+                            return_skip=True)
+        u = bs.usage()
+        assert mk is None and "exact block maximum" in u["disabled"], u["disabled"]
+        assert torch.equal(out.view(torch.int32), base.view(torch.int32))
+
+    def test_fused_variants_of_each_index_dtype_are_probed(monkeypatch):
+        """int32 and int64 corpora select different layout-kernel variants:
+        each is probed on its first use, and a clean kernel passes both."""
+        _setup(monkeypatch, 64, 16, 64)
+        for i, conv in enumerate((_int32_csr, lambda c: c)):
+            q, c, cmin = _slice(31 + i, 300)
+            c = conv(c)
+            base = _base(q, c, cmin)
+            out, mk = _skip(q, c, cmin, _thr_key(_kth(base, 2)))
+            assert mk is not None and mk.bm_src == "fused"
+            _assert_contract(out, base, _kth(base, 2))
+            assert bs.usage()["model_probes"] == i + 1
+        assert bs.usage()["model_probe_failures"] == 0
+
+    def test_each_block_max_source_is_probed_on_first_use(monkeypatch):
+        """Slices whose maxima come from the fused layout build and slices
+        whose maxima come from `build_bm` are separate variants: each gets
+        its own model probe the first time it is used, and only then."""
+        out, mk, base = _probe_run(monkeypatch)
+        assert mk is not None and mk.bm_src == "fused"
+        assert bs.usage()["model_probes"] == 1
+        with monkeypatch.context() as m:
+            _no_fused(m)
+            out, mk, base = _probe_run(monkeypatch, seed=32)
+            assert mk is not None and mk.bm_src == "block_max"
+            assert bs.usage()["model_probes"] == 2
+            _probe_run(monkeypatch, seed=33)
+            assert bs.usage()["model_probes"] == 2
+        out, mk, base = _probe_run(monkeypatch, seed=34)
+        assert mk.bm_src == "fused" and bs.usage()["model_probes"] == 2
+        assert bs.usage()["model_probe_failures"] == 0
 
     def test_model_probe_catches_skip_path_divergence(monkeypatch):
         """A live cell that differs only on the partly-dead path."""
@@ -1133,6 +1275,7 @@ if _CHILD:
         n_sub = -(-n_rows // sub)
         z8 = torch.zeros((n_q, n_sub), dtype=torch.int8)
         return SimpleNamespace(n_rows=n_rows, n_sub=n_sub, sub=sub, elided=elided,
+                               bm_src="block_max",
                                klive=z8, live=z8, rowany=torch.zeros(n_q, dtype=torch.int8),
                                deadcnt=torch.zeros(n_q, dtype=torch.int32),
                                thr_key=torch.zeros(n_q, dtype=torch.int64))
@@ -1150,7 +1293,8 @@ if _CHILD:
         for n in (65536, 6144):
             ctx = _fake_ctx(n)
             out = torch.empty((8, n))
-            keys.append(bs.compile_key("cpu", q, ptr, prow, pval, out, hot, bptr, ctx))
+            keys.append(bs.compile_key("cpu", q, ptr, prow, pval, out, hot, bptr, ctx,
+                                       cb=c))
         assert bs._bound_meta(1024)["NSP"] != bs._bound_meta(96)["NSP"]
         assert keys[0] != keys[1]
         assert "NSP" in repr(keys[0]) and "num_warps" in repr(keys[0])
@@ -1293,16 +1437,22 @@ if _CHILD:
         assert u["declines"] == 3 and u["probes"] == 1 and u["last_fraction"] < 0.99
 
     def test_probe_slot_keeps_the_in_flight_read(monkeypatch):
-        """The adaptive gate's single pinned slot: a new probe never replaces
-        one that has not been consumed; polling consumes it."""
+        """The adaptive gate's single probe slot: a new probe never replaces
+        one that has not been consumed; polling consumes it. Each sample is
+        the dead fraction since the previous one."""
         _setup(monkeypatch, 64, 16, 64)
-        bs._probe_async(torch.tensor(3), 10)
-        bs._probe_async(torch.tensor(9), 10)            # slot busy: not sampled
+        bs._dev_counters("cpu")
+        bs._DEVCNT["booked"].copy_(torch.tensor([3, 0]))
+        bs._STATS["subblocks"] = 10
+        bs._probe()
+        bs._DEVCNT["booked"].copy_(torch.tensor([9, 0]))
+        bs._STATS["subblocks"] = 20
+        bs._probe()                                      # slot busy: not sampled
         bs._poll_probes()
         assert bs._ADAPT["probe"] is None and bs._ADAPT["frac"] == 0.3
-        bs._probe_async(torch.tensor(9), 10)
+        bs._probe()
         bs._poll_probes()
-        assert bs._ADAPT["frac"] == 0.9
+        assert bs._ADAPT["frac"] == (9 - 3) / (20 - 10)
 
     def test_uniqueness_check(monkeypatch):
         ptr = torch.tensor([0, 2, 3])
@@ -1500,6 +1650,21 @@ if _CHILD:
         _same(off, on)
         assert b["declines"].get("state cannot be full yet") == 2   # 0 then 256 rows
         assert b["slices"] > 0
+
+    def test_e2e_adaptive_gate_declines_identical(tmp_path, monkeypatch):
+        """With a dead-fraction floor no slice reaches, the adaptive gate
+        declines most slices (re-probing every second one) while others are
+        scored skipped: outputs identical to skipping off."""
+        _cpu_topk(monkeypatch)
+        searches = [_dot(k=5)]
+        off, _ = _run(tmp_path, monkeypatch, searches, "g", "off")
+        monkeypatch.setenv("NOVA_BF_SPARSE_BLOCK_SKIP_MIN_DEAD", "0.999")
+        monkeypatch.setenv("NOVA_BF_SPARSE_BLOCK_SKIP_REPROBE", "2")
+        on, b = _run(tmp_path, monkeypatch, searches, "g", "on")
+        _same(off, on)
+        a = b["adaptive"]
+        assert a["min_dead"] == 0.999 and a["declines"] > 0 and a["probes"] > 0, b
+        assert b["slices"] > 0 and b["disabled"] is None and b["check_failures"] == 0, b
 
     def test_e2e_skip_config_fails_before_any_read(tmp_path, monkeypatch):
         """K4: bad skip settings raise from `run_compute` before the queries
@@ -2219,10 +2384,12 @@ if _CHILD:
 
 if _CHILD:
     def test_dead_program_count_matches_bruteforce(monkeypatch):
-        """book() groups the bound's verdict into (query, DOC_BLOCK) programs:
-        a program is dead iff every in-slice sub-block is dead; the padded tail
-        of the last program counts as not live (the kernel's bits == 0 test)."""
-        from types import SimpleNamespace
+        """The bound's device counters group its verdict into (query,
+        DOC_BLOCK) programs: a program is dead iff every in-slice sub-block
+        is dead; the padded tail of the last program counts as not live (the
+        kernel's bits == 0 test). Query row q has one token whose sub-block
+        maxima are 1 where `live` wants a live sub-block and 0 elsewhere,
+        against a threshold of 0.5."""
         from nova_bf import sparse_block_skip as bs
         from nova_bf import sparse_posting_triton as sp
 
@@ -2230,12 +2397,21 @@ if _CHILD:
         for sub, n_sub, n_q, p in [(64, 128, 9, 0.9), (64, 13, 5, 0.5),
                                    (16, 70, 4, 0.97), (512, 3, 6, 0.3)]:
             bs.reset()
+            bs.configure("on", sub=sub)
             live = (torch.rand(n_q, n_sub, generator=g) > p).to(torch.int8)
             live[0] = 0                                   # one fully dead row
-            ctx = SimpleNamespace(live=live.flatten(), sub=sub, n_sub=n_sub,
-                                  deadcnt=(live == 0).sum(1).to(torch.int32),
-                                  elided=True)
-            monkeypatch.setattr(bs, "_probe_async", lambda *a, **k: None)
+            q = torch.sparse_csr_tensor(
+                torch.arange(n_q + 1), torch.arange(n_q),
+                torch.ones(n_q, dtype=torch.float32), size=(n_q, n_q))
+            plan = bs.query_plan(q)
+            assert torch.equal(plan[1], torch.arange(n_q))    # token q -> row q
+            bm = live.to(torch.float32).flatten().view(torch.int32)
+            key = _thr_key(torch.full((n_q,), 0.5, dtype=torch.float32))
+            got_live, rowany, deadcnt = bs.run_bound(q, bm, n_sub, key, plan)
+            assert torch.equal(got_live.view(n_q, n_sub), live)
+            ctx = bs.SkipMask(got_live, got_live, rowany, deadcnt, key, sub, n_sub,
+                              n_sub * sub, True, None)
+            monkeypatch.setattr(bs, "_probe", lambda *a, **k: None)
             bs.book(ctx, n_q)
             nsb = max(1, sp.DOC_BLOCK // sub)
             want_dead = want_prog = 0
