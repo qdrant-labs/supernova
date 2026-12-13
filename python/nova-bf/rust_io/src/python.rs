@@ -1265,8 +1265,137 @@ impl MvBuffers {
     }
 }
 
+/// One byte-buffer argument of `remap_sparse_into`, borrowed for the call.
+fn remap_bytes(obj: &Bound<'_, PyAny>, name: &str, writable: bool) -> PyResult<PyBuffer<u8>> {
+    let b = PyBuffer::<u8>::get(obj)
+        .map_err(|e| PyTypeError::new_err(format!("{name} must expose a byte buffer: {e}")))?;
+    if !b.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!("{name} must be C-contiguous")));
+    }
+    if writable && b.readonly() {
+        return Err(PyValueError::new_err(format!("{name} must be writable")));
+    }
+    if b.len_bytes() % 4 != 0 || (b.buf_ptr() as usize) % 4 != 0 {
+        return Err(PyValueError::new_err(format!("{name} must hold aligned 4-byte entries")));
+    }
+    Ok(b)
+}
+
+/// How many entries `remap_sparse_into` keeps for these token ids and this
+/// lookup table, counted with the GIL released (see `remap::count_kept`):
+/// the size to give its outputs. `indices`: a byte buffer of 4-byte token
+/// ids as stored; `lut`: the int32 table `remap_sparse_into` takes.
+#[pyfunction]
+fn remap_sparse_count(py: Python<'_>, indices: &Bound<'_, PyAny>, lut: &Bound<'_, PyAny>)
+    -> PyResult<u64> {
+    let lt = PyBuffer::<i32>::get(lut)
+        .map_err(|e| PyTypeError::new_err(format!("lut must be an int32 array: {e}")))?;
+    if !lt.is_c_contiguous() {
+        return Err(PyValueError::new_err("lut must be C-contiguous"));
+    }
+    let ix = remap_bytes(indices, "indices", false)?;
+    let (lt_a, lt_n) = (lt.buf_ptr() as usize, lt.item_count());
+    let (ix_a, ix_n) = (ix.buf_ptr() as usize, ix.len_bytes() / 4);
+    let r = py.allow_threads(move || {
+        // SAFETY: both buffers are pinned by their PyBuffer (alive until
+        // after this closure), C-contiguous and aligned for their entry type.
+        let lut = unsafe { std::slice::from_raw_parts(lt_a as *const i32, lt_n) };
+        let indices = unsafe { std::slice::from_raw_parts(ix_a as *const u32, ix_n) };
+        crate::remap::count_kept(indices, lut)
+    });
+    drop((lt, ix));
+    r.map_err(PyValueError::new_err)
+}
+
+/// Remap a decoded sparse file's CSR into a query vocabulary, with the GIL
+/// released (see `remap::remap_csr`). `indptr` / `out_indptr`: int64 arrays
+/// of rows + 1; `indices`, `values`: byte buffers of 4-byte entries (token
+/// ids as stored, float32 weights); `lut`: an int32 array mapping a token id
+/// to its output column or a negative value; `out_indices` / `out_values`:
+/// writable byte buffers of at least as many 4-byte entries as the remap
+/// keeps (`remap_sparse_count`); entries of them past the `nnz` kept may be
+/// overwritten.
+/// Returns `(nnz, sorted_unique, finite, vmin, vmax)`. Raises ValueError for
+/// arguments it refuses; the outputs are then unspecified.
+#[pyfunction]
+#[pyo3(signature = (indptr, indices, values, lut, out_indptr, out_indices, out_values, signed_ids=false))]
+#[allow(clippy::too_many_arguments)]
+fn remap_sparse_into(
+    py: Python<'_>,
+    indptr: &Bound<'_, PyAny>,
+    indices: &Bound<'_, PyAny>,
+    values: &Bound<'_, PyAny>,
+    lut: &Bound<'_, PyAny>,
+    out_indptr: &Bound<'_, PyAny>,
+    out_indices: &Bound<'_, PyAny>,
+    out_values: &Bound<'_, PyAny>,
+    signed_ids: bool,
+) -> PyResult<(u64, bool, bool, f32, f32)> {
+    let ip = PyBuffer::<i64>::get(indptr)
+        .map_err(|e| PyTypeError::new_err(format!("indptr must be an int64 array: {e}")))?;
+    let op = PyBuffer::<i64>::get(out_indptr)
+        .map_err(|e| PyTypeError::new_err(format!("out_indptr must be an int64 array: {e}")))?;
+    let lt = PyBuffer::<i32>::get(lut)
+        .map_err(|e| PyTypeError::new_err(format!("lut must be an int32 array: {e}")))?;
+    if !ip.is_c_contiguous() || !op.is_c_contiguous() || !lt.is_c_contiguous() {
+        return Err(PyValueError::new_err("indptr, out_indptr and lut must be C-contiguous"));
+    }
+    if op.readonly() {
+        return Err(PyValueError::new_err("out_indptr must be writable"));
+    }
+    let ix = remap_bytes(indices, "indices", false)?;
+    let vl = remap_bytes(values, "values", false)?;
+    let oi = remap_bytes(out_indices, "out_indices", true)?;
+    let ov = remap_bytes(out_values, "out_values", true)?;
+    // No output may overlap another buffer of the call.
+    let span = |p: usize, n: usize| (p, p + n);
+    let ins = [
+        span(ip.buf_ptr() as usize, ip.len_bytes()),
+        span(lt.buf_ptr() as usize, lt.len_bytes()),
+        span(ix.buf_ptr() as usize, ix.len_bytes()),
+        span(vl.buf_ptr() as usize, vl.len_bytes()),
+    ];
+    let outs = [
+        span(op.buf_ptr() as usize, op.len_bytes()),
+        span(oi.buf_ptr() as usize, oi.len_bytes()),
+        span(ov.buf_ptr() as usize, ov.len_bytes()),
+    ];
+    let hit = |a: (usize, usize), b: (usize, usize)| a.0 < b.1 && b.0 < a.1 && a.0 != a.1 && b.0 != b.1;
+    for (i, o) in outs.iter().enumerate() {
+        if ins.iter().any(|x| hit(*o, *x)) || outs.iter().skip(i + 1).any(|x| hit(*o, *x)) {
+            return Err(PyValueError::new_err("an output buffer overlaps another buffer"));
+        }
+    }
+    let (ip_a, ip_n) = (ip.buf_ptr() as usize, ip.item_count());
+    let (op_a, op_n) = (op.buf_ptr() as usize, op.item_count());
+    let (lt_a, lt_n) = (lt.buf_ptr() as usize, lt.item_count());
+    let (ix_a, ix_n) = (ix.buf_ptr() as usize, ix.len_bytes() / 4);
+    let (vl_a, vl_n) = (vl.buf_ptr() as usize, vl.len_bytes() / 4);
+    let (oi_a, oi_n) = (oi.buf_ptr() as usize, oi.len_bytes() / 4);
+    let (ov_a, ov_n) = (ov.buf_ptr() as usize, ov.len_bytes() / 4);
+    let r = py.allow_threads(move || {
+        // SAFETY: every buffer is pinned by its PyBuffer (alive until after
+        // this closure), C-contiguous and aligned for its entry type; the
+        // outputs are writable and overlap nothing else.
+        let indptr = unsafe { std::slice::from_raw_parts(ip_a as *const i64, ip_n) };
+        let lut = unsafe { std::slice::from_raw_parts(lt_a as *const i32, lt_n) };
+        let indices = unsafe { std::slice::from_raw_parts(ix_a as *const u32, ix_n) };
+        let values = unsafe { std::slice::from_raw_parts(vl_a as *const f32, vl_n) };
+        let out_indptr = unsafe { std::slice::from_raw_parts_mut(op_a as *mut i64, op_n) };
+        let out_indices = unsafe { std::slice::from_raw_parts_mut(oi_a as *mut i32, oi_n) };
+        let out_values = unsafe { std::slice::from_raw_parts_mut(ov_a as *mut f32, ov_n) };
+        crate::remap::remap_csr(indptr, indices, values, lut, signed_ids, out_indptr,
+                                out_indices, out_values)
+    });
+    drop((ip, op, lt, ix, vl, oi, ov));
+    let r = r.map_err(PyValueError::new_err)?;
+    Ok((r.nnz, r.sorted_unique, r.finite, r.vmin, r.vmax))
+}
+
 #[pymodule]
 fn _rust_fetch(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(remap_sparse_into, m)?)?;
+    m.add_function(wrap_pyfunction!(remap_sparse_count, m)?)?;
     m.add_function(wrap_pyfunction!(chunk_spans, m)?)?;
     m.add_function(wrap_pyfunction!(sparse_plan, m)?)?;
     m.add_function(wrap_pyfunction!(decode_sparse_into, m)?)?;

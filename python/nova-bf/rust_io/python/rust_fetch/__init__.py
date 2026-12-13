@@ -9,13 +9,16 @@ from ._rust_fetch import (Client, CorruptParquet, DensePlan, InvalidData, Landed
                           MultiVectorPlan, NonFiniteValues, SparsePlan, UnsupportedLayout,
                           __version__,
                           chunk_spans, decode_multivector_into, decode_sparse_into,
-                          multivector_plan, sparse_plan)
+                          multivector_plan, remap_sparse_count, remap_sparse_into,
+                          sparse_plan)
 
 __all__ = ["Client", "CorruptParquet", "DensePlan", "InvalidData", "Landed",
            "MultiVectorPlan", "NonFiniteValues", "SparsePlan", "UnsupportedLayout", "__version__", "chunk_spans",
            "decode_multivector", "decode_multivector_into", "decode_sparse",
            "decode_sparse_into", "multivector_plan", "multivector_plan_from_image",
-           "read_dense", "read_multivector", "read_sparse", "sparse_plan",
+           "read_dense", "read_multivector", "read_sparse", "remap_sparse_count",
+           "remap_sparse_into",
+           "sparse_plan",
            "sparse_plan_from_image"]
 
 
