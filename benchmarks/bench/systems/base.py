@@ -212,9 +212,9 @@ _add(SystemSpec("novabf", "novabf", None, ("dense", "sparse", "multivector", "fi
 
 
 # The label summary.md shows for a system. `+proj` marks the query-vocabulary projection
-# (nova-bf's own functions, timed reader-side). "(ours: ...)" names every part of the leg that
-# is our code, not the library as released: the SPARe batched modes and nosync fix, PyLate's
-# scores-batched and ownpad variants, and harness optimizations an entry turns on explicitly
+# (nova-bf's own functions and its Rust remap, timed reader-side). "(ours: ...)" names every
+# part of the leg that is our code, not the library as released: the SPARe batched modes and
+# nosync fix, PyLate's scores-batched and ownpad variants, and harness optimizations an entry turns on explicitly
 # (union compaction, overlapped copies). Defaults are never tagged.
 OURS_KNOB_VALUES = {
     "spare_mode": {"dot": "SPARe batched", "iterative": "SPARe batched",

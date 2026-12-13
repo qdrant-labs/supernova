@@ -15,10 +15,16 @@ Files are decoded either from an Arrow table (``table_csr``) or, in native
 read mode, by rust_fetch's sparse decoder straight into the block
 (``native_csr``); both give the same block.
 
+With ``--sparse-project query-vocab`` (``ProjectingCodec``) each file is remapped onto the
+queries' vocabulary by nova-bf's own remap, as nova-bf's scan runs it: the Rust remap
+(rust_fetch) writing straight into the block, with nova-bf's Python fallback where nova-bf
+would fall back (e.g. rows that need coalescing).
+
 Queries are canonicalized at load time by sorting indices and summing
 duplicates, as required for cuVS. Corpus rows remain unchanged.
 """
 
+import os
 from dataclasses import dataclass
 
 import numpy as np
@@ -272,7 +278,8 @@ def native_csr_projected(read_into, plan, column, vocab, lut, remap, out=None, s
     """``table_csr_projected`` with rust_fetch's sparse decoder: the file decodes into
     temporary CSR arrays (row offsets int64, indices at their stored width, values as
     stored, as the Arrow path hands them to ``remap``), then is projected and packed into
-    ``out`` exactly as ``table_csr_projected`` does. ``read_into`` as in ``native_csr``."""
+    ``out`` exactly as ``table_csr_projected`` does. ``read_into`` as in ``native_csr``.
+    ``stats.project``: remap + packing time."""
     n = plan.n_rows
     if n == 0:
         raise ValueError(f"column {column!r} has no rows")
@@ -288,18 +295,9 @@ def native_csr_projected(read_into, plan, column, vocab, lut, remap, out=None, s
         idx = idx.astype(plan.index_dtype)
     vdt = np.dtype(plan.value_dtype)
     t0 = now()
-    offs, idx, val = remap(offs, idx, val, vocab, lut)
+    x = remap(offs, idx, val, vocab, lut, vdt, column, out, stats)
     if stats is not None:
         stats.add("project", now() - t0)
-    kept = len(idx)
-    if kept > INT32_MAX:
-        raise ValueError(f"column {column!r}: {kept} nonzeros kept in one file, more than "
-                         "int32 CSR (cuVS's sparse brute force) can index")
-    x = new_packed(n, kept, vdt, out)
-    c = unpack(x)
-    np.copyto(c.indptr, offs, casting="unsafe")
-    np.copyto(c.indices, idx, casting="unsafe")
-    np.copyto(c.values, val, casting="same_kind")
     set_n_cols(x, len(vocab))
     _proj(x)[:] = (PROJ_MAGIC, stored)
     return x
@@ -388,14 +386,138 @@ def nova_bf_projection():
     return _build_query_vocab, _build_vocab_lut, _remap_sparse_file
 
 
+# Fallback reasons (nova-bf's own wording) that mean the rust_fetch extension is missing or
+# older than nova-bf, so the baselines would get a slower remap than nova-bf runs. Each such
+# file is counted in project_remap_unavailable, which a leg check requires to be 0.
+REMAP_UNAVAILABLE = ("no rust_fetch extension", "extension lacks the remap")
+# Counter keys (Stages, summed across reader processes): files remapped natively, files
+# remapped by the Python fallback, and per fallback reason ("project_fallback:<reason>").
+PROJECT_NATIVE = "project_native_files"
+PROJECT_FALLBACK = "project_fallback_files"
+PROJECT_UNAVAILABLE = "project_remap_unavailable"
+PROJECT_REASON = "project_fallback:"
+# nova-bf's native remap returns nothing without a reason when it declines a file: its rows
+# need coalescing (unsorted or duplicate columns), or the extension refused an argument,
+# which needs inputs (negative ids, mismatched lengths) the harness's own checks reject first.
+NATIVE_DECLINED = "native declined (rows need coalescing)"
+
+
+def fallback_reasons(st):
+    """``{reason: files}`` from a ``Stages.as_dict()``'s ``project_fallback:*`` counters."""
+    return {k[len(PROJECT_REASON):]: int(v) for k, v in sorted(st.items())
+            if k.startswith(PROJECT_REASON)}
+
+
+def _count(stats, why):
+    """Count one remapped file: natively (``why`` None) or by the fallback, and why. Every
+    counter is added on every file, so a pass that projected reads 0, never blank."""
+    if stats is None:
+        return
+    stats.add(PROJECT_NATIVE, int(why is None))
+    stats.add(PROJECT_FALLBACK, int(why is not None))
+    stats.add(PROJECT_UNAVAILABLE, int(why in REMAP_UNAVAILABLE))
+    if why is not None:
+        stats.add(PROJECT_REASON + why, 1)
+
+
+def native_remap_missing():
+    """Why nova-bf's Rust remap is unavailable in this process (in nova-bf's words: no
+    rust_fetch extension, or one older than nova-bf without the remap), or None. None too
+    when ``NOVA_BF_NO_SPARSE_NATIVE_REMAP`` turns the native remap off on purpose."""
+    from nova_bf.compute import _native_remap_fn, _rust_fetch_importable
+    if os.environ.get("NOVA_BF_NO_SPARSE_NATIVE_REMAP") or _native_remap_fn() is not None:
+        return None
+    return REMAP_UNAVAILABLE[1] if _rust_fetch_importable() else REMAP_UNAVAILABLE[0]
+
+
+def _check_kept(kept, column):
+    if kept > INT32_MAX:
+        raise ValueError(f"column {column!r}: {kept} nonzeros kept in one file, more than "
+                         "int32 CSR (cuVS's sparse brute force) can index")
+
+
+def nova_bf_remap():
+    """nova-bf's per-file remap, chosen as nova-bf's scan chooses it, and packed.
+
+    Returns ``pack(offs, idx, val, vocab, lut, vdt, column, out=None, stats=None)``: the
+    file's CSR remapped onto ``vocab`` and packed (``new_packed`` into ``out`` or a new
+    array; n_cols and the projection marks are the caller's). When nova-bf's
+    ``_native_remap_reason`` allows it, the rust_fetch extension counts the kept entries
+    and then writes them straight into the packed block's indices / values (as nova-bf's
+    scan writes into its host pool); the offsets go through a small int64 array. Else, or
+    when the extension declines the file (rows that need coalescing), nova-bf's Python
+    ``_remap_sparse_file`` remaps into arrays that are then copied in, and the block holds
+    nothing the declined native attempt wrote. Both give the same block contents (header,
+    offsets, indices, values) byte for byte; unused padding in a reused buffer may differ.
+
+    Each file is counted in ``stats`` (the ``PROJECT_*`` keys). The extension is imported
+    here, once per process (nova-bf caches the module per process), so the first timed
+    file does not pay for it. Non-finite values pass through as the Python path passes
+    them (nova-bf's own scan refuses them; the harness never did)."""
+    try:
+        from nova_bf.compute import (_lut_table_for, _native_remap_count, _native_remap_into,
+                                     _native_remap_reason, _remap_sparse_file,
+                                     _rust_fetch_module)
+    except ImportError as e:
+        raise SystemExit(f"--sparse-project query-vocab imports nova-bf's projection "
+                         f"(nova_bf.compute) and it is not importable here ({e}); install "
+                         "python/nova-bf in this venv") from e
+    _rust_fetch_module()
+
+    def pack(offs, idx, val, vocab, lut, vdt, column, out=None, stats=None):
+        n = len(offs) - 1
+        # the extension's preconditions, met here when that needs no copy (Arrow and the
+        # native decoder already hand over contiguous int64 offsets)
+        offs = np.ascontiguousarray(offs, dtype=np.int64)
+        idx, val = np.ascontiguousarray(idx), np.ascontiguousarray(val)
+        why = _native_remap_reason(offs, idx, val, vocab, lut)
+        if why is None and val.dtype == np.dtype(vdt):
+            table = _lut_table_for(lut, vocab)
+            kept = _native_remap_count(idx, table)
+            if kept is not None:
+                _check_kept(kept, column)
+                x = new_packed(n, kept, vdt, out)
+                c = unpack(x)
+                new_offs = np.empty(n + 1, np.int64)
+                done = _native_remap_into(offs, idx, val, table, new_offs, c.indices,
+                                          c.values, kept)
+                if done is not None:
+                    np.copyto(c.indptr, new_offs, casting="unsafe")
+                    _count(stats, None)
+                    return x
+                # declined after writing into the block: clear a caller's buffer, so the
+                # block repacked into it below (never larger than this one) carries
+                # nothing of this attempt
+                del c
+                if out is not None:
+                    x[HEADER_BYTES:] = 0
+            why = NATIVE_DECLINED
+        elif why is None:
+            why = f"value type {val.dtype}, block {np.dtype(vdt)}"
+        _count(stats, why)
+        offs, idx, val = _remap_sparse_file(offs, idx, val, vocab, lut)
+        _check_kept(len(idx), column)
+        x = new_packed(n, len(idx), vdt, out)
+        c = unpack(x)
+        np.copyto(c.indptr, offs, casting="unsafe")
+        np.copyto(c.indices, idx, casting="unsafe")
+        np.copyto(c.values, val, casting="same_kind")
+        return x
+
+    return pack
+
+
 def table_csr_projected(table, column, vocab, lut, remap, out=None, stats=None):
     """``table_csr`` with nova-bf's query-vocabulary projection between decode and pack.
 
-    ``remap`` (nova-bf's ``_remap_sparse_file``, with ``lut``) drops columns no query uses,
-    renumbers the rest to their position in ``vocab``, and sums duplicates. Every row is kept
-    (possibly empty), so row counts and ids do not change. Same input checks as ``table_csr``
-    on the stored data; the int32 limit applies to kept nonzeros. n_cols = ``len(vocab)``;
-    the header records the stored nonzero count. ``stats.project``: concatenation + remap time."""
+    ``remap`` (``nova_bf_remap()``'s ``pack``: nova-bf's Rust remap writing straight into the
+    block, or its Python ``_remap_sparse_file`` where nova-bf would fall back, with ``lut``)
+    drops columns no query uses, renumbers the rest to their position in ``vocab``, sums
+    duplicates, packs the block into ``out`` and counts the file in ``stats``. Every row is
+    kept (possibly empty), so row counts and ids do not change. Same input checks as
+    ``table_csr`` on the stored data; the int32 limit applies to kept nonzeros. n_cols =
+    ``len(vocab)``; the header records the stored nonzero count. ``stats.project``:
+    concatenation + remap + packing time (the Rust remap packs as it remaps)."""
     chunked = table.column(column)
     _check_type(chunked.type, column)
     n = len(chunked)
@@ -421,18 +543,9 @@ def table_csr_projected(table, column, vocab, lut, remap, out=None, stats=None):
         val = np.concatenate([v for _, _, v in parts])
     if val.dtype != vdt:  # float64 -> float32, as nova-bf narrows before its remap
         val = val.astype(vdt)
-    offs, idx, val = remap(offs, idx, val, vocab, lut)
+    x = remap(offs, idx, val, vocab, lut, vdt, column, out, stats)
     if stats is not None:
         stats.add("project", now() - t0)
-    kept = len(idx)
-    if kept > INT32_MAX:
-        raise ValueError(f"column {column!r}: {kept} nonzeros kept in one file, more than "
-                         "int32 CSR (cuVS's sparse brute force) can index")
-    x = new_packed(n, kept, vdt, out)
-    c = unpack(x)
-    np.copyto(c.indptr, offs, casting="unsafe")
-    np.copyto(c.indices, idx, casting="unsafe")
-    np.copyto(c.values, val, casting="same_kind")
     set_n_cols(x, len(vocab))
     _proj(x)[:] = (PROJ_MAGIC, stored)
     return x
@@ -442,9 +555,10 @@ class ProjectingCodec(SparseCodec):
     """``SparseCodec`` for ``--sparse-project query-vocab``.
 
     Decodes each file through ``table_csr_projected`` against ``vocab`` (the queries' sorted
-    distinct columns). Only ``vocab`` is pickled; each process builds the lookup table once,
-    at reader start-up, outside every timed pass. ``decode_stats`` asks sources.py to pass
-    ``stats``. Slot sizes stay the unprojected bounds (a projected block is never larger)."""
+    distinct columns), remapping each with ``nova_bf_remap()`` (the Rust remap nova-bf runs,
+    with its Python fallback). Only ``vocab`` is pickled; each process builds the lookup
+    table and imports the extension once, at reader start-up, outside every timed pass.
+    ``decode_stats`` asks sources.py to pass ``stats``. Slot sizes stay the unprojected bounds (a projected block is never larger)."""
 
     decode_stats = True
 
@@ -453,7 +567,8 @@ class ProjectingCodec(SparseCodec):
         self._prepare()
 
     def _prepare(self):
-        _, build_lut, self._remap = nova_bf_projection()
+        _, build_lut, _ = nova_bf_projection()
+        self._remap = nova_bf_remap()
         self.lut = build_lut(self.vocab)  # None when nova-bf would use searchsorted
 
     def __getstate__(self):

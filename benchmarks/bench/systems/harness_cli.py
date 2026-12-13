@@ -193,7 +193,11 @@ def parse_args(argv=None):
                          "the file as stored) or query-vocab (ABLATION: every corpus file and "
                          "the queries projected onto the queries' vocabulary by nova-bf's own "
                          "code, imported from nova_bf.compute: columns no query uses dropped, "
-                         "the rest renumbered; reader side, per file, inside convert_s, "
+                         "the rest renumbered; per file, the Rust remap nova-bf's scan runs, "
+                         "with its Python fallback where nova-bf falls back (e.g. rows that "
+                         "need coalescing), counted in project_native_files / "
+                         "project_fallback_files / project_fallback_reasons; refused if "
+                         "rust_fetch lacks the remap; reader side, inside convert_s, "
                          "measured as project_s). Recorded as sparse_project")
     ap.add_argument("--pylate-mode", choices=pylate_engine.PYLATE_MODES, default=None,
                     help="--backend pylate: rerank-released (pylate.rank.rerank as "
@@ -932,6 +936,16 @@ def _main(argv=None):
             xq_raw = xq
             xq, vocab = sparse.project_queries(xq_raw)
             codec = sparse.ProjectingCodec(vocab)
+            # the baselines get the remap nova-bf's scan runs (its Rust one); an extension
+            # without it would hand them nova-bf's slower Python fallback for every file,
+            # so refuse now, as a missing rust_fetch is refused above
+            missing = sparse.native_remap_missing()
+            if missing:
+                raise SystemExit(f"--sparse-project query-vocab: nova-bf's Rust remap is "
+                                 f"unavailable ({missing}): every file would fall back to "
+                                 "the slower Python remap. Rebuild rust_fetch with `make bf` "
+                                 "(NOVA_BF_NO_SPARSE_NATIVE_REMAP=1 runs the Python remap "
+                                 "on purpose)")
             print(f"NOTE: --sparse-project query-vocab: {len(vocab)} query columns (of "
                   f"width {xq_raw.n_cols}); corpus columns outside them are dropped",
                   file=sys.stderr)
@@ -1241,6 +1255,9 @@ def _main(argv=None):
             trace = info.pop("trace")
             if args.sparse_project != "off" and info["project_s"] == "":
                 info["project_s"] = 0.0
+                info.update(dict.fromkeys((sparse.PROJECT_NATIVE, sparse.PROJECT_FALLBACK,
+                                           sparse.PROJECT_UNAVAILABLE), 0),
+                            project_fallback_reasons="{}")
             # after the pass, outside its timed span
             recall = results_io.gt_recall(I, gt) if gt is not None and not short else ""
             # a library the pass loaded lazily: still one copy, or no row

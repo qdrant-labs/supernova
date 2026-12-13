@@ -430,6 +430,8 @@ MUST_BE_ZERO = {
     "cuvs_filter_small_k_calls": "a cuVS prefilter call with k <= 256 can meet raft's CSR "
                                  "select_k short-row bug (baselines/README.md)",
     "filter_mask_overflows": "a mask sent outside the reader's ring slot (bench/data/filters/reader.py)",
+    "project_remap_unavailable": "a --sparse-project file remapped by nova-bf's Python fallback "
+                                 "because rust_fetch lacks the Rust remap nova-bf runs",
 }
 HARNESS_EVENT_COLS = ("h2d_overlapped", "sync_waits")   # the EVENT_FIELDS not named *_s
 # the mode columns the attribution reads: batching part, device widen, overlap, cuVS device merge

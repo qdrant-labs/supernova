@@ -159,7 +159,8 @@ def test_cli_end_to_end(corpus, tmp_path, capsys, regime, extra):
     blank |= {"engine_host_s"}  # resident (GPU-path) backends only
     blank |= {"device_merge_s"}  # cuVS's own recipe (--cuvs-merge device) only
     blank |= {"nnz", "nnz_kept"}  # dense: no nonzeros to count (--modality sparse only)
-    blank |= {"project_s"}  # --sparse-project query-vocab only
+    blank |= {"project_s", "project_native_files", "project_fallback_files",
+              "project_remap_unavailable", "project_fallback_reasons"}  # --sparse-project only
     blank |= {"tokens", "pylate_calls", "pylate_calls_max_block"}  # multivector / --backend pylate only
     blank |= {"spare_plan_s", "spare_score_s", "spare_topk_s"}  # --backend spare stage events only
     # --filter only (tests/test_filtered_run.py): measured only when filtering

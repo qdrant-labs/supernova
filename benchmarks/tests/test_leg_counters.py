@@ -11,11 +11,13 @@ def _harness_leg_files(tmp_path, extra):
     from bench import leg as L
     d = tmp_path
     cols = ["warmup", "warmup_files", "n_files", "total_s", "verified", "bytes",
-            "cuvs_filter_small_k_calls", "filter_mask_overflows"]
+            "cuvs_filter_small_k_calls", "filter_mask_overflows", "project_remap_unavailable"]
     rows = [{"warmup": 1, "warmup_files": 1, "n_files": 1, "total_s": 0.1, "verified": "",
-             "bytes": 0, "cuvs_filter_small_k_calls": 0, "filter_mask_overflows": 0},
+             "bytes": 0, "cuvs_filter_small_k_calls": 0, "filter_mask_overflows": 0,
+             "project_remap_unavailable": ""},
             {"warmup": 0, "warmup_files": 1, "n_files": 2, "total_s": 1.0, "verified": "",
-             "bytes": 0, "cuvs_filter_small_k_calls": 0, "filter_mask_overflows": 0, **extra}]
+             "bytes": 0, "cuvs_filter_small_k_calls": 0, "filter_mask_overflows": 0,
+             "project_remap_unavailable": "", **extra}]
     with open(d / "t.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
@@ -34,7 +36,8 @@ def _harness_leg_files(tmp_path, extra):
     return failures
 
 
-@pytest.mark.parametrize("col", ["cuvs_filter_small_k_calls", "filter_mask_overflows"])
+@pytest.mark.parametrize("col", ["cuvs_filter_small_k_calls", "filter_mask_overflows",
+                                 "project_remap_unavailable"])
 def test_a_nonzero_must_be_zero_counter_fails_the_leg(tmp_path, col):
     assert _harness_leg_files(tmp_path, {}) == []
     f = _harness_leg_files(tmp_path, {col: 3})

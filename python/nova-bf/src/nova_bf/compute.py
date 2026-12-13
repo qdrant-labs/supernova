@@ -932,6 +932,53 @@ def _native_remap_reason(row_offsets, indices, values, vocab, lut) -> str | None
     return None
 
 
+def _native_remap_refused(exc) -> None:
+    """Count an argument the extension refused, keyed without its numbers so
+    that one reason is one entry."""
+    _native_remap_declined(
+        "refused: " + "".join("N" if c.isdigit() else c for c in str(exc)))
+
+
+def _native_remap_count(indices, table) -> int | None:
+    """How many entries the native remap keeps for `indices` against the LUT
+    `table` (the size to give its outputs), or None when the extension refuses
+    them. The caller must check _native_remap_reason first."""
+    count_fn, _ = _native_remap_fn()
+    try:
+        return int(count_fn(indices.view(np.uint8), table))
+    except ValueError as exc:
+        _native_remap_refused(exc)
+        return None
+
+
+def _native_remap_into(row_offsets, indices, values, table, out_offsets, out_idx,
+                       out_val, nnz_kept):
+    """Run the native remap into caller-provided outputs: `out_offsets` int64
+    of rows + 1, `out_idx` / `out_val` of at least `nnz_kept` entries (from
+    _native_remap_count) of the table's dtype / float32. Their memory may be
+    anywhere (a pool buffer, a caller's packed block).
+
+    Returns `(nnz, finite, range)` when the rows came out sorted and unique,
+    else None: the extension refused the arguments or the rows need
+    coalescing (both counted as fallbacks), and the outputs then hold
+    unspecified data. `range` as in _remap_sparse_native."""
+    _, fn = _native_remap_fn()
+    try:
+        nnz, sorted_unique, finite, vmin, vmax = fn(
+            row_offsets, indices.view(np.uint8), values.view(np.uint8), table,
+            out_offsets, out_idx.view(np.uint8), out_val.view(np.uint8),
+            indices.dtype == np.dtype(np.int32))
+    except ValueError as exc:
+        _native_remap_refused(exc)
+        return None
+    if not sorted_unique:
+        _native_remap_declined("rows need coalescing")
+        return None
+    if nnz != nnz_kept:
+        raise RuntimeError(f"native sparse remap kept {nnz} entries, counted {nnz_kept}")
+    return nnz, bool(finite), (None if nnz == 0 else (float(max(vmax, -vmin)), float(vmin)))
+
+
 def _remap_sparse_native(row_offsets, indices, values, vocab, lut, pool=None):
     """Remap a decoded sparse file using the native extension.
 
@@ -950,20 +997,12 @@ def _remap_sparse_native(row_offsets, indices, values, vocab, lut, pool=None):
     """
     from nova_bf import sparse_host_pool
 
-    def refused(exc):
-        # Keyed without its numbers, so one reason is one entry.
-        _native_remap_declined(
-            "refused: " + "".join("N" if c.isdigit() else c for c in str(exc)))
-
-    count_fn, fn = _native_remap_fn()
     table = _lut_table_for(lut, vocab)
     n_rows = len(row_offsets) - 1
     # Count the entries the remap keeps first, so the outputs (a pool buffer
     # or arrays of their own) hold exactly those rather than the whole file.
-    try:
-        nnz_kept = int(count_fn(indices.view(np.uint8), table))
-    except ValueError as exc:
-        refused(exc)
+    nnz_kept = _native_remap_count(indices, table)
+    if nnz_kept is None:
         return None, False
     new_offsets = np.empty(n_rows + 1, dtype=np.int64)
     held = sparse_host_pool.reserve(pool, n_rows, nnz_kept, table.dtype, values.dtype)
@@ -975,26 +1014,16 @@ def _remap_sparse_native(row_offsets, indices, values, vocab, lut, pool=None):
         out_idx = np.empty(nnz_kept, dtype=table.dtype)
         out_val = np.empty(nnz_kept, dtype=np.float32)
     try:
-        try:
-            nnz, sorted_unique, finite, vmin, vmax = fn(
-                row_offsets, indices.view(np.uint8), values.view(np.uint8), table,
-                new_offsets, out_idx.view(np.uint8), out_val.view(np.uint8),
-                indices.dtype == np.dtype(np.int32))
-        except ValueError as exc:
-            refused(exc)
-            sorted_unique = None
-        if sorted_unique is False:
-            _native_remap_declined("rows need coalescing")
-        if not sorted_unique:
+        r = _native_remap_into(row_offsets, indices, values, table, new_offsets,
+                               out_idx, out_val, nnz_kept)
+        if r is None:
             if buf is not None:
                 buf.release()
             return None, pool_declined
-        if nnz != nnz_kept:
-            raise RuntimeError(f"native sparse remap kept {nnz} entries, counted {nnz_kept}")
+        nnz, finite, rng = r
         out = {"offsets": new_offsets, "indices": out_idx, "values": out_val,
-               "finite": bool(finite), "buffer": buf, "pool_offsets": pool_offsets,
-               "range": (None if nnz == 0 else
-                         (float(max(vmax, -vmin)), float(vmin)))}
+               "finite": finite, "buffer": buf, "pool_offsets": pool_offsets,
+               "range": rng}
         if buf is not None:
             np.copyto(pool_offsets, new_offsets, casting="unsafe")
     except BaseException:

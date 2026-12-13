@@ -2,6 +2,7 @@
 (run_pass), its time split into stall / engine_call / merge / other, plus per-file trace rows.
 """
 
+import json
 import resource
 import time
 import warnings
@@ -510,9 +511,19 @@ def run_pass(source, backend, nq, k, max_block_bytes=0, d=None, n_files=0, filt=
         "decode_s": st.get("decode", 0.0),
         "read_table_s": st.get("read_table", 0.0),
         "convert_s": st.get("convert", 0.0),
-        # --sparse-project query-vocab: nova-bf's projection, reader side, a
+        # --sparse-project query-vocab: nova-bf's projection (remap +
+        # packing into the block), reader side, a
         # sub-span of convert_s (not added to it); blank when not projected
         "project_s": st["project"] if "project" in st else "",
+        # --sparse-project query-vocab: files nova-bf's Rust remap projected, files its
+        # Python fallback did (and why, as JSON {reason: files}; rows that need
+        # coalescing are a legitimate one), and of those the files that fell back because
+        # the rust_fetch extension is missing or predates the remap (must be 0: the
+        # baselines would get a slower remap than nova-bf). Blank when not projected
+        **{k: int(st[k]) if k in st else "" for k in
+           (sparse.PROJECT_NATIVE, sparse.PROJECT_FALLBACK, sparse.PROJECT_UNAVAILABLE)},
+        "project_fallback_reasons": (json.dumps(sparse.fallback_reasons(st), sort_keys=True)
+                                     if sparse.PROJECT_FALLBACK in st else ""),
         # --read-mode native: time in rust_fetch calls (dense and sparse: GETs +
         # decode, also in read_table_s; multivector: the download, also in
         # fetch_s), and
