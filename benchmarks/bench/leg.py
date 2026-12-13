@@ -389,12 +389,15 @@ def _gpu_procs_once(exe: str) -> tuple:
 RSS = re.compile(r"Maximum resident set size \(kbytes\): (\d+)")
 EXIT = re.compile(r"^\s*Exit status: (-?\d+)\s*$", re.M)
 MARK = re.compile(r"novabf_launch: TIMED_RUN_START warmup_files=(\d+)")
+# The compute-stage field (the scan thread's compute-stage wall time, not GPU-busy time) is
+# read as `compute_stage_s` or `gpu_s`: older logs use the second spelling.
 BENCH = re.compile(r"bf-bench io_workers=\d+ .*?files=(\d+) .*?gb=([\d.]+) wall_s=([\d.]+) "
-                   r".*?io_wait_s=([\d.]+) gpu_s=([\d.]+)")
+                   r".*?io_wait_s=([\d.]+) (?:compute_stage_s|gpu_s)=([\d.]+)")
 SEARCH = re.compile(r"bf-bench-search search_s=([\d.]+) scan_s=([\d.]+) result_sort_s=([\d.]+)")
 WORKER_FILES = re.compile(r"corpus files: \d+ total, (\d+) for this worker")
 MAX_FILES = re.compile(r"--max-files=(\d+): benchmarking on the first")
-FALLBACK = re.compile(r"fell back to pyarrow|using pyarrow for the rest")
+FALLBACK = re.compile(r"fell back to pyarrow|using pyarrow for the rest|"
+                      r"fell back to the slower Python remap")
 
 
 def _f(v):
@@ -874,9 +877,12 @@ def e2e_manifest_times(results: dict) -> dict | None:
         for i in fs.get_file_info(pafs.FileSelector(p)):
             if "_bf_manifest" in i.path and i.path.endswith(".json"):
                 t = json.loads(fs.open_input_stream(i.path).read())["timing"]
-                return {k: t.get(k) for k in ("elapsed_seconds", "setup_seconds", "scan_seconds",
-                                              "result_sort_seconds", "search_seconds",
-                                              "io_wait_seconds", "gpu_seconds")}
+                out = {k: t.get(k) for k in ("elapsed_seconds", "setup_seconds", "scan_seconds",
+                                             "result_sort_seconds", "search_seconds",
+                                             "io_wait_seconds")}
+                # older manifests call this field `gpu_seconds`
+                out["compute_stage_seconds"] = t.get("compute_stage_seconds", t.get("gpu_seconds"))
+                return out
     except Exception as exc:  # noqa: BLE001
         return {"error": f"{type(exc).__name__}: {exc}"}
     return None

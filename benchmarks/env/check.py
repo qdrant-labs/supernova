@@ -399,6 +399,18 @@ def main(argv=None):
         rf, err3 = try_import("rust_fetch")
         check("nova_bf importable", nb is not None or err2, True, "truthy" if nb else "eq")
         check("rust_fetch importable", rf is not None or err3, True, "truthy" if rf else "eq")
+        if rf is not None:
+            # a rust_fetch built before nova-bf's native sparse remap imports fine but makes
+            # every sparse file take the slower Python remap
+            missing = [f for f in ("remap_sparse_into", "remap_sparse_count")
+                       if not hasattr(rf, f)]
+            if missing:
+                fail("rust_fetch has remap_sparse_into + remap_sparse_count",
+                     "missing " + ", ".join(missing) + " (stale build: rebuild with make bf)",
+                     "both present")
+            else:
+                rows.append(("rust_fetch has remap_sparse_into + remap_sparse_count", "yes",
+                             "both present", True))
         if nb is not None:
             root = os.path.dirname(os.path.abspath(nb.__file__))
             head = sh("git", "rev-parse", "HEAD", cwd=root)

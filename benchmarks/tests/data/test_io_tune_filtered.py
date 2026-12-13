@@ -52,6 +52,17 @@ def _hermetic(tmp_path, monkeypatch):
     return shm
 
 
+@pytest.fixture(autouse=True)
+def _no_host_nic(request, monkeypatch):
+    """The corpora here are local files, so no NIC carries their reads, yet the tune samples
+    the host's default-route NIC and checks each pass's rate against it. At the few MB/s these
+    tiny corpora read at, unrelated traffic on that NIC can pass the check's minimum share and
+    get an honest pass excluded, failing tests at random. So no NIC is sampled here; a test
+    that needs real sampling opts out with ``@pytest.mark.real_nic``."""
+    if request.node.get_closest_marker("real_nic") is None:
+        monkeypatch.setattr(io_tune, "default_iface", lambda: None)
+
+
 def _emb(x):
     return pa.FixedSizeListArray.from_arrays(pa.array(x.reshape(-1)), x.shape[1])
 

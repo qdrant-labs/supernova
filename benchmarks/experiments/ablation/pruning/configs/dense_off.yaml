@@ -17,7 +17,7 @@ queries:
 output:
   path: ${NOVABF_OUT}
 
-# The same params as ../../shared_search/dense_100k.yaml (the driver checks it). dense_on and
+# The same params as ../../shared_search/configs/dense_100k.yaml (the driver checks it). dense_on and
 # dense_off differ only in `two_pass`; see ../README.md for every value and the pruning knobs.
 params:
   io_workers: ${NOVABF_IO_WORKERS}                  # files in flight: the driver passes 4, as experiments/dense/pes2o.yaml

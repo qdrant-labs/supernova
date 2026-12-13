@@ -46,6 +46,18 @@ def _hermetic(tmp_path, monkeypatch):
     return _fake_cgroup_parent(tmp_path, monkeypatch)
 
 
+@pytest.fixture(autouse=True)
+def _no_host_nic(request, monkeypatch):
+    """The corpora here are local files, so no NIC carries their reads, yet the tune samples
+    the host's default-route NIC and checks each pass's rate against it. At the few MB/s these
+    tiny corpora read at, unrelated traffic on that NIC can pass the check's minimum share and
+    get an honest pass excluded, failing tests at random. So no NIC is sampled here. The NIC
+    check's own tests feed it synthetic traces and never consult the host's NIC; a test that
+    needs real sampling opts out with ``@pytest.mark.real_nic``."""
+    if request.node.get_closest_marker("real_nic") is None:
+        monkeypatch.setattr(io_tune, "default_iface", lambda: None)
+
+
 def _uncontained(monkeypatch, why="no cgroup v2 at /x"):
     monkeypatch.setattr(io_tune.contain, "detect", lambda cap: (None, why))
 
@@ -345,9 +357,12 @@ def test_gpu_rate_from_harness_csv_and_novabf_log(tmp_path):
     c.write_text("warmup,bytes,engine_call_s,merge_s\n1,1e9,9,0\n0,4e9,1.5,0.5\n0,4e9,3.5,0.5\n")
     assert io_tune.gpu_rate_from(str(c)) == pytest.approx((2.0 + 1.0) / 2)  # warmup row ignored
     log = tmp_path / "log"
-    log.write_text("bf-bench io_workers=4 gb=1.0 wall_s=9 io_wait_s=1 gpu_s=9\n"
-                   "bf-bench io_workers=4 gb=10.0 wall_s=5 io_wait_s=1 gpu_s=4.0\n")
+    log.write_text("bf-bench io_workers=4 gb=1.0 wall_s=9 io_wait_s=1 compute_stage_s=9\n"
+                   "bf-bench io_workers=4 gb=10.0 wall_s=5 io_wait_s=1 compute_stage_s=4.0\n")
     assert io_tune.gpu_rate_from(str(log)) == pytest.approx(2.5)  # the LAST (timed) line
+    old = tmp_path / "old_log"          # older logs spell the field gpu_s: still accepted
+    old.write_text("bf-bench io_workers=4 gb=10.0 wall_s=5 io_wait_s=1 gpu_s=4.0\n")
+    assert io_tune.gpu_rate_from(str(old)) == pytest.approx(2.5)
 
 
 def test_end_to_end_sweep_on_a_sharded_corpus(tmp_path):

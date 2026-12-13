@@ -17,7 +17,7 @@ queries:
 output:
   path: ${NOVABF_OUT}
 
-# The same params as ../../shared_search/sparse_10k.yaml (the driver checks it). sparse_on and
+# The same params as ../../shared_search/configs/sparse_10k.yaml (the driver checks it). sparse_on and
 # sparse_off differ only in `sparse_block_skip`; see ../README.md for the pruning knobs.
 params:
   io_workers: ${NOVABF_IO_WORKERS}                  # files in flight: the driver passes 8, as experiments/sparse/fineweb.yaml

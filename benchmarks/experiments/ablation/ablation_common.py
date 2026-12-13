@@ -35,7 +35,7 @@ READ_AHEAD = {"auto": "auto", "on": "1", "off": "0"}
 WARMUP_FILES = 1
 
 # the timing lines nova-bf (and the runner, and /usr/bin/time) print that the record keeps
-TIMING_LINE = re.compile(r"( timing: | bf-bench io_workers=| bf-bench-search |novabf_launch: "
+TIMING_LINE = re.compile(r"( timing: | bf-bench io_workers=| bf-bench-search | bf-bench-write |novabf_launch: "
                          r"(warmup done|TIMED_RUN_START|timed run limited)|Elapsed \(wall clock\)|"
                          r"Maximum resident set size)")
 KV = re.compile(r"(\w+)=([-+0-9.eE]+)")
@@ -54,6 +54,24 @@ def rotated(order: list, r: int) -> list:
     """Round r's order (1-based): round 1 is `order`, each later round rotated left by one more."""
     s = (r - 1) % len(order)
     return order[s:] + order[:s]
+
+
+# sha256 of the S3 path segment agent runs must write under. Kept as a digest so the segment's
+# name is never committed (tests/test_no_private_paths.py forbids it).
+SAFE_SEGMENT_SHA256 = "def452fd0130b8ae735addf4ab457835580bdc3831eff06cedb81342165da215"
+
+
+def write_is_safe(uri: str) -> bool:
+    """Whether an output location may be written: any local path (no "://"), or an object-store
+    URI whose first key component (the segment right after the bucket) has the sha256
+    SAFE_SEGMENT_SHA256, i.e. `s3://<bucket>/<safe segment>/...`."""
+    import hashlib
+
+    if "://" not in uri:
+        return True
+    segs = uri.split("://", 1)[1].split("?", 1)[0].split("/")
+    return (len(segs) > 1
+            and hashlib.sha256(segs[1].encode()).hexdigest() == SAFE_SEGMENT_SHA256)
 
 
 def read_paths(section: str, path: str = PATHS_FILE, keys=("READ", "WRITE")) -> dict:

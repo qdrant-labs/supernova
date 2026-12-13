@@ -246,10 +246,14 @@ def instance_type():
 
 
 def gpu_rate_from(path):
-    """GB/s of column bytes the GPU consumed in a finished run.
+    """GB/s of column bytes the compute side consumed in a finished run: the rate the reader
+    has to keep up with.
 
     Harness CSV: median of bytes / (engine_call_s + merge_s) over timed (warmup=0) rows.
-    nova-bf log: gb / gpu_s of the last bf-bench line."""
+    nova-bf log: gb / compute_stage_s of the last bf-bench line. That is the scan thread's
+    wall time in its compute stage, host-side work in that stage included, not GPU-busy
+    time, so it can read lower than what the GPU alone could take. Older logs call the
+    field gpu_s; both are read."""
     txt = open(path, errors="replace").read()
     if path.endswith(".csv"):
         rates = []
@@ -265,7 +269,7 @@ def gpu_rate_from(path):
         if not rates:
             raise SystemExit(f"--gpu-rate-from {path}: no timed rows with bytes / engine_call_s")
         return statistics.median(rates)
-    ms = list(re.finditer(r"bf-bench .*?gb=([\d.]+) .*?gpu_s=([\d.]+)", txt))
+    ms = list(re.finditer(r"bf-bench .*?gb=([\d.]+) .*?(?:compute_stage_s|gpu_s)=([\d.]+)", txt))
     if not ms:
         raise SystemExit(f"--gpu-rate-from {path}: not a harness CSV and no bf-bench line")
     gb, gpu = map(float, ms[-1].groups())
@@ -2029,7 +2033,8 @@ def build_parser():
     gpu.add_argument("--gpu-rate", type=float, default=None,
                      help="GB/s of column bytes the GPU consumes (engine time only)")
     gpu.add_argument("--gpu-rate-from", default=None,
-                     help="harness CSV or nova-bf log of a finished run to read that rate from")
+                     help="harness CSV or nova-bf log of a finished run to read that rate from "
+                          "(for nova-bf: its compute-stage rate, see gpu_rate_from)")
     ap.add_argument("--headroom", type=float, default=0.15,
                     help="with a GPU rate: require I/O >= rate x (1 + headroom)")
     ap.add_argument("--within", type=float, default=0.03,

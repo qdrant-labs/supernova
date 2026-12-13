@@ -58,8 +58,8 @@ MV_COLUMN = "bge_m3_multivector_embedding"
 MV_QUERY_ROWS = {None: 10000}
 MV_FILES = 100          # the PubMed-MV corpus: a timed pass without --mv-max-files covers all of it
 
-REF_DENSE = os.path.join(HERE, "..", "shared_search", "dense_100k.yaml")
-REF_SPARSE = os.path.join(HERE, "..", "shared_search", "sparse_10k.yaml")
+REF_DENSE = os.path.join(HERE, "..", "shared_search", "configs", "dense_100k.yaml")
+REF_SPARSE = os.path.join(HERE, "..", "shared_search", "configs", "sparse_10k.yaml")
 REF_MV = os.path.join(CB, "experiments", "novabf", "pubmed_mv_multivector_k1000.yaml")
 
 # Per modality: its two configs, the ONE params field the pair may differ in (on value, off

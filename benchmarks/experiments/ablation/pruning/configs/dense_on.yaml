@@ -1,5 +1,5 @@
 # dense_on: dense cosine top-1000 for the 100,000 dense queries, pruning ON (paper default).
-# Pruning ablation on FineWeb-100M (../README.md). Identical to ../../shared_search/dense_100k.yaml;
+# Pruning ablation on FineWeb-100M (../README.md). Identical to ../../shared_search/configs/dense_100k.yaml;
 # dense_off.yaml differs from this file only in `two_pass`.
 corpus:
   path: ${NOVABF_CORPUS}                 # FineWeb-100M: the driver caps the scan at the first 101 files
@@ -17,7 +17,7 @@ queries:
 output:
   path: ${NOVABF_OUT}
 
-# The same params as ../../shared_search/dense_100k.yaml (the driver checks it). dense_on and
+# The same params as ../../shared_search/configs/dense_100k.yaml (the driver checks it). dense_on and
 # dense_off differ only in `two_pass`; see ../README.md for every value and the pruning knobs.
 params:
   io_workers: ${NOVABF_IO_WORKERS}                  # files in flight: the driver passes 4, as experiments/dense/pes2o.yaml

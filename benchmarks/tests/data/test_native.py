@@ -877,14 +877,8 @@ def test_read_ahead_releases_the_download_before_the_filter_columns_decode(
         assert late == [f"{x}.late" for x in names[:-1]]
 
 
-@pytest.mark.parametrize("ahead", [True, False])
-def test_read_ahead_releases_the_download_before_a_multivector_decode(
-        tmp_path, monkeypatch, ahead):
-    """The multivector read (rust_fetch download, then pyarrow decode): with read-ahead the
-    next file starts before this one decodes"""
-    import functools
-    from bench.data.formats import multivector as multivec
-    root = tmp_path / "c"
+def _mv_corpus(root):
+    """Three small multivector files (two row groups each); returns their names."""
     root.mkdir()
     rng = np.random.default_rng(3)
     names = []
@@ -894,6 +888,21 @@ def test_read_ahead_releases_the_download_before_a_multivector_decode(
         names.append(f"part-{i:05d}.parquet")
         pq.write_table(pa.table({"vec": pa.array(col, pa.list_(pa.list_(pa.float32())))}),
                        str(root / names[-1]), row_group_size=30)
+    return names
+
+
+@pytest.mark.parametrize("ahead", [True, False])
+def test_read_ahead_releases_the_download_before_a_multivector_decode(
+        tmp_path, monkeypatch, ahead):
+    """The multivector read through the rust_fetch download, then pyarrow decode (the path
+    with the native multivector decoder off): with read-ahead the next file starts before
+    this one decodes"""
+    import functools
+    from bench.data.formats import multivector as multivec
+    # the held decode is pyarrow's, which only this path runs
+    monkeypatch.setenv(sources.NATIVE_MULTIVECTOR_ENV, "0")
+    root = tmp_path / "c"
+    names = _mv_corpus(root)
     n, late = _hold_decode(tmp_path, monkeypatch, ahead, lambda fn: ParquetSource(
         str(root), column="vec", prefetch=1, workers=1, read_mode="native",
         codec=multivec.CODEC,
@@ -903,6 +912,40 @@ def test_read_ahead_releases_the_download_before_a_multivector_decode(
         wait_s=10.0 if ahead else 1.0)
     assert n == 3
     assert late == ([] if ahead else [f"{x}.late" for x in names[:-1]])
+
+
+@pytest.mark.parametrize("ahead", [True, False])
+def test_read_ahead_releases_the_download_before_a_native_multivector_decode_returns(
+        tmp_path, monkeypatch, ahead):
+    """The native multivector decoder (the default) decodes inside rust_fetch, so there is
+    no separate decode to hold: with read-ahead the next file starts before this file's
+    read has returned (the decoder raised the download permit as its chunks landed);
+    without it the permit is held until the block is in its slot, so the next file
+    cannot start while this one's read is still unfinished"""
+    import functools
+    import readhooks
+    from bench.data.formats import multivector as multivec
+    pytest.importorskip("rust_fetch")
+    monkeypatch.delenv(sources.NATIVE_MULTIVECTOR_ENV, raising=False)
+    root = tmp_path / "c"
+    names = _mv_corpus(root)
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    fn = functools.partial(readhooks.read_ahead_probe, marks=str(marks),
+                           after=dict(zip(names, names[1:])), codec=multivec.CODEC,
+                           wait_s=10.0 if ahead else 1.0)
+    monkeypatch.setenv(sources.READ_AHEAD_ENV, "1" if ahead else "0")
+    with ParquetSource(str(root), column="vec", prefetch=1, workers=1, read_mode="native",
+                       codec=multivec.CODEC, read_fn=fn) as src:
+        src.start()
+        assert src.downloads == 1
+        if not ahead:
+            with pytest.raises(Exception, match="did not start while"):
+                list(src)
+            return
+        blocks = list(src)
+    assert len(blocks) == 3
+    assert all(b.info["read_path"] == "native" for b in blocks)
 
 
 def test_auto_read_ahead_is_resolved_alike_in_both_readers(tmp_path, monkeypatch):

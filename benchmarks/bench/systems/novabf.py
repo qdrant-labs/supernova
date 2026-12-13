@@ -93,8 +93,8 @@ class _SearchSecondsTap(logging.Handler):
     # the timed run's `bf-bench io_workers=...` record args, unrounded (the printed line rounds
     # to 0.1 s). Kept in the leg record's `internal` as information only.
     BENCH_ARGS = ("io_workers", "cpu_threads", "files", "rows", "gb", "wall_s", "wall_mbps",
-                  "stream_mbps", "io_wait_s", "gpu_s", "filter_s", "read_wall_s", "filter_wall_s",
-                  "setup_s")
+                  "stream_mbps", "io_wait_s", "compute_stage_s", "filter_s", "read_wall_s", "filter_wall_s",
+                  "setup_s", "sync_s")
 
     def __init__(self):
         super().__init__(level=logging.INFO)
@@ -114,7 +114,7 @@ class _SearchSecondsTap(logging.Handler):
                            "setup_seconds": float(record.args[3]) if len(record.args) == 4
                            else None}
         elif (record.msg.startswith("bf-bench io_workers=")
-              and len(record.args) in (len(self.BENCH_ARGS) - 1, len(self.BENCH_ARGS))):
+              and len(self.BENCH_ARGS) - 2 <= len(record.args) <= len(self.BENCH_ARGS)):
             self.bench = {k: float(v) for k, v in zip(self.BENCH_ARGS, record.args)}
 
 

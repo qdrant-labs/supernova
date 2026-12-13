@@ -215,8 +215,18 @@ def test_footer_bounds_the_block(mv_corpus, tmp_path):
     assert multivec.CODEC.block_bytes(f, None) is None
 
 
-@pytest.mark.parametrize("mode", ["arrow", "native"])
-def test_read_modes_and_host_widen(tmp_path, mode):
+@pytest.mark.parametrize("mode, native_mv, read_path", [
+    ("arrow", None, None),          # arrow records no read_path
+    ("native", "1", "native"),
+    ("native", "0", "native-fetch"),
+], ids=["arrow", "native", "native-fetch"])
+def test_read_modes_and_host_widen(tmp_path, monkeypatch, mode, native_mv, read_path):
+    """Each read path returns the stored float16 tokens, and float32 on request. The native
+    multivector decoder widens while it decodes (no host widen pass); the rust_fetch
+    download + pyarrow decode path and arrow widen on the host afterwards."""
+    from bench.data import sources
+    if native_mv is not None:
+        monkeypatch.setenv(sources.NATIVE_MULTIVECTOR_ENV, native_mv)
     p = make_dummy.random_multivector(np.random.default_rng(1), 60, 8, 4, 0.1)
     path = make_dummy.write_multivector(str(tmp_path / "a.parquet"), p,
                                         value_dtype=np.float16, row_group_size=13)
@@ -230,7 +240,12 @@ def test_read_modes_and_host_widen(tmp_path, mode):
     np.testing.assert_array_equal(r.tokens, p[1].astype(np.float16))
     w = read_file(fs, refs[0].path, COL, dtype=np.float32, stats=st, size=refs[0].size,
                   mode=mode, range_bytes=1000, codec=multivec.CODEC, rec=rec)
-    assert multivec.unpack(w).tokens.dtype == np.float32 and rec["widen"] > 0
+    assert multivec.unpack(w).tokens.dtype == np.float32
+    assert rec.get("read_path") == read_path
+    if read_path == "native":
+        assert rec["widen"] == 0
+    else:
+        assert rec["widen"] > 0
     np.testing.assert_array_equal(multivec.unpack(w).tokens, r.tokens.astype(np.float32))
 
 
@@ -255,10 +270,15 @@ def test_sources_offsets_and_blocks(mv_corpus, prefetch):
     assert [b.offset for b in mem.blocks] == offs
 
 
-def test_native_read_identical_to_arrow(tmp_path, monkeypatch):
+@pytest.mark.parametrize("native_mv, read_path", [("1", "native"), ("0", "native-fetch")],
+                         ids=["native", "native-fetch"])
+def test_native_read_identical_to_arrow(tmp_path, monkeypatch, native_mv, read_path):
+    """Both native multivector paths (the native decoder, the default, and the rust_fetch
+    download + pyarrow decode) give arrow's block byte for byte"""
     pytest.importorskip("rust_fetch")
     from bench.data import sources
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_CANARY", "1")
+    monkeypatch.setenv(sources.NATIVE_MULTIVECTOR_ENV, native_mv)
     p = make_dummy.random_multivector(np.random.default_rng(4), 80, 12, 6, 0.05)
     path = make_dummy.write_multivector(
         str(tmp_path / "n.parquet"), p, row_group_size=17,
@@ -272,7 +292,7 @@ def test_native_read_identical_to_arrow(tmp_path, monkeypatch):
                       codec=multivec.CODEC, rec=rec)
     finally:
         sources.native_drop_clients()
-    assert rec["read_path"] == "native-fetch"
+    assert rec["read_path"] == read_path
     # the header and every part (the alignment padding between them is not written)
     assert multivec.header_fields(a) == multivec.header_fields(b)
     ra, rb = multivec.unpack(a), multivec.unpack(b)

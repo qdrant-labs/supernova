@@ -116,7 +116,7 @@ def test_leg_records(runs, shape):
             assert rec["stage_dirs_importable"] == []                    # run by path
             assert rec["native_textscan"]["status"]                      # recorded
             bb = rec["internal"]["bf_bench"]                             # unrounded split
-            assert bb["files"] == 4 and bb["io_wait_s"] is not None and bb["gpu_s"] is not None
+            assert bb["files"] == 4 and bb["io_wait_s"] is not None and bb["compute_stage_s"] is not None
         else:
             assert rec["clock"]["events"] == ["start", "stop"] and rec["clock_agreement"]["ok"]
             assert rec["timed_seconds"] == rec["clock"]["seconds"]

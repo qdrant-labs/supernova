@@ -400,15 +400,31 @@ def _novabf_clock(tmp_path, agree_ok):
 def test_a_novabf_clock_that_disagrees_with_its_search_seconds_fails(tmp_path):
     """the LegClock vs nova-bf search_seconds cross-check fails the leg."""
     txt = ("novabf_launch: TIMED_RUN_START warmup_files=1\n"
-           "bf-bench io_workers=4 files=4 rows=1 gb=0.001 wall_s=1.0 x io_wait_s=0.1 gpu_s=0.5\n"
+           "bf-bench io_workers=4 files=4 rows=1 gb=0.001 wall_s=1.0 x io_wait_s=0.1 "
+           "compute_stage_s=0.5\n"
            "bf-bench-search search_s=1.9 scan_s=1.8 result_sort_s=0.1\n")
     fails = []
     L.check_novabf(_novabf_clock(tmp_path, True), {"subset": None}, txt, fails)
     assert not any("disagrees" in f for f in fails), fails
+    # a log written before the rename (`gpu_s=`) still parses
+    fails = []
+    old = L.check_novabf(_novabf_clock(tmp_path, True), {"subset": None},
+                         txt.replace("compute_stage_s=", "gpu_s="), fails)
+    assert old["n_files"] == 4 and not any("bf-bench" in f for f in fails), fails
     fails = []
     out = L.check_novabf(_novabf_clock(tmp_path, False), {"subset": None}, txt, fails)
     assert any("LegClock disagrees with nova-bf's search_seconds" in f for f in fails)
     assert "timed_seconds" not in out
+
+
+def test_a_stale_rust_fetch_remap_warning_counts_as_a_fallback():
+    """nova-bf's warning for a rust_fetch built before its native sparse remap (see
+    nova_bf.compute._warn_stale_remap_extension) is counted like the pyarrow fallbacks."""
+    line = ("WARNING nova_bf.compute: the installed rust_fetch extension has no "
+            "remap_sparse_count / remap_sparse_into (an older build than this nova-bf): "
+            "sparse files fell back to the slower Python remap for the rest of the run. "
+            "Rebuild it with `make bf`.")
+    assert len(L.FALLBACK.findall(line)) == 1
 
 
 def test_the_e2e_leg_sets_no_warmup(tmp_path):
