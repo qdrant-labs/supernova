@@ -21,6 +21,7 @@ Only dense matrices are reordered (sparse has no two-pass to gain).
 from __future__ import annotations
 
 import glob
+import shutil
 import json
 import os
 
@@ -498,3 +499,46 @@ def test_a_failed_reorder_self_check_keeps_file_order(ds, monkeypatch):
     lay = _manifest(on)["params"]["query_row_layout"]["dense"]
     assert lay == {"status": "fallback", "reason": "reorder self-check: test"}, lay
     _assert_tables_identical(_results(on), _results(off))
+
+
+def test_mid_scan_fold_on_a_reordered_layout(ds, monkeypatch):
+    """A peer's list arriving MID-SCAN is folded into a reordered state
+    (file order -> state order) exactly as into a file-order one: the
+    applied thresholds match bit for bit and the merge verifies them."""
+    monkeypatch.setenv("NOVA_BF_THR_PUBLISH_MIN_S", "0")
+    monkeypatch.setenv("NOVA_BF_THR_PUBLISH_MAX_S", "0")
+    applied, stats = {}, {}
+    real_version = thresholds.ThresholdExchange.current_version
+    for reorder in (True, False):
+        out = ds["tmp"] / f"midscan_{reorder}"
+        cfg = _cfg(ds, "interleaved_with_full", out, threshold_exchange=True,
+                   threshold_exchange_refresh_s=3600.0)
+        _run(cfg, monkeypatch, reorder, num_jobs=2, job_rank=0)
+        (peer,) = glob.glob(os.path.join(str(out), thresholds.SUBDIR, "*", "*.thr"))
+        stash = str(ds["tmp"] / f"midscan_stash_{reorder}.thr")
+        shutil.move(peer, stash)
+        calls = {"n": 0}
+
+        def version(self):
+            # Rank 0's list lands at the second file boundary.
+            calls["n"] += 1
+            if calls["n"] == 2:
+                shutil.copy(stash, peer)
+                self.poll_once()
+            return real_version(self)
+
+        monkeypatch.setattr(thresholds.ThresholdExchange, "current_version", version)
+        _run(cfg, monkeypatch, reorder, num_jobs=2, job_rank=1)
+        monkeypatch.setattr(thresholds.ThresholdExchange, "current_version", real_version)
+        stats[reorder] = _manifest_rank(out, 1)["params"]["threshold_exchange_stats"]
+        applied[reorder] = {p: t.column("applied_threshold").to_numpy()
+                            for p, t in _results(out).items()
+                            if p.endswith("rank001.parquet")
+                            and "applied_threshold" in t.column_names}
+        run_merge(cfg)          # raises if an applied bound exceeds a true k-th score
+    for st in stats.values():
+        assert isinstance(st["first_applied_file"], int) and st["first_applied_file"] >= 0, st
+    assert applied[True] and set(applied[True]) == set(applied[False])
+    assert any(np.isfinite(a).any() for a in applied[True].values())
+    for p in applied[True]:
+        np.testing.assert_array_equal(applied[True][p], applied[False][p])

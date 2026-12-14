@@ -11,7 +11,10 @@ scores. Background threads fetch changed files concurrently.
 
 Safety guarantees:
 - Run-specific IDs prevent thresholds from incompatible runs being reused.
-- Missing or invalid peer data only reduces pruning effectiveness.
+- Missing, stale or invalid peer data only reduces pruning effectiveness:
+  every published value is a real score (rounded toward -inf) of a distinct
+  corpus row in that worker's partition, so lists of any age never exceed
+  the true global top scores.
 - The merge verifies applied thresholds against final top-k results.
 - Ties remain eligible, and non-finite scores cannot raise thresholds.
 - External thresholds never modify local top-k state.
@@ -230,6 +233,161 @@ def fp16_floor(a: np.ndarray) -> np.ndarray:
     return x
 
 
+def fp16_floor_tensor(lst):
+    """`fp16_floor` on a torch tensor, on its own device, bit for bit: float16
+    rounded toward -inf (a published score never exceeds the real one),
+    non-finite -> -inf, +big saturating to 65504. Returns a new tensor;
+    ``lst`` is not modified."""
+    import torch
+    # Scalar fill values only: a tensor made from Python data would be a
+    # host-to-device copy that waits for the stream.
+    a = torch.where(torch.isfinite(lst), lst.float(), float("-inf"))
+    x16 = a.half()
+    up = x16.float() > a
+    del a
+    return torch.where(up, torch.nextafter(x16, torch.full_like(x16, float("-inf"))), x16)
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        v = float(raw)
+    except ValueError:
+        v = float("nan")
+    if not (math.isfinite(v) and v >= 0):
+        logger.warning("%s=%r is not a finite number >= 0; using %s", name, raw, default)
+        return default
+    return v
+
+
+class SnapshotPublisher:
+    """Publish top-m score snapshots, optionally in a background thread.
+
+    Snapshots map search names to immutable, downward-rounded FP16 tensors.
+
+    Background CUDA copies use a separate stream that waits for queued scan
+    work. Tensor lifetimes are tracked to prevent premature memory reuse.
+    Only one snapshot may be in flight; additional submissions are dropped
+    to bound memory usage and preserve publication order.
+
+    Background exceptions are returned once through take_error.
+    consecutive_failures tracks successive background failures.
+
+    run_inline publishes synchronously and raises errors directly.
+    If no copy stream is provided, one is created per device.
+    """
+
+    def __init__(self, publish, stream=None):
+        self._publish = publish
+        self._stream = stream
+        self._lock = threading.Lock()
+        self._idle = threading.Event()
+        self._idle.set()
+        self._error: BaseException | None = None
+        self._closed = False
+        self._streams: dict = {}
+        self.consecutive_failures = 0
+        # Updated from the scan thread and the background one, under `_lock`.
+        self.stats = {"submitted": 0, "dropped_busy": 0, "completed": 0, "failed": 0,
+                      "inline": 0}
+
+    def _bump(self, key: str) -> None:
+        with self._lock:
+            self.stats[key] += 1
+
+    @property
+    def busy(self) -> bool:
+        return not self._idle.is_set()
+
+    def take_error(self) -> BaseException | None:
+        with self._lock:
+            err, self._error = self._error, None
+        return err
+
+    def submit(self, snapshot: dict) -> bool:
+        """Start one background snapshot; False (nothing started) if one is
+        still in flight or the publisher is closed."""
+        import torch
+        with self._lock:
+            if self._closed:
+                return False
+            if not self._idle.is_set():
+                self.stats["dropped_busy"] += 1
+                return False
+            self._idle.clear()
+        try:
+            stream = None
+            devs = {t.device for t in snapshot.values() if t.is_cuda}
+            if devs:
+                if len(devs) != 1:
+                    raise ValueError("snapshot tensors span several devices")
+                dev = devs.pop()
+                stream = (self._stream if self._stream is not None
+                          and self._stream.device == dev else self._streams.get(dev))
+                if stream is None:
+                    stream = self._streams[dev] = torch.cuda.Stream(device=dev)
+                # Ordered after everything already queued on the scan thread's
+                # stream, including the kernels that produced the snapshot.
+                stream.wait_stream(torch.cuda.current_stream(dev))
+                for t in snapshot.values():
+                    if t.is_cuda:
+                        t.record_stream(stream)
+            threading.Thread(target=self._run, args=(dict(snapshot), stream),
+                             name="thr-exchange-snapshot", daemon=True).start()
+        except BaseException:
+            self._idle.set()
+            raise
+        self._bump("submitted")
+        return True
+
+    def _run(self, snapshot: dict, stream) -> None:
+        try:
+            self._hand_over(snapshot, stream)
+            with self._lock:
+                self.stats["completed"] += 1
+                self.consecutive_failures = 0
+        except BaseException as exc:  # noqa: BLE001 — reported via take_error
+            with self._lock:
+                self.stats["failed"] += 1
+                self.consecutive_failures += 1
+                self._error = exc
+        finally:
+            self._idle.set()
+
+    def run_inline(self, snapshot: dict) -> None:
+        """Publish on the calling thread (no snapshot may be in flight: call
+        `wait` first). Exceptions propagate."""
+        if not self._idle.is_set():
+            raise RuntimeError("a background snapshot is still in flight")
+        self._hand_over(snapshot, None)
+        self._bump("inline")
+
+    def _hand_over(self, snapshot: dict, stream) -> None:
+        import torch
+        if stream is None:
+            host = {n: t.cpu() for n, t in snapshot.items()}
+        else:
+            with torch.cuda.device(stream.device), torch.cuda.stream(stream):
+                host = {n: t.to("cpu") for n, t in snapshot.items()}
+            # The copies are queued on the side stream; wait for them before
+            # the host memory is read.
+            stream.synchronize()
+        snapshot = None   # release the device tensors as soon as copied
+        self._publish({n: h.numpy() for n, h in host.items()})
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Wait for the snapshot in flight, if any; True once none is."""
+        return self._idle.wait(timeout)
+
+    def close(self, timeout: float | None = None) -> bool:
+        """Refuse new background snapshots and wait for the one in flight."""
+        with self._lock:
+            self._closed = True
+        return self._idle.wait(timeout)
+
+
 # Track exchange I/O to prevent PyArrow shutdown crashes from daemon threads.
 # At exit, stop new I/O and wait up to _EXIT_DRAIN_S for active operations.
 # Register after PyArrow so cleanup runs before its S3 shutdown handler.
@@ -299,11 +457,10 @@ def union_kth(own, peers: list[np.ndarray], k: int, device, chunk: int = 8192):
     width = own.shape[1] + sum(int(p.shape[1]) for p in peers)
     if width < k:
         return out
-    neg_inf = torch.tensor(float("-inf"), dtype=torch.float32, device=own.device)
     ninf = float("-inf")
     for r0 in range(0, h, chunk):
         r1 = min(h, r0 + chunk)
-        parts = [torch.where(torch.isfinite(own[r0:r1]), own[r0:r1], neg_inf)]
+        parts = [torch.where(torch.isfinite(own[r0:r1]), own[r0:r1], ninf)]
         for p in peers:
             # Out of place: `.float()` is a no-op for a float32 peer on CPU,
             # and an in-place sanitise would then rewrite the caller's array.
@@ -455,6 +612,22 @@ class ThresholdExchange:
         self.sizes = {n: (int(hm[0]), int(hm[1])) for n, hm in sizes.items()}
         self.refresh_s = float(refresh_s)
         self.publish_min_interval_s = float(publish_min_interval_s)
+        # How often the scan takes a snapshot: `snapshot_interval`; how often
+        # it refolds peers' lists: `apply_interval`. Peers only look every `refresh_s` and writes
+        # are spaced by `publish_min_interval_s`, so the shortest interval is
+        # tied to those; it then grows with the scan's elapsed time
+        # (thresholds tighten fast early, slowly later) up to the longest.
+        # Env knobs, not config: they change when bounds are shared, never
+        # the results.
+        self.snapshot_min_s = _env_float(
+            "NOVA_BF_THR_PUBLISH_MIN_S", max(self.publish_min_interval_s, self.refresh_s / 2))
+        self.snapshot_max_s = max(self.snapshot_min_s,
+                                  _env_float("NOVA_BF_THR_PUBLISH_MAX_S", 30.0))
+        self.snapshot_growth = _env_float("NOVA_BF_THR_PUBLISH_GROWTH", 0.1)
+        # The fold has its own, lower ceiling: it does no I/O, and a peer's
+        # newer list only tightens this worker's pruning once folded in.
+        self.apply_max_s = max(self.snapshot_min_s,
+                               _env_float("NOVA_BF_THR_APPLY_MAX_S", 10.0))
         self.subdir = subdir_for(run_id)
         self._root = f"{store.root.rstrip('/')}/{self.subdir}"
         self._lock = threading.Lock()
@@ -532,6 +705,17 @@ class ThresholdExchange:
             raise
 
     # ---- producer side ------------------------------------------------------
+    def snapshot_interval(self, elapsed_s: float) -> float:
+        """Seconds between snapshots once the scan has run ``elapsed_s``:
+        `snapshot_growth` x elapsed, kept within [min, max]."""
+        return min(self.snapshot_max_s,
+                   max(self.snapshot_min_s, self.snapshot_growth * max(0.0, elapsed_s)))
+
+    def apply_interval(self, elapsed_s: float) -> float:
+        """Seconds between folds of peers' lists: the snapshot schedule,
+        capped at `apply_max_s` instead of `snapshot_max_s`."""
+        return min(self.apply_max_s, self.snapshot_interval(elapsed_s))
+
     def publish(self, arrays: dict[str, np.ndarray]) -> None:
         """Queue the latest top-m lists without blocking.
 
@@ -826,6 +1010,11 @@ class ThresholdExchange:
                 self.stats["versions"] = self._version
         return folded
 
+    def current_version(self) -> int:
+        """Counter bumped each time a poll folds in a newer peer file: when it
+        still equals the version last applied, `latest` has nothing new."""
+        return self._version
+
     def latest(self, seen_version: int) -> tuple[int, dict[str, list[np.ndarray]] | None, bool]:
         """Return the latest zero-copy peer lists and whether their version changed."""
         with self._lock:
@@ -886,4 +1075,4 @@ def keys_from_scores(scores: np.ndarray, device, dim: int | None = None) -> "tor
     from nova_bf.tiebreak import TIE_WORST, pack
 
     t = torch.from_numpy(lower_for_slack(scores, dim)).to(device)
-    return pack(t, torch.tensor(TIE_WORST, dtype=torch.int64, device=device))
+    return pack(t, torch.full((), TIE_WORST, dtype=torch.int64, device=device))

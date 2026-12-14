@@ -200,6 +200,23 @@ _DEVICE_FAULT_MARKERS = ("device-side assert", "illegal memory access",
 _ALLOC_FAILURE_MARKERS = ("out of memory", "alloc_failed")
 
 
+# Longest the end of a scan waits for a background threshold snapshot
+# (`thresholds.SnapshotPublisher`) still in flight.
+_THR_SNAPSHOT_DRAIN_S = 60.0
+# Rows per chunk when building threshold snapshots and own top-m lists.
+_THR_CHUNK_ROWS = 8192
+# Background snapshot failures in a row after which the rest of the run
+# publishes on the scan thread.
+_THR_ASYNC_MAX_FAILURES = 3
+
+
+def _snapshot_in_background(device) -> bool:
+    """Whether threshold snapshots are copied off the scan thread: on CUDA,
+    where the device-to-host copy would otherwise stall the scan. On CPU
+    there is no copy to hide, so the publish stays on the scan thread."""
+    return str(device).startswith("cuda")
+
+
 def _is_device_fault(exc: BaseException) -> bool:
     """A sticky CUDA/device fault (`torch.AcceleratorError`, or a plain
     RuntimeError saying "CUDA error: ..." / naming a device fault on an
@@ -4515,6 +4532,31 @@ def _pass_one_stream(device):
 def _dense_copy_stream(device):
     """The stream dense H2D staging (`DenseCorpusBatch`) copies on."""
     return _device_streams(_indexed_cuda(device))[1]
+
+
+_SNAPSHOT_STREAMS: dict = {}
+
+
+def _thr_snapshot_stream(device):
+    """The stream threshold-exchange snapshots copy to the host on (see
+    `thresholds.SnapshotPublisher`), distinct from the pass-one and H2D
+    streams for the same reason as `_device_streams`; `None` off CUDA."""
+    if not str(device).startswith("cuda"):
+        return None
+    import torch
+
+    dev = _indexed_cuda(device)
+    got = _SNAPSHOT_STREAMS.get(dev.index)
+    if got is None:
+        taken = {getattr(s_, "cuda_stream", None) for s_ in _device_streams(dev)}
+        got = torch.cuda.Stream(device=dev)
+        for _ in range(64):
+            handle = getattr(got, "cuda_stream", None)
+            if handle is None or handle not in taken:
+                break
+            got = torch.cuda.Stream(device=dev)
+        _SNAPSHOT_STREAMS[dev.index] = got
+    return got
 
 
 def _twopass_launch(tp_groups, sl, device, step):
@@ -10207,6 +10249,14 @@ def run_compute(
     spec_thr_ext: list = [None] * len(specs)
     thr_exchange = None
     thr_version_seen = 0
+    # Snapshot publishing (see `_publish_thresholds_impl`): the publisher,
+    # whether it runs in the background (CUDA, until a background failure),
+    # when the scan's exchange started and when the last snapshot was taken.
+    thr_snapshots = None
+    thr_snapshot_async = False
+    thr_scan_t0 = 0.0
+    thr_last_snapshot_t = float("-inf")
+    thr_last_apply_t = float("-inf")
     thr_exchange_stats: dict = {"enabled": False, "configured": bool(cfg.params.threshold_exchange)}
     # Per search: the lowered external thresholds this worker ended up pruning
     # against (host float32, -inf where none), written into its partial as the
@@ -10243,7 +10293,8 @@ def run_compute(
     def _start_threshold_exchange() -> None:
         """Constructed right before the scan's try/finally so that a failure
         in the remaining setup cannot leak its threads."""
-        nonlocal thr_exchange, thr_exchange_stats
+        nonlocal thr_exchange, thr_exchange_stats, thr_snapshots, thr_snapshot_async
+        nonlocal thr_scan_t0
         if not cfg.params.threshold_exchange:
             return
         if not num_jobs or num_jobs < 2:
@@ -10287,7 +10338,25 @@ def run_compute(
                 "publish_calls": 0, "publish_seconds_total": 0.0, "publish_seconds_max": 0.0,
                 # Hook calls that raised and were skipped (see `_thr_guarded`).
                 "apply_failures": 0, "publish_failures": 0,
+                # Per-file hook calls that did no work: the publish because the
+                # last snapshot is recent (or still in flight), the apply
+                # because no newer peer list has arrived since the last fold
+                # (unchanged) or the last fold is recent (interval).
+                "publish_skipped_interval": 0, "publish_skipped_busy": 0,
+                "apply_skipped_unchanged": 0, "apply_skipped_interval": 0,
+                # Snapshots taken: copied in the background vs on this thread.
+                "publish_snapshots_async": 0, "publish_snapshots_sync": 0,
+                "snapshot_schedule_s": [thr_exchange.snapshot_min_s,
+                                        thr_exchange.snapshot_max_s,
+                                        thr_exchange.snapshot_growth],
+                "apply_schedule_s": [thr_exchange.snapshot_min_s,
+                                     thr_exchange.apply_max_s,
+                                     thr_exchange.snapshot_growth],
             })
+            thr_snapshots = _thresholds.SnapshotPublisher(
+                thr_exchange.publish, stream=_thr_snapshot_stream(device))
+            thr_snapshot_async = _snapshot_in_background(device)
+            thr_scan_t0 = time.monotonic()
             logger.info(
                 "threshold exchange ON: rank %d/%d publishes its top-m scores per "
                 "query (m = publish width: %s) under %s/%s and prunes against the "
@@ -10351,20 +10420,31 @@ def run_compute(
                 spec_thr_ext[m] = spec_thr_ext[m].index_select(0, c)
             spec_to_canon[m] = spec_to_state[m] = None
 
-    def _own_top_lists() -> list:
-        """This worker's current top-m scores per search, (h, m) float32 on
-        the device, non-finite entries (NaN/inf corpus rows, empty slots)
-        as -inf: what it publishes and what it unions with its peers."""
-        out = []
-        for m in range(len(specs)):
-            w = thr_exchange.sizes[specs[m].name][1]
-            key = spec_top_key[m]
-            if spec_to_canon[m] is not None:
-                # Published (and unioned) in FILE row order on every rank.
-                key = key.index_select(0, spec_to_canon[m])
-            sc = unpack_score(key)                                  # (h, k)
-            sc = torch.where(torch.isfinite(sc), sc, torch.full_like(sc, float("-inf")))
-            out.append(torch.topk(sc, w, dim=1, sorted=True).values if w < sc.shape[1] else sc)
+    def _own_top(m: int, publish: bool = False):
+        """This worker's current top-m scores for search ``m``, (h, m) in FILE
+        row order (as on every rank), non-finite entries (NaN/inf corpus
+        rows, empty slots) as -inf: what it publishes and what it unions
+        with its peers.
+
+        float32, or with ``publish`` float16 rounded toward -inf; rows in any
+        order (only the union's k-th best is ever used). Built in row chunks
+        into one output, so the temporaries stay a chunk's size."""
+        w = thr_exchange.sizes[specs[m].name][1]
+        key = spec_top_key[m]
+        k = int(key.shape[1])
+        idx = spec_to_canon[m]
+        n = int(key.shape[0])
+        out = torch.empty((n, min(w, k)), dtype=torch.float16 if publish else torch.float32,
+                          device=key.device)
+        for r0 in range(0, n, _THR_CHUNK_ROWS):
+            r1 = min(n, r0 + _THR_CHUNK_ROWS)
+            # A slice is a view; only a reordered state gathers its rows.
+            kk = key[r0:r1] if idx is None else key.index_select(0, idx[r0:r1])
+            sc = unpack_score(kk)
+            sc = torch.where(torch.isfinite(sc), sc, float("-inf"))
+            if w < k:
+                sc = torch.topk(sc, w, dim=1, sorted=False).values
+            out[r0:r1] = _thresholds.fp16_floor_tensor(sc) if publish else sc
         return out
 
     def _thr_timed(key: str, fn, *args) -> None:
@@ -10405,25 +10485,42 @@ def run_compute(
                     key, type(exc).__name__, exc, key, exc_info=True,
                 )
 
-    def _apply_external_thresholds(file_idx: int | None = None) -> None:
+    def _apply_external_thresholds(file_idx: int | None = None, force: bool = False) -> None:
         if thr_exchange is not None:
-            _thr_guarded("apply", _apply_external_thresholds_impl, file_idx)
+            _thr_guarded("apply", _apply_external_thresholds_impl, file_idx, force)
 
-    def _publish_thresholds() -> None:
+    def _publish_thresholds(force: bool = False) -> None:
         if thr_exchange is not None:
-            _thr_guarded("publish", _publish_thresholds_impl)
+            _thr_guarded("publish", _publish_thresholds_impl, force)
 
-    def _apply_external_thresholds_impl(file_idx: int | None = None) -> None:
-        """Recompute the external bound from the peers' latest lists and this
-        worker's own current top-m (the union's k-th best), as packed keys."""
-        nonlocal thr_version_seen
+    def _apply_external_thresholds_impl(file_idx: int | None = None,
+                                        force: bool = False) -> None:
+        """Update the external top-k bound using peer snapshots and the worker's
+        current top-m scores, returning the union's k-th best as packed keys.
+
+        Recompute only when new peer data is available and apply_interval has
+        elapsed. Otherwise, retain the previous valid bound without device work
+        or host synchronization.
+
+        force bypasses both checks for the final refresh before trimming partials.
+        """
+        nonlocal thr_version_seen, thr_last_apply_t
         if thr_exchange is None:
+            return
+        if not force and thr_exchange.current_version() == thr_version_seen:
+            thr_exchange.stats["apply_skipped_unchanged"] += 1
+            return
+        now = time.monotonic()
+        if (not force and now - thr_last_apply_t
+                < thr_exchange.apply_interval(now - thr_scan_t0)):
+            thr_exchange.stats["apply_skipped_interval"] += 1
             return
         version, lists, changed = thr_exchange.latest(thr_version_seen)
         if lists is not None:
-            own = _own_top_lists()
+            thr_last_apply_t = now
             for m in range(len(specs)):
-                thr = _thresholds.union_kth(own[m], lists[specs[m].name], specs[m].k, device)
+                thr = _thresholds.union_kth(_own_top(m), lists[specs[m].name],
+                                            specs[m].k, device)
                 thr_np = thr.cpu().numpy()
                 # Stay None until some row carries a finite bound: an
                 # all -inf key means nothing to every consumer (`_thr`, the
@@ -10453,26 +10550,61 @@ def run_compute(
         # the next one still counts the version as newly applied.
         thr_version_seen = version
 
-    def _publish_thresholds_impl() -> None:
-        """Hand this worker's current per-query thresholds (scores only) to the
-        exchange. One D2H copy; the file write is on its threads. Always
-        handed over, never compared with the last publish first: mid-scan
-        some query's top-m changes at nearly every file boundary, so the
-        check would almost never skip, and an exact one would need a device
-        copy of every published list (h x m fp16 per search) kept resident.
-        The exchange's latest-wins hand-over and >= 1 s write spacing bound
-        the write rate; an unchanged republish costs one extra write."""
-        if thr_exchange is None:
+    def _publish_thresholds_impl(force: bool = False) -> None:
+        """Publish the worker's current per-query top-m scores to peers.
+
+        Called after each file, but snapshots are taken only when
+        snapshot_interval has elapsed. Less frequent updates loosen the
+        peers' bounds without affecting correctness.
+
+        Scores are rounded toward -inf in FP16 and published asynchronously
+        using SnapshotPublisher. New snapshots are skipped while one is in
+        flight. Repeated background failures trigger synchronous publishing;
+        device faults are re-raised.
+
+        force bypasses the interval, waits for any pending snapshot, and
+        publishes synchronously at the end of the scan.
+        """
+        nonlocal thr_snapshot_async, thr_last_snapshot_t
+        if thr_exchange is None or thr_snapshots is None:
             return
-        # The top-m lists, float16 rounded toward -inf ON the device (a
-        # published score never exceeds the real one), then one D2H copy.
-        out = {}
-        for m, lst in enumerate(_own_top_lists()):
-            x16 = lst.half()
-            lo = torch.nextafter(x16, torch.full_like(x16, float("-inf")))
-            x16 = torch.where(x16.float() > lst, lo, x16)
-            out[specs[m].name] = x16.cpu().numpy()
-        thr_exchange.publish(out)
+        st = thr_exchange.stats
+        snap = thr_snapshots
+        if force and not snap.close(timeout=_THR_SNAPSHOT_DRAIN_S):
+            # A snapshot still in flight could land after a final one and
+            # replace it with older (looser, still valid) lists; leave it as
+            # the last publish rather than race it.
+            logger.warning(
+                "threshold exchange: a background snapshot is still running "
+                "after %.0fs; skipping the final publish", _THR_SNAPSHOT_DRAIN_S)
+            return
+        err = snap.take_error()
+        if err is not None:
+            if snap.consecutive_failures >= _THR_ASYNC_MAX_FAILURES:
+                # From here on snapshots are taken on this thread.
+                thr_snapshot_async = False
+            if not force or _is_device_fault(err):
+                raise err
+            # The final publish still goes ahead; count the lost one.
+            st["publish_failures"] += 1
+            logger.warning("threshold exchange: a background publish failed "
+                           "(%s: %s)", type(err).__name__, err)
+        now = time.monotonic()
+        if not force:
+            interval = thr_exchange.snapshot_interval(now - thr_scan_t0)
+            if now - thr_last_snapshot_t < interval:
+                st["publish_skipped_interval"] += 1
+                return
+            if snap.busy:
+                st["publish_skipped_busy"] += 1
+                return
+        out = {specs[m].name: _own_top(m, publish=True) for m in range(len(specs))}
+        thr_last_snapshot_t = now
+        if not force and thr_snapshot_async and snap.submit(out):
+            st["publish_snapshots_async"] += 1
+            return
+        snap.run_inline(out)
+        st["publish_snapshots_sync"] += 1
 
 
     # Build query selectors once per run. spec_qsel selects score rows,
@@ -11842,8 +11974,10 @@ def run_compute(
         if thr_exchange is not None:
             # Final publish (so late-starting peers inherit this worker's fully
             # converged thresholds) and stop the exchange threads.
-            _publish_thresholds()
+            _publish_thresholds(force=True)
             thr_exchange.close(final=True)
+            if thr_snapshots is not None:
+                thr_exchange.stats["snapshots"] = dict(thr_snapshots.stats)
             if cfg.params.trim_partials:
                 # Final, synchronous refresh on this thread (the poller has
                 # stopped; the changed peer files are still fetched
@@ -11860,7 +11994,7 @@ def run_compute(
                     folded = 0
                     logger.warning("threshold exchange: final refresh failed (%s); "
                                    "trimming against the last known thresholds", exc)
-                _apply_external_thresholds(None)
+                _apply_external_thresholds(None, force=True)
                 thr_exchange.stats["final_refresh"] = {
                     "peer_files_folded": int(folded),
                     "seconds": round(time.perf_counter() - t_ref, 3),
@@ -11898,6 +12032,10 @@ def run_compute(
                 fstats.close()
             # Stop counting kernel builds and restore Triton's hooks, on every exit.
             _precompile.finish()
+            if thr_snapshots is not None:
+                # Stop the background snapshot first, so it cannot hand
+                # over a publish after the exchange is closed.
+                thr_snapshots.close(timeout=_THR_SNAPSHOT_DRAIN_S)
             if thr_exchange is not None:
                 # No final publish from a failed scan; just stop the threads.
                 thr_exchange.close(final=False)

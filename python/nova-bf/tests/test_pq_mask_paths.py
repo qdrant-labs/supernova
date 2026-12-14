@@ -366,7 +366,13 @@ def test_overflow_row_takes_the_fused_path_when_packed(tmp_path, monkeypatch):
 
 @pytest.fixture
 def cpu_twopass(monkeypatch):
-    """Two-pass on CPU at fixture scale (as in `test_pass_one_pipeline.py`)."""
+    """Two-pass on CPU at fixture scale (as in `test_pass_one_pipeline.py`).
+
+    Filtered and unfiltered searches score in separate batch groups, and a
+    group whose members all carry a filter is one-pass unless
+    `NOVA_BF_TWOPASS_FILTERED` allows it; the tests below are about masks
+    meeting the two-pass, so they allow it."""
+    monkeypatch.setenv("NOVA_BF_TWOPASS_FILTERED", "1")
     monkeypatch.setattr(twopass, "PAD_QUANTUM", 8)
     monkeypatch.setattr(twopass, "PAD_FLOOR", 8)
     monkeypatch.setattr(twopass, "PAD_SMALL", ())
@@ -580,6 +586,12 @@ def test_two_pass_hint_unchanged_by_folding(tmp_path, monkeypatch, cpu_twopass, 
     monkeypatch.setenv("NOVA_BF_TWOPASS_TILE_THRESHOLD", "0.6")
     monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", rescore)
     cdir, qpath = _dataset(tmp_path, n_files=2, dim=64)
+    # Filtered searches score in their own batch group, compacted to the rows
+    # some filter can pass. This fixed filter keeps the first 40 rows (tenant
+    # Z, which no per-query filter allows) in that batch, so a whole slice is
+    # excluded for the per-query members and gets folded.
+    keep_z = SearchSpec(name="fixed_z", vector_type="dense", metric="dot", k=3,
+                        filter=Filter(must=[FilterCondition(field="tenant", match="Z")]))
     if subsets:
         t = pq.read_table(qpath)
         n = t.num_rows
@@ -591,6 +603,7 @@ def test_two_pass_hint_unchanged_by_folding(tmp_path, monkeypatch, cpu_twopass, 
                        filter=F_RANGE, rows=RowSelector(column="grp", isin=["t"])),
             SearchSpec(name="all_s", vector_type="dense", metric="dot", k=3,
                        rows=RowSelector(column="grp", isin=["s"])),
+            keep_z.model_copy(update={"rows": RowSelector(column="grp", isin=["s"])}),
         ]
     else:
         searches = [
@@ -599,6 +612,7 @@ def test_two_pass_hint_unchanged_by_folding(tmp_path, monkeypatch, cpu_twopass, 
             SearchSpec(name="match_dot", vector_type="dense", metric="dot", k=3,
                        filter=F_MATCH),
             SearchSpec(name="all", vector_type="dense", metric="dot", k=3),
+            keep_z,
         ]
     class Skip(C._SliceFilters):
         """The reference: a member whose every cell is excluded is skipped

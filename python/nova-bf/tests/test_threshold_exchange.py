@@ -747,6 +747,22 @@ def _mk_modes(cdir, qpath, out, exchange, tiebreak, euclidean=True):
     )
 
 
+def _padded_heights_on_device(device, heights, *, n_full, n_cols, dim):
+    """The heights among `heights` at which an `n_full`-row query GEMM against
+    `n_cols` corpus rows is bit-identical to the full-height one on `device`,
+    decided by the same check (`twopass._verify_shape`) the run applies."""
+    import torch
+    from nova_bf import twopass as _tp
+
+    g = torch.Generator().manual_seed(0)
+    Q = torch.randn(n_full, dim, generator=g).to(device)
+    C = torch.randn(n_cols, dim, generator=g).to(device)
+    try:
+        return tuple(h for h in heights if _tp._verify_shape(Q, C, h) is True)
+    finally:
+        _tp.reset()
+
+
 @pytest.mark.parametrize("twopass", [False, "slice", "slice-padded", "tiles"])
 @pytest.mark.parametrize("tiebreak", ["ordinal", "id"])
 @pytest.mark.parametrize("nj", [2, 3])
@@ -776,9 +792,22 @@ def test_metrics_tiebreaks_and_two_pass(tmp_path, monkeypatch, twopass, tiebreak
             monkeypatch.setattr(_tp, "TILE_CROSSOVER", 1.0)
         if twopass == "slice-padded":
             monkeypatch.setattr(_tp, "PADDED_MIN_QUERY_ROWS", 1)
-            monkeypatch.setattr(_tp, "PAD_QUANTUM", 8)
-            monkeypatch.setattr(_tp, "PAD_FLOOR", 8)
-            monkeypatch.setattr(_tp, "PAD_SMALL", ())
+            # The fixture's ladder: 8 and 16 of its 24 query rows, against
+            # 16-column slices. A height whose GEMM is not bit-identical to
+            # the full one on this device makes the run turn the two-pass off
+            # (rightly: it could not reproduce one-pass bytes), and cuBLAS
+            # does pick a different kernel at some of these small heights.
+            # So the ladder keeps only the heights the device's own check
+            # accepts; on CPU that is both, the same candidates as a
+            # quantum-8 ladder. Every height used is still verified in-run.
+            heights = _padded_heights_on_device(TEST_DEVICE, (8, 16), n_full=24,
+                                                n_cols=16, dim=dim)
+            if not heights:
+                pytest.skip(f"no fixture padded height is bit-identical to the "
+                            f"full 24-row GEMM on {TEST_DEVICE}")
+            monkeypatch.setattr(_tp, "PAD_SMALL", heights)
+            monkeypatch.setattr(_tp, "PAD_FLOOR", 24)
+            monkeypatch.setattr(_tp, "PAD_QUANTUM", 24)
     euclidean = not twopass
     cdir, qpath = _dataset(tmp_path, n_files=9, rows=48, n_q=24, seed=5, dim=dim)
     s_out = tmp_path / "s"; s_out.mkdir()
@@ -830,15 +859,17 @@ def _concurrent_child(args):
         if time.monotonic() > deadline:
             raise RuntimeError("barrier timeout")
         time.sleep(0.02)
-    # Slow every file boundary (the publish runs once per file on every
-    # reader path, CPU or GPU) so the scans genuinely interleave: 8 files at
+    # Slow every file boundary so the scans genuinely interleave: 8 files at
     # 0.5 s each is ~4 s per rank against publishes >= 1 s apart polled every
-    # 0.2 s. Without this a GPU box scans these files in ~1 s.
-    orig_publish = _thr.ThresholdExchange.publish
-    def slow_publish(self, arrays):
+    # 0.2 s. Without this a GPU box scans these files in ~1 s. The apply's
+    # version check runs once per file on the scan thread on every reader
+    # path, CPU or GPU (the publish itself is timer-gated and, on CUDA, off
+    # the scan thread, so slowing it would not slow the scan).
+    orig_version = _thr.ThresholdExchange.current_version
+    def slow_version(self):
         time.sleep(0.5)
-        return orig_publish(self, arrays)
-    _thr.ThresholdExchange.publish = slow_publish
+        return orig_version(self)
+    _thr.ThresholdExchange.current_version = slow_version
     _rc(_mk_modes(f"{tmp}/corpus", f"{tmp}/queries.parquet", f"{tmp}/x", True, "id"),
         num_jobs=nj, job_rank=r)
 
