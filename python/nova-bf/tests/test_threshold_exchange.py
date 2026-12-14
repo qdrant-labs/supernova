@@ -757,6 +757,8 @@ def _padded_heights_on_device(device, heights, *, n_full, n_cols, dim):
     g = torch.Generator().manual_seed(0)
     Q = torch.randn(n_full, dim, generator=g).to(device)
     C = torch.randn(n_cols, dim, generator=g).to(device)
+    # Verdicts are cached per shape until a run resets them; ask afresh.
+    _tp.reset()
     try:
         return tuple(h for h in heights if _tp._verify_shape(Q, C, h) is True)
     finally:
