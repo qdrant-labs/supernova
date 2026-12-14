@@ -33,6 +33,7 @@ snap = "1.1"
 zstd = "0.13"
 lz4_flex = { version = "0.14", default-features = false, features = ["safe-decode"] }
 flate2 = "1.1"
+md-5 = "0.10"
 pyo3 = { version = "0.23.5", features = ["extension-module", "abi3-py311"], optional = true }
 
 [dev-dependencies]

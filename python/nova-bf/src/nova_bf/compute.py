@@ -65,7 +65,7 @@ from nova_bf.filters import (
     prepare_text_queries,
 )
 from nova_bf.dates import convert_table_date_columns, normalize_date_fields
-from nova_bf.ids import make_point_id
+from nova_bf.ids import make_point_id, point_ids_array
 from nova_bf.io import (
     ParquetFile, Store, configure_rust_fetch, dense_to_2d, multivector_to_ragged, rust_fetch_dense_enabled,
     rust_fetch_columns_enabled, rust_fetch_decode_stats, rust_fetch_fetch_stats,
@@ -12317,14 +12317,10 @@ def run_compute(
                     offsets, raw_taken.cast(pa.large_string()).fill_null("None")
                 )
             else:
-                # make_point_id is an md5 per hit and cannot be vectorized into
-                # Arrow
-                keys = [f.key for f in all_files]
-                hit_ids = pa.ListArray.from_arrays(offsets, pa.array(
-                    [make_point_id(keys[int(e) // MAX_ROWS_PER_FILE],
-                                   int(e) % MAX_ROWS_PER_FILE) for e in flat_enc],
-                    type=pa.large_string(),   # 1e8 x 36-byte UUIDs = 3.6 GB > 2 GiB
-                ))
+                # make_point_id is an md5 per hit; point_ids_array computes them
+                # in bulk (natively when the extension is installed).
+                hit_ids = pa.ListArray.from_arrays(offsets, point_ids_array(
+                    [f.key for f in all_files], flat_enc, MAX_ROWS_PER_FILE))
 
             hit_tie = None
             if want_tie_column:

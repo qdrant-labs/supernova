@@ -70,6 +70,13 @@ offsets, tokens, null_docs, empty_docs = rust_fetch.read_multivector(
 )
 ```
 
+```python
+# Point ids (md5 of "file_key:row", as nova_bf.ids.make_point_id) for encoded
+# hits file_index * max_rows + row, 36 bytes each, into a uint8 buffer
+out = np.empty(len(enc) * 36, np.uint8)
+rust_fetch.point_ids_into(keys, enc, max_rows, out)
+```
+
 The `read_*_into` methods also accept a `Landed` signal, which indicates when downloads are complete while decoding may still be running. nova-bf uses this to start downloading the next file.
 
 ## Compatibility and limitations
@@ -116,5 +123,6 @@ maturin develop --release --features python,pool-poison
 | `src/dense.rs` | Dense decoding. |
 | `src/sparse.rs` | Sparse CSR decoding. |
 | `src/multivector.rs` | Multi-vector decoding. |
+| `src/point_ids.rs` | Bulk point-id hashing for hits without an id column. |
 | `src/python.rs` | Python bindings. |
 | `tests/` | Correctness and compatibility tests. |

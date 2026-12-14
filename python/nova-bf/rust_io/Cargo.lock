@@ -1291,6 +1291,7 @@ dependencies = [
  "flate2",
  "futures",
  "lz4_flex",
+ "md-5",
  "object_store",
  "parquet",
  "pyo3",

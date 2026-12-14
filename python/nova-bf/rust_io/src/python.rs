@@ -1392,10 +1392,62 @@ fn remap_sparse_into(
     Ok((r.nnz, r.sorted_unique, r.finite, r.vmin, r.vmax))
 }
 
+/// Write the point id of every encoded hit into `out`, with the GIL
+/// released and the work spread over `threads` threads (0: one per core).
+/// `keys`: the corpus file keys, indexed by file; `enc`: an int64 array of
+/// encoded hits `file_index * max_rows + row`; `out`: a writable byte buffer
+/// of exactly `len(enc) * 36` bytes, receiving one 36-byte id per hit (see
+/// `point_ids`). Raises ValueError, writing nothing, for a negative hit or
+/// one naming a file past the end of `keys`.
+#[pyfunction]
+#[pyo3(signature = (keys, enc, max_rows, out, threads=0))]
+fn point_ids_into(
+    py: Python<'_>,
+    keys: Vec<String>,
+    enc: &Bound<'_, PyAny>,
+    max_rows: u64,
+    out: &Bound<'_, PyAny>,
+    threads: usize,
+) -> PyResult<()> {
+    let en = PyBuffer::<i64>::get(enc)
+        .map_err(|e| PyTypeError::new_err(format!("enc must be an int64 array: {e}")))?;
+    let ou = PyBuffer::<u8>::get(out)
+        .map_err(|e| PyTypeError::new_err(format!("out must be a uint8 buffer: {e}")))?;
+    if !en.is_c_contiguous() || !ou.is_c_contiguous() {
+        return Err(PyValueError::new_err("enc and out must be C-contiguous"));
+    }
+    if ou.readonly() {
+        return Err(PyValueError::new_err("out must be writable"));
+    }
+    // The buffer protocol lets a non-native byte order pass as an i64 buffer;
+    // reading it as native would decode every hit wrongly.
+    let foreign = if cfg!(target_endian = "little") { b">!".as_slice() } else { b"<".as_slice() };
+    if en.format().to_bytes().first().is_some_and(|c| foreign.contains(c)) {
+        return Err(PyValueError::new_err("enc must be in native byte order"));
+    }
+    let (en_a, en_n) = (en.buf_ptr() as usize, en.item_count());
+    let (ou_a, ou_n) = (ou.buf_ptr() as usize, ou.item_count());
+    if en_n > 0 && ou_n > 0 && en_a < ou_a + ou_n && ou_a < en_a + en_n * 8 {
+        return Err(PyValueError::new_err("out overlaps enc"));
+    }
+    let r = py.allow_threads(move || {
+        // SAFETY: both buffers are pinned by their PyBuffer (alive until
+        // after this closure), C-contiguous and aligned for their entry type;
+        // `out` is writable and does not overlap `enc`.
+        let enc = unsafe { std::slice::from_raw_parts(en_a as *const i64, en_n) };
+        let out = unsafe { std::slice::from_raw_parts_mut(ou_a as *mut u8, ou_n) };
+        let keys: Vec<&[u8]> = keys.iter().map(|k| k.as_bytes()).collect();
+        crate::point_ids::point_ids_into(&keys, enc, max_rows, out, threads)
+    });
+    drop((en, ou));
+    r.map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 fn _rust_fetch(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(remap_sparse_into, m)?)?;
     m.add_function(wrap_pyfunction!(remap_sparse_count, m)?)?;
+    m.add_function(wrap_pyfunction!(point_ids_into, m)?)?;
     m.add_function(wrap_pyfunction!(chunk_spans, m)?)?;
     m.add_function(wrap_pyfunction!(sparse_plan, m)?)?;
     m.add_function(wrap_pyfunction!(decode_sparse_into, m)?)?;
