@@ -873,13 +873,16 @@ def test_run_compute_identical_with_switch(e2e_ds, monkeypatch, with_unfiltered,
     assert set(on) == set(off)
     short = 0
     for name in on:
-        if with_unfiltered:
-            # no compaction (an unfiltered search scores every row): byte-identical
+        if name == "all":
+            # the unfiltered search scores every row of every file in both
+            # arms: byte-identical
             assert on[name] == off[name], name   # ids, scores, order, lengths
         else:
-            # Compaction active: MIXED's row union is a superset now, so the
-            # shared compacted batch differs and scores may move by an ULP
-            # (GEMM blocking). Same ids/order outside near-ties, tight tolerance.
+            # The filtered searches are compacted to their filters' row union
+            # (a batch group of their own also beside an unfiltered search):
+            # MIXED's row union is a superset now, so the compacted batch
+            # differs and scores may move by an ULP (GEMM blocking). Same
+            # ids/order outside near-ties, tight tolerance.
             _assert_hits_close(on[name], off[name], name)
         short += sum(len(h) < (60 if name == "mixed" else 40) for h in on[name]["hit_ids"])
     assert short, "fixture no longer produces short lists"
@@ -1007,7 +1010,9 @@ def test_combo_parts_budget_param_drives_the_fallback(e2e_ds, monkeypatch, caplo
     """`params.combo_parts_max_bytes` reaches the guard: at 0 (with the guard
     on) every lazy text mask with more phrase rows than queries is built from
     per-combination rows, a warning names the param, and outputs equal the
-    old routing exactly (no compaction change: an unfiltered search runs)."""
+    old routing (the unfiltered search exactly; the filtered ones, whose
+    compacted rows follow the routing, within an ULP as in
+    test_run_compute_identical_with_switch)."""
     import logging
     monkeypatch.setattr(F, "_COMBO_PARTS_GUARD", True)
     searches = _searches(True)
@@ -1019,7 +1024,10 @@ def test_combo_parts_budget_param_drives_the_fallback(e2e_ds, monkeypatch, caplo
     assert u["budget_fallbacks"] > 0
     assert any("params.combo_parts_max_bytes" in r.getMessage() for r in caplog.records)
     for name in on:
-        assert on[name] == off[name], name
+        if name == "all":
+            assert on[name] == off[name], name
+        else:
+            _assert_hits_close(on[name], off[name], name)
     _, u2 = _run(e2e_ds, "budget_default", searches, 37)
     assert u2["budget_fallbacks"] == 0
 

@@ -267,21 +267,22 @@ class HostBuffer:
 
 
 class DenseHostPool:
-    """`count` reusable buffers for decoded dense files (see the module doc).
+    """Manage count reusable host buffers for decoded dense files.
 
-    `cudart`: `torch.cuda.cudart()` to page-lock the buffers, None for plain
-    pageable memory (CPU runs, `NOVA_BF_PINNED=0`, reader-only runs).
-    `available`: host memory available in bytes (or a callable giving it),
-    for the size check; None reads it from /proc each time."""
-
+    cudart: CUDA runtime for page-locking buffers; None uses pageable memory.
+    available: Available host memory in bytes or a callable; None reads /proc.
+    yield_to: Optional higher-priority pool. Reserve its projected memory
+        requirements before allowing this pool to allocate.
+    """
     def __init__(self, count: int, cudart=None, poison: bool | None = None,
-                 available=None):
+                 available=None, yield_to: "DenseHostPool | None" = None):
         if count < 1:
             raise ValueError(f"a dense host pool needs at least one buffer, got {count}")
         self.count = count
         self.cudart = cudart
         self.poison = poison_enabled() if poison is None else poison
         self._available = available
+        self._yield_to = yield_to
         self._cond = threading.Condition()
         self._free: list[_Slot] = []
         # Released slots and the events they wait for, oldest first.
@@ -303,6 +304,11 @@ class DenseHostPool:
 
     def nbytes(self) -> int:
         return self._bytes
+
+    def projected_bytes(self) -> int:
+        """Bytes of the whole pool once every buffer exists at the size of the
+        largest request so far (0 before any request)."""
+        return self.count * _buffer_bytes(self._largest) if self._largest else 0
 
     def acquire(self, need: int) -> HostBuffer:
         """A buffer of at least `need` bytes, blocking while every buffer is
@@ -495,6 +501,11 @@ class DenseHostPool:
             return
         full = self.count * nbytes
         room = int(_MAX_FRACTION * (avail + held))
+        other = self._yield_to
+        if other is not None:
+            # The other pool's held bytes are not in `avail` either; its full
+            # projected size is set aside before this pool gets any room.
+            room = int(_MAX_FRACTION * (avail + held + other.nbytes())) - other.projected_bytes()
         if full > room:
             kind = "page-locked " if self.pinned else ""
             raise HostPoolError(

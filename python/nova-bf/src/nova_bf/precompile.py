@@ -1042,11 +1042,25 @@ def plan_from_config(cfg, device) -> RunPlan:
             loaded = Q_np.shape[0]
     if n_q is None:
         n_q = int(loaded)                # no subsets: every matrix is full height
-    spec_Q = [q_by_vt[s.vector_type] for s in specs]
-    norms = {vt: torch.ones(max(1, int(getattr(q_by_vt[vt], "shape", (1,))[0])))
-             for vt in vts if vt != "multivector"}
-    spec_q_norms = [norms[s.vector_type] if s.metric == "cosine" and s.vector_type != "multivector"
-                    else None for s in specs]
+    # One query matrix per batch group, as the scan builds them: a vector
+    # type's own, or the rows of it its group asks for.
+    spec_group = C._batch_group_keys(specs)
+    group_rows = C._union_rows_by_key(spec_group, spec_rows, n_q) if subset_cols else {}
+    q_by_group = {}
+    for g in dict.fromkeys(spec_group):
+        vt = C._group_vt(g)
+        q = q_by_vt[vt]
+        if g != vt or any(C._group_vt(h) == vt and h != vt for h in spec_group):
+            rows = group_rows.get(g)
+            height = n_q if rows is None else len(rows)
+            q = torch.zeros((height, q.shape[1]), dtype=q.dtype, device="meta")
+        q_by_group[g] = q
+    spec_Q = [q_by_group[g] for g in spec_group]
+    norms = {g: torch.ones(max(1, int(getattr(q_by_group[g], "shape", (1,))[0])))
+             for g in q_by_group if C._group_vt(g) != "multivector"}
+    spec_q_norms = [norms[spec_group[i]]
+                    if s.metric == "cosine" and s.vector_type != "multivector"
+                    else None for i, s in enumerate(specs)]
     spec_cos_scale = [spec_q_norms[i] if s.vector_type == "dense" and s.metric == "cosine"
                       else None for i, s in enumerate(specs)]
     configured = {"dense": cfg.params.dense_batch_size, "sparse": cfg.params.sparse_batch_size,

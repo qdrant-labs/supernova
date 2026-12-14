@@ -196,7 +196,10 @@ def test_select_masks_match_independent_masks_end_to_end(tmp_path, monkeypatch,
         SearchSpec(name="static", vector_type="dense", metric="dot", k=4, filter=F_STATIC,
                    rows=RowSelector(column="grp", isin=["u"])),
     ]
-    if with_baseline:   # an unfiltered member -> no union compaction, slice true_rows
+    if with_baseline:
+        # an unfiltered member: its own batch group, whole-file slices; the
+        # filtered searches stay one group, compacted as without it
+        # (`compute._batch_group_keys`)
         searches.append(SearchSpec(name="all", vector_type="dense", metric="dot", k=4))
     cfg = BruteForceConfig(
         corpus=CorpusConfig(path=cdir, id_column="id", dense_column="dense"),
@@ -242,7 +245,8 @@ def test_select_masks_match_independent_masks_end_to_end(tmp_path, monkeypatch,
     # an order can be found and then not used -- there is no two-pass to gain).
     import json
     man = json.loads(next((tmp_path / "out").rglob("*manifest*.json")).read_text())
-    applied = man["params"]["query_row_layout"].get("dense", {}).get("status") == "reordered"
+    applied = any(man["params"]["query_row_layout"].get(k, {}).get("status") == "reordered"
+                  for k in ("dense", compute.DENSE_FILTERED_GROUP))
     order = next((o for o in orders if o is not None), None) if applied else None
 
     # Independent oracle: the CPU evaluator over the whole file and ALL queries
@@ -306,10 +310,11 @@ def test_select_masks_match_independent_masks_end_to_end(tmp_path, monkeypatch,
         saw_offbyte |= bool(cols[0] % 8)
     assert checked >= 3
     assert saw_offbyte
-    if not with_baseline:
-        assert saw_compacted, "expected union compaction to give non-contiguous rows"
-        # Both paths exercised inside one compacted batch: contiguous slices
-        # take the packed-slice path, scattered ones the bit gather.
-        assert kinds == {True, False}
-    else:
-        assert kinds == {True}
+    assert saw_compacted, "expected union compaction to give non-contiguous rows"
+    # Both paths exercised inside one compacted batch: contiguous slices
+    # take the packed-slice path, scattered ones the bit gather.
+    assert kinds == {True, False}
+    if with_baseline:
+        # the unfiltered search reads whole-file slices only
+        unf = [as_slice for m, _, as_slice, *_ in seen if searches[m].filter is None]
+        assert unf and all(unf)

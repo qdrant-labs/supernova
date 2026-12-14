@@ -2781,6 +2781,10 @@ def test_a_non_finite_score_is_not_counted_as_a_bound_violation():
 
 def test_the_audit_can_be_sampled_or_switched_off(monkeypatch):
     twopass.reset()
+    monkeypatch.delenv("NOVA_BF_TWOPASS_AUDIT", raising=False)
+    twopass._AUDIT_RATE = None
+    assert twopass.audit_rate() == twopass.DEFAULT_AUDIT_RATE > 1, (
+        "unset samples slices by default")
     monkeypatch.setenv("NOVA_BF_TWOPASS_AUDIT", "0")
     twopass._AUDIT_RATE = None
     assert twopass.audit_rate() == 0, "0 must disable the audit outright"

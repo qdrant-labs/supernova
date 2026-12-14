@@ -22,6 +22,7 @@ pytest.importorskip("torch")
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from nova_bf import twopass as tp
 from nova_bf.compute import run_compute
 from nova_bf.config import (
     BruteForceConfig,
@@ -358,7 +359,7 @@ def test_manifest_records_the_configured_twopass_policy(ds, tmp_path):
     twopass = doc["params"]["kernels"]["twopass"]
     assert twopass["policy"] == "off"
     assert twopass["permitted"] is False
-    assert twopass["live_row_audit_rate"] == 1
+    assert twopass["live_row_audit_rate"] == tp.DEFAULT_AUDIT_RATE
 
 
 def test_manifest_records_the_live_row_audit_sampling_rate(ds, tmp_path,

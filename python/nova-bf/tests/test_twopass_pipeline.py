@@ -2279,7 +2279,9 @@ def ds_filt(tmp_path):
 
 def _cfg_filt(ds_filt, out):
     """One unfiltered search and one column-filtered search, same metric and
-    vector type, so they share a single dense score group and a single GEMM."""
+    vector type. They score as two dense batch groups
+    (`compute._batch_group_keys`), unless a test makes the filter count as
+    unfiltered, which puts them in one score group and one GEMM."""
     from nova_bf.config import Filter, FilterCondition
     return BruteForceConfig(
         corpus=CorpusConfig(path=ds_filt["cdir"], id_column="id"),
@@ -2316,6 +2318,9 @@ def test_a_column_filtered_member_is_skipped_by_the_audit_not_mis_graded(
     before it, deleting the skip entirely passed the whole suite.
     """
     monkeypatch.setenv("NOVA_BF_TWOPASS_DEAD_AUDIT", "1")
+    # The filtered search is a batch group of its own, which two-passes only
+    # with this knob; the unfiltered one is graded in its own group.
+    monkeypatch.setenv("NOVA_BF_TWOPASS_FILTERED", "1")
     out = tmp_path / "on"
     out.mkdir(parents=True, exist_ok=True)
     monkeypatch.delenv("NOVA_BF_NO_TWOPASS", raising=False)

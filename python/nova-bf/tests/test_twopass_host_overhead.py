@@ -365,6 +365,10 @@ def small(monkeypatch):
               "NOVA_BF_TWOPASS_AUDIT", "NOVA_BF_TWOPASS_DEAD_AUDIT",
               "NOVA_BF_PIPELINE_PASS_ONE", "NOVA_BF_TWOPASS_FORCE_ENGAGE"):
         monkeypatch.delenv(k, raising=False)
+    # The read counts below include the live-row audit's read, so audit every
+    # slice rather than the sampled default.
+    monkeypatch.setenv("NOVA_BF_TWOPASS_AUDIT", "1")
+    monkeypatch.setattr(twopass, "_AUDIT_RATE", None)
     monkeypatch.setattr(twopass, "PAD_QUANTUM", 8)
     monkeypatch.setattr(twopass, "PAD_FLOOR", 8)
     monkeypatch.setattr(twopass, "PAD_SMALL", ())

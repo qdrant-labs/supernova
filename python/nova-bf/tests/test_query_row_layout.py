@@ -195,9 +195,9 @@ def _cpu_twopass(monkeypatch):
     monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice-padded")
     monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
-    # "filters" has a score group made only of filtered searches, which scores
-    # one-pass by default and (through the shared Gram) would turn the
-    # two-pass off for the whole batch: allow it so the reorder stays covered.
+    # "filters" and "cross_vt_filter" have a batch group made only of
+    # filtered searches, which scores one-pass by default: allow its two-pass
+    # so the reorder stays covered.
     monkeypatch.setenv("NOVA_BF_TWOPASS_FILTERED", "1")
     monkeypatch.delenv("NOVA_BF_NO_ROW_REORDER", raising=False)
     monkeypatch.delenv("NOVA_BF_NO_TWOPASS", raising=False)
@@ -238,6 +238,8 @@ FAMILIES = {
     "holes": ("holes", [
         ("a", "dense", "cosine", _sel("a"), None),
         ("b", "dense", "dot", _sel("b"), None)]),
+    # The unfiltered search and the filtered ones are two batch groups
+    # (`compute._batch_group_keys`), each with its own matrix and layout.
     "filters": ("interleaved", [
         ("all", "dense", "cosine", None, None),
         # shares a_gpu's filter, so that filter's mask is full height and
@@ -251,7 +253,7 @@ FAMILIES = {
     # get its mask rows mapped into the permuted matrix order.
     "cross_vt_filter": ("interleaved", [
         ("dall", "dense", "cosine", None, "gpu"),
-        ("da", "dense", "cosine", _sel("a"), None),
+        ("da", "dense", "cosine", _sel("a"), "uniform"),
         ("sb", "sparse", "dot", _sel("b"), "gpu")]),
     "sparse": ("interleaved", [
         ("sall", "sparse", "dot", None, None),
@@ -259,8 +261,10 @@ FAMILIES = {
         ("sb", "sparse", "dot", _sel("b"), "gpu"),
         ("da", "dense", "cosine", _sel("a"), None)]),
     # cdist (euclidean-only) is row-position dependent: never reordered.
+    # Both searches filtered, so they stay one batch group (an unfiltered one
+    # beside them would be a group of its own, each trivially in order).
     "euclidean_only": ("interleaved", [
-        ("ea", "dense", "euclidean", _sel("a"), None),
+        ("ea", "dense", "euclidean", _sel("a"), "uniform"),
         ("eb", "dense", "euclidean", _sel("b"), "gpu")]),
     # A whole-file euclidean search beside cosine/dot subsets: the shared
     # Gram path (no cdist), so it IS reordered.
@@ -279,7 +283,7 @@ EXPECT_STATUS = {
     "nested": {"dense": "reordered"},
     "overlapping": {"dense": "fallback"},
     "holes": {"dense": "reordered"},
-    "filters": {"dense": "reordered"},
+    "filters": {"dense": "file_order", "dense_filtered": "reordered"},
     "sparse": {"sparse": "fallback", "dense": "file_order"},
     "cross_vt_filter": {"dense": "reordered", "sparse": "file_order"},
 }
@@ -355,7 +359,8 @@ def test_outputs_identical_to_file_order(ds, monkeypatch, family):
     assert [strip(e) for e in m_on["searches"]] == [strip(e) for e in m_off["searches"]]
 
     # (euclidean beside cosine/dot keeps the shared Gram's two-pass off)
-    if status.get("dense") == "reordered" and family != "euclidean_mixed":
+    if "reordered" in (status.get("dense"), status.get("dense_filtered")) \
+            and family != "euclidean_mixed":
         # The point of the reorder: the dense groups now two-pass.
         # (sparse groups are never two-pass eligible, hence a comparison)
         assert st_on["groups_refused"] < st_off["groups_refused"], (st_on, st_off)

@@ -437,6 +437,13 @@ def scale_mismatch_mask(scale, norms):
 #
 # Pruned rows are not observed by this audit, so it cannot detect every unsafe
 # pruning decision and is not a substitute for an audit that scores dead rows.
+#
+# By default it samples one eligible slice in `DEFAULT_AUDIT_RATE`: the audit
+# re-reads every rescored tile, so checking every slice is a noticeable share
+# of a scan, while a sample still checks the bound continuously on real inputs
+# (and on GPUs the bound has not been measured on). `NOVA_BF_TWOPASS_AUDIT=1`
+# restores auditing every slice.
+DEFAULT_AUDIT_RATE = 64
 
 _AUDIT_RATE: int | None = None
 _AUDIT_WARNED = False
@@ -446,12 +453,13 @@ def audit_rate() -> int:
     """Return the live-row audit sampling rate.
 
     `NOVA_BF_TWOPASS_AUDIT=N` audits one eligible slice in N. Zero disables
-    auditing; the default is 1 (every eligible slice).
+    auditing; the default is `DEFAULT_AUDIT_RATE`. A malformed or negative
+    value audits every slice rather than switching the audit off.
     """
     global _AUDIT_RATE
 
     if _AUDIT_RATE is None:
-        raw = os.environ.get("NOVA_BF_TWOPASS_AUDIT", "1")
+        raw = os.environ.get("NOVA_BF_TWOPASS_AUDIT", str(DEFAULT_AUDIT_RATE))
         try:
             v = int(raw)
             _AUDIT_RATE = v if v >= 0 else 1

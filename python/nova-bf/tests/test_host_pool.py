@@ -1231,3 +1231,138 @@ def test_gpu_a_scan_failing_around_the_pool_closes_it(ds, monkeypatch, where):
     monkeypatch.setenv("NOVA_BF_PINNED", "2")
     monkeypatch.setenv("NOVA_BF_HOST_POOL_POISON", "1")
     _scan_failing_around_the_pool_closes_it(ds, monkeypatch, where, device="cuda")
+
+
+# ------------------------------------------- two dense groups (compacted copy)
+
+# An unfiltered search beside a filtered one: the filtered group's compacted
+# rows are a copy (the unfiltered group scores the whole file).
+SPLIT = SEARCHES["plain"] + SEARCHES["static"].replace("name: s\n", "name: f\n")
+
+
+def _compact_copies(monkeypatch):
+    """Each `compact_copy` result that moved rows: whether it is in a pool
+    buffer, and each such buffer's release."""
+    from nova_bf import compute as cp
+
+    seen = {"pooled": 0, "pinned": 0, "pageable": 0, "released": 0}
+    pooled = set()
+    real = cp.DenseCorpusBatch.compact_copy
+    real_release = host_pool.HostBuffer.release
+
+    def compact_copy(self, keep, pool=None):
+        out, rows = real(self, keep, pool)
+        if out.arr is not self.arr:
+            if out.buffer is None:
+                seen["pageable"] += 1
+            else:
+                seen["pooled"] += 1
+                seen["pinned"] += out.pinned
+                pooled.add(id(out.buffer))
+        return out, rows
+
+    def release(self):
+        if id(self) in pooled:
+            pooled.discard(id(self))
+            seen["released"] += 1
+        return real_release(self)
+
+    monkeypatch.setattr(host_pool.HostBuffer, "release", release)
+    monkeypatch.setattr(cp.DenseCorpusBatch, "compact_copy", compact_copy)
+    return seen
+
+
+@pytest.mark.parametrize("poison", [False, True])
+def test_compacted_copy_of_a_split_run_uses_pool_buffers(ds, monkeypatch, poison):
+    """The filtered group's compacted rows are gathered into pool buffers,
+    each released with its file; the results are bit-for-bit those of fresh
+    arrays and of a pyarrow decode."""
+    from nova_bf import compute as cp
+
+    monkeypatch.setenv("NOVA_BF_HOST_POOL_POISON", "1" if poison else "0")
+    monkeypatch.setattr(host_pool, "_ALIGN", 256)
+    seen = _compact_copies(monkeypatch)
+    got = _run(ds, f"split_pool_{poison}", SPLIT)
+    assert seen["pooled"] > 0 and seen["pageable"] == 0
+    assert seen["released"] == seen["pooled"]
+    with monkeypatch.context() as m:
+        m.setattr(cp, "_dense_host_pool", lambda *a, **k: (None, None))
+        fresh = _run(ds, f"split_fresh_{poison}", SPLIT)
+    arrow = _run(ds, f"split_arrow_{poison}", SPLIT, dense_native=False)
+    _identical(got, fresh)
+    _identical(got, arrow)
+
+
+@cuda
+def test_gpu_compacted_copy_of_a_split_run_uses_pinned_buffers(ds, monkeypatch):
+    """As above with page-locked buffers on the GPU, poison on: the compacted
+    copies take the pinned copy-stream path and are reused only after their
+    copies ran."""
+    from nova_bf import compute as cp
+
+    monkeypatch.setenv("NOVA_BF_PINNED", "2")
+    monkeypatch.setenv("NOVA_BF_HOST_POOL_POISON", "1")
+    monkeypatch.setattr(host_pool, "_ALIGN", 256)
+    seen = _compact_copies(monkeypatch)
+    got = _run(ds, "gpu_split_pool", SPLIT, device="cuda", batch=8)
+    assert seen["pooled"] > 0 and seen["pageable"] == 0
+    assert seen["pinned"] == seen["released"] == seen["pooled"]
+    with monkeypatch.context() as m:
+        m.setattr(cp, "_dense_host_pool", lambda *a, **k: (None, None))
+        fresh = _run(ds, "gpu_split_fresh", SPLIT, device="cuda", batch=8)
+    _identical(got, fresh)
+
+
+def test_compacted_copy_falls_back_to_pageable_memory():
+    """A pool that cannot provide a buffer leaves the copy in pageable memory."""
+    from nova_bf import compute as cp
+
+    class Full:
+        def acquire(self, n):
+            raise host_pool.HostPoolError("no room")
+
+    arr = np.arange(24, dtype=np.float32).reshape(6, 4)
+    keep = np.array([True, False, True, True, False, True])
+    got, rows = cp.DenseCorpusBatch(arr).compact_copy(keep, Full())
+    assert got.buffer is None and np.array_equal(got.arr, arr[rows])
+    pool = DenseHostPool(1, poison=True)
+    got, rows = cp.DenseCorpusBatch(arr).compact_copy(keep, pool)
+    assert got.buffer is not None and np.array_equal(got.arr, arr[rows])
+    got.buffer.release()
+    pool.close()
+
+
+def test_a_yielding_pool_never_crowds_out_the_pool_it_yields_to(monkeypatch):
+    """The file pool and the compact pool share one host: the compact pool
+    leaves room for the file pool's full projected size, so on a tight host
+    it is the one refused (its rows fall back to pageable memory) and the
+    file pool, whose refusal stops a run, always gets its buffers."""
+    monkeypatch.setattr(host_pool, "_ALIGN", 1)
+    total, count, file_n, compact_n = 1000, 5, 140, 120
+    pools = []
+
+    def avail():
+        return total - sum(p.nbytes() for p in pools)
+
+    file_pool = DenseHostPool(count, available=avail, poison=False)
+    compact_pool = DenseHostPool(count, available=avail, poison=False,
+                                 yield_to=file_pool)
+    pools += [file_pool, compact_pool]
+    held, refused = [], 0
+    for _ in range(count):
+        held.append(file_pool.acquire(file_n))
+        try:
+            held.append(compact_pool.acquire(compact_n))
+        except host_pool.HostPoolError:
+            refused += 1
+    assert refused == count and compact_pool.nbytes() == 0
+    for b in held:
+        b.release()
+    # A larger file still grows the file pool.
+    file_pool.acquire(file_n + 30).release()
+    # With room for both, the compact pool does get buffers.
+    total = 10_000
+    compact_pool.acquire(compact_n).release()
+    assert compact_pool.nbytes() > 0
+    file_pool.close()
+    compact_pool.close()

@@ -33,7 +33,7 @@ import time
 
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import cached_property
 from queue import Empty, Queue
@@ -1378,6 +1378,43 @@ class DenseCorpusBatch:
         self._stale = True
         return DenseCorpusBatch(arr, self.buffer), orig_rows
 
+    def compact_copy(self, keep: np.ndarray, pool=None) -> tuple["DenseCorpusBatch", np.ndarray]:
+        """Compact selected rows without modifying the original batch.
+
+        If all rows are kept, the new batch shares the original rows and buffer.
+        Otherwise, gather the selected rows into a pooled buffer when available,
+        or a standalone array. Pooled buffers are released by the scan, and
+        CUDA events prevent reuse until both batches' transfers complete.
+        """
+        from nova_bf.host_pool import HostPoolError
+
+        orig_rows = np.flatnonzero(keep)
+        if len(orig_rows) == self.n_rows:
+            return DenseCorpusBatch(self.arr, self.buffer), orig_rows
+        shape = (len(orig_rows), *self.arr.shape[1:])
+        if pool is not None and len(orig_rows):
+            try:
+                buf = pool.acquire(int(np.prod(shape)) * self.arr.dtype.itemsize)
+            except HostPoolError as exc:
+                logger.debug("dense host pool: compacted rows copied to pageable "
+                             "memory: %s", exc)
+            else:
+                try:
+                    out = buf.array(shape, self.arr.dtype)
+                    np.take(self.arr, orig_rows, axis=0, out=out)
+                except BaseException:
+                    buf.release()
+                    raise
+                return DenseCorpusBatch(out, buf), orig_rows
+        return DenseCorpusBatch(np.ascontiguousarray(self.arr[orig_rows])), orig_rows
+
+    def rows_shared_with(self, other) -> bool:
+        """Whether this batch holds exactly `other`'s rows in the same memory
+        (itself, or `compact_copy` keeping every row), so the two can score
+        the same device slices."""
+        return isinstance(other, DenseCorpusBatch) and (
+            other is self or (self.arr is other.arr and not self._stale))
+
     def detached(self) -> "DenseCorpusBatch":
         """This batch's rows copied out of its pool buffer into memory of its
         own, for a batch kept beyond its file (the coalesce buffer)."""
@@ -1555,13 +1592,21 @@ class DenseBatchSlice:
     # `Cb`; absent on the pageable path.
     ready: object = None
     _raw: object = None       # lazy Q @ Cbᵀ — only ever built when share_gram
-    _c_norms: object = None   # lazy per-row L2 norms (cosine)
-    _c_norms_raw: object = None  # lazy per-row L2 norms, UNCLAMPED (the guards)
-    _c_sq: object = None      # lazy per-row squared L2 norms (euclidean)
+    # Lazy per-row corpus quantities, independent of the queries and so shared
+    # by every view of this slice (`for_group`): "c" L2 norms (cosine),
+    # "raw" the same UNCLAMPED (the guards), "sq" squared norms (euclidean).
+    _corpus: dict = field(default_factory=dict)
 
     @property
     def n_rows(self) -> int:
         return self.Cb.shape[0]
+
+    def for_group(self, share_gram: bool) -> "DenseBatchSlice":
+        """This slice as another batch group scores it: the same device rows
+        and corpus norms, with that group's own shared-Gram flag and its own
+        Gram cache (the Gram depends on the group's queries)."""
+        return DenseBatchSlice(self.Cb, share_gram, exact_fp16=self.exact_fp16,
+                               ready=self.ready, _corpus=self._corpus)
 
     def wait_on(self, stream) -> None:
         """Make `stream` wait for this slice and own its device allocation."""
@@ -1576,18 +1621,20 @@ class DenseBatchSlice:
 
         Shared by cosine scoring and the two-pass column scaling.
         """
-        if self._c_norms is None:
-            self._c_norms = self.col_norms_raw().clamp_min(1e-12)
-        return self._c_norms
+        got = self._corpus.get("c")
+        if got is None:
+            got = self._corpus["c"] = self.col_norms_raw().clamp_min(1e-12)
+        return got
 
     def col_norms_raw(self):
         """Return corpus L2 norms before the normalization clamp.
 
         Two-pass guards use these so the clamp cannot hide near-zero rows.
         """
-        if self._c_norms_raw is None:
-            self._c_norms_raw = self.Cb.norm(dim=1)
-        return self._c_norms_raw
+        got = self._corpus.get("raw")
+        if got is None:
+            got = self._corpus["raw"] = self.Cb.norm(dim=1)
+        return got
 
     def score(self, Q, metric: str, q_norms=None, scale_in_packer: bool = False,
               cnorm_in_packer: bool = False):
@@ -1617,28 +1664,29 @@ class DenseBatchSlice:
         if metric == "cosine":
             # clamp matches F.normalize's eps, so a zero corpus row scores
             # 0 rather than NaN — identical convention to `_scores`.
-            self.col_norms()
+            c_norms = self.col_norms()
             # `raw` is shared with dot/euclidean scoring, so normalize out of place first,
             # then in place on the resulting copy.
             #
             # Cosine divides by corpus norms per column and query norms per row. The
             # column-wise divide affects candidate ordering and must happen before
             # selection; the row-wise divide can be fused into the packer.
-            out = raw.div(self._c_norms[None, :])
+            out = raw.div(c_norms[None, :])
             return out if scale_in_packer else out.div_(q_norms[:, None])
         # euclidean: negate the distance so larger = nearer (topk picks
         # nearest), matching `_scores`. Accumulated into ONE new tensor
         # (`raw.mul(-2)` then two broadcast adds in place) rather than the
         # naive `q_sq + c_sq - 2*raw`, which would hold two temporaries of the
         # full (n_q, rows) size at once.
-        if self._c_sq is None:
-            self._c_sq = self.Cb.pow(2).sum(1)
+        c_sq = self._corpus.get("sq")
+        if c_sq is None:
+            c_sq = self._corpus["sq"] = self.Cb.pow(2).sum(1)
         # `run_compute` supplies `q_norms` for euclidean specs precisely so this
         # is a reuse rather than a recompute; the fallback keeps `score()`
         # callable standalone (tests, any future direct caller).
         q_sq = q_norms.pow(2) if q_norms is not None else Q.pow(2).sum(1)
         d2 = raw.mul(-2.0)
-        d2 += self._c_sq[None, :]
+        d2 += c_sq[None, :]
         d2 += q_sq[:, None]
         return d2.clamp_min_(0).sqrt_().neg_()
 
@@ -5543,6 +5591,104 @@ def _run_dense_pipelined(batch, ranges, device, launch, process_slice) -> None:
             _tp_discard_all_quietly(nxt[1])
 
 
+
+@dataclass
+class _DeferredGroup:
+    """Deferred dense batch group with slice ranges, pass-one lookahead
+    settings, and callbacks for scoring slices and flushing pending top-k results.
+    """
+
+    batch: object
+    ranges: list
+    pipeline: bool
+    launch_pass_one: object
+    process_slice: object
+    flush: object
+    t0: float
+
+
+class _GroupLaunches(dict):
+    """Pass-one launches for one slice across multiple groups, keyed by
+    (group index, score key) for cleanup on failure.
+
+    views holds each group's slice; parts holds its launches (None if none).
+    """
+
+    def __init__(self, views, parts):
+        super().__init__()
+        self.views = views
+        self.parts = parts
+        for i, part in enumerate(parts):
+            for key, rec in (part or {}).items():
+                self[(i, key)] = rec
+
+
+def _drive_dense_groups(groups: list, device) -> float:
+    """Score dense batch groups that share corpus rows.
+
+    Each slice is transferred, widened, and normalized once. All groups
+    score views of the same device slice using their own scoring logic,
+    slice ranges, and pipelining settings, preserving standalone results.
+
+    Returns wall time since the earliest group was set up.
+    """
+    import torch
+
+    lead = groups[0]
+    ranges = lead.ranges
+    if any(g.ranges != ranges for g in groups[1:]):
+        raise ValueError("dense batch groups scored together need the same slices")
+    batch = lead.batch
+    pipeline = any(g.pipeline for g in groups)
+
+    def views(sl):
+        return [sl] + [sl.for_group(bool(getattr(g.batch, "share_gram", False)))
+                       for g in groups[1:]]
+
+    def launch(sl):
+        vs = views(sl)
+        parts = [g.launch_pass_one(v) if g.pipeline else None
+                 for g, v in zip(groups, vs)]
+        return _GroupLaunches(vs, parts)
+
+    def process(r0, r1, sl, launched=None):
+        if launched is None:
+            vs, parts = views(sl), [None] * len(groups)
+        else:
+            vs, parts = launched.views, launched.parts
+            launched.clear()     # each group now owns (and releases) its own
+        try:
+            for g, v, part in zip(groups, vs, parts):
+                if g.pipeline:
+                    g.process_slice(r0, r1, v, part)
+                else:
+                    g.process_slice(r0, r1, v)
+        finally:
+            # A group left unscored by an earlier group's failure still
+            # releases its launches; a scored group already has.
+            for part in parts:
+                _tp_discard_all_quietly(part)
+
+    prefetch = (_dense_transfer_mode() == 2 and str(device).startswith("cuda")
+                and len(ranges) > 1)
+    if prefetch:
+        batch.configure_transfer(_dense_transfer_mode())
+        if pipeline:
+            _run_dense_prefetch_pipelined(batch, ranges, device, launch, process)
+        else:
+            _run_dense_prefetch(batch, ranges, device, process)
+    elif pipeline:
+        _run_dense_pipelined(batch, ranges, device, launch, process)
+    else:
+        for r0, r1 in ranges:
+            with profiling.slice_mark("bf_slice"):
+                with profiling.slice_mark("bf_transfer"):
+                    sl = batch.transfer(r0, r1, device)
+                process(r0, r1, sl)
+    for g in groups:
+        g.flush()
+    return time.perf_counter() - min(g.t0 for g in groups)
+
 def _run_dense_prefetch_pipelined(batch, ranges, device, launch,
                                   process_slice) -> None:
     """Prefetch slices and launch pass one a slice ahead.
@@ -5977,7 +6123,8 @@ def _process_batch_group(
     slice_filters=None,
     pq_mode: str | None = None,
     group_config: "_GroupConfig | None" = None,
-) -> float:
+    defer: bool = False,
+):
     """Process one vector-type batch, sharing work across search members.
 
     Slices are transferred/scored once where possible and folded into each
@@ -5994,6 +6141,11 @@ def _process_batch_group(
     (`_compact_group`): the shared-Gram decision and the two-pass groups are
     then those of the full group, so a compacted call only takes paths the
     full group takes (and the setup phase planned).
+
+    `defer` (dense batches only): set the group up but score nothing, and
+    return a `_DeferredGroup` whose slices `_drive_dense_groups` feeds, so
+    two groups over the same corpus rows score each device slice in turn
+    (None when the batch has no rows).
     """
     if (select is None) == (slice_filters is None):
         raise ValueError("pass exactly one of `select` and `slice_filters`")
@@ -6003,7 +6155,9 @@ def _process_batch_group(
 
     n_rows = batch.n_rows
     if n_rows == 0:
-        return 0.0
+        return None if defer else 0.0
+    if defer and not isinstance(batch, DenseCorpusBatch):
+        raise ValueError("only a dense batch group can be deferred")
     t0 = time.perf_counter()
     # Capped at the file's rows: a file smaller than the batch is then ONE
     # full-width slice (same ranges either way), so it still qualifies for
@@ -6550,6 +6704,13 @@ def _process_batch_group(
                     / max(1, _tp_hint_rows(g, n_full)))
             tp_probe[0] = False
 
+    if defer:
+        return _DeferredGroup(
+            batch=batch, ranges=ranges,
+            pipeline=bool(tp_groups) and twopass.pipeline_pass_one(),
+            launch_pass_one=launch_pass_one, process_slice=process_slice,
+            flush=_flush_all_pending, t0=t0)
+
     use_double_buffer = (
         multivector_double_buffer
         and isinstance(batch, MultiVectorCorpusBatch)
@@ -6871,6 +7032,63 @@ def _is_per_query(f: Filter | None) -> bool:
     `_process_shared_batch`'s `select` masks it via `cell_mask` (a full
     `(n_queries, rows)` invalidation) rather than a column gather."""
     return f is not None and f.is_per_query()
+
+
+# Batch-group key of the filtered dense searches when unfiltered dense
+# searches share the run (see `_batch_group_keys`).
+DENSE_FILTERED_GROUP = "dense_filtered"
+
+
+def _batch_group_keys(specs) -> list[str]:
+    """Group searches that share a query matrix, scoring pass, two-pass
+    plan, and file-skip decision.
+
+    Searches are grouped by vector type, with filtered and unfiltered dense
+    searches separated when both are present. This preserves independent
+    pruning, union compaction, and file skipping while sharing corpus reads,
+    decoding, and filter evaluation.
+
+    Runs with only one kind of dense search retain the "dense" group key.
+    """
+    dense = [s for s in specs if s.vector_type == "dense"]
+    split = (any(_is_unfiltered(s.filter) for s in dense)
+             and any(not _is_unfiltered(s.filter) for s in dense))
+    return [DENSE_FILTERED_GROUP
+            if split and s.vector_type == "dense" and not _is_unfiltered(s.filter)
+            else s.vector_type
+            for s in specs]
+
+
+def _group_vt(key: str) -> str:
+    """The vector type a batch group (`_batch_group_keys`) scores."""
+    return "dense" if key == DENSE_FILTERED_GROUP else key
+
+
+def _ordered_groups(spec_group: list[str], vts: list[str]) -> list[str]:
+    """The distinct batch groups, in vector-type order (`vts`), a vector
+    type's own key first."""
+    return sorted(set(spec_group),
+                  key=lambda g: (vts.index(_group_vt(g)), g != _group_vt(g)))
+
+
+def _group_query_matrix(Q_np: np.ndarray, group_rows, vt_rows):
+    """Select a group's query rows from the loaded vector-type matrix.
+
+    group_rows specifies the file rows to keep (None means all rows).
+    Values and ordering match loading the group's queries independently.
+    """
+    pos = _local_positions(group_rows, vt_rows)
+    if pos is None:
+        return Q_np
+    return np.ascontiguousarray(Q_np[pos])
+
+
+def _same_rows(a, b) -> bool:
+    """Whether two row selections (sorted file rows, None = every row) pick
+    the same rows."""
+    if a is None or b is None:
+        return a is None and b is None
+    return len(a) == len(b) and bool(np.array_equal(a, b))
 
 
 def _is_pq_struct(cond) -> bool:
@@ -7520,8 +7738,9 @@ def _process_shared_batch(
     mv_prune=None,
     spec_thr_ext: list | None = None,
     group_config: "_GroupConfig | None" = None,
-) -> float:
-    """Process one shared corpus batch for all searches of a vector type.
+    defer: bool = False,
+):
+    """Process one shared corpus batch for all searches of a batch group (`_batch_group_keys`).
 
     `orig_rows` is None for an unfiltered baseline batch; otherwise it maps a
     batch compacted to the union of all filtered searches back to true file rows.
@@ -7538,7 +7757,7 @@ def _process_shared_batch(
     longer consulted here (kept in the signature for the callers).
 
     `encoded_row_ids` carries pre-encoded row ids for coalesced multi-file batches.
-    See `_process_batch_group` for the shared scoring loop.
+    See `_process_batch_group` for the shared scoring loop, and for `defer`.
     """
     import torch
 
@@ -7680,6 +7899,7 @@ def _process_shared_batch(
         spec_thr_ext=spec_thr_ext,
         pq_mode=pq,
         group_config=group_config,
+        defer=defer,
     )
 
 
@@ -8033,7 +8253,8 @@ def _union_rows_by_key(keys: list, spec_rows: list, n_q: int) -> dict:
     SHARE have to be?":
 
       * keyed by `vector_type`  -> the shared query/score matrix's height
-        (see `_resolve_spec_rows`)
+        (see `_resolve_spec_rows`); keyed by batch group
+        (`_batch_group_keys`) -> each group's own matrix height
       * keyed by `SearchSpec.filter` -> the shared per-query filter mask's
         height (see `run_compute`'s `filter_rows`)
 
@@ -9269,10 +9490,15 @@ def _precompile_plan(specs, spec_Q, spec_rows, n_q: int, vt_batch_size: dict, *,
     for vt, batch in vt_batch_size.items():
         plan.batch[vt] = batch
         plan.widths[vt] = None
-    vts = list(dict.fromkeys(s.vector_type for s in specs))
+    # Per batch group, as the scan forms them (`_batch_group_keys`): each has
+    # its own query matrix, score groups and two-pass plan.
+    spec_group = _batch_group_keys(specs)
     tp_members: set = set()        # searches whose slices can score in two passes
-    for vt in vts:
-        members = [i for i, s in enumerate(specs) if s.vector_type == vt]
+    plan.tp_groups = []
+    tp_by_group: dict[str, list] = {}
+    for grp in dict.fromkeys(spec_group):
+        vt = _group_vt(grp)
+        members = [i for i in range(len(specs)) if spec_group[i] == grp]
         groups = _score_groups(members, specs, spec_cos_scale)
         Q = spec_Q[members[0]]
         if vt == "dense" and hasattr(Q, "shape"):
@@ -9310,8 +9536,9 @@ def _precompile_plan(specs, spec_Q, spec_rows, n_q: int, vt_batch_size: dict, *,
                             pack.add((sip, False, None, True))
                         tp_members.add(m)
                     facts[m].pack = sorted(pack, key=repr)
-            plan.tp_groups = [{"metric": key[0], "sip": key[1],
-                               "rows": int(g["Q"].shape[0])} for key, g in tp.items()]
+            tp_by_group[grp] = [{"metric": key[0], "sip": key[1],
+                                 "rows": int(g["Q"].shape[0])} for key, g in tp.items()]
+            plan.tp_groups += tp_by_group[grp]
         elif vt == "sparse" and hasattr(Q, "shape"):
             # The posting kernel reads the queries as CSR built from this
             # matrix (`_SparseQueryCache._csr`): int64 row offsets and column
@@ -9333,12 +9560,15 @@ def _precompile_plan(specs, spec_Q, spec_rows, n_q: int, vt_batch_size: dict, *,
                 "docs_per_slice": mv_docs_per_slice,
                 "similarity_dtypes": (torch.float32,),
             }
+    # Two batch groups can plan the same score group shape.
+    plan.tp_groups = [dict(t) for t in dict.fromkeys(
+        tuple(sorted(g.items())) for g in plan.tp_groups)]
     plan.tiles = bool(plan.tp_groups) and twopass.tiles_mode()
     plan.block_skip_sub = sbs._SUB
     plan.block_skip_elide = sbs.elides()
     _pq_mask_plan(plan, specs, spec_rows, n_q, device, spec_qsel, spec_qrows,
                   filter_n_q, gpu_query_by_filter, tp_members)
-    _file_skip_plan(plan, specs, spec_Q)
+    _file_skip_plan(plan, specs, spec_Q, tp_by_group)
     return plan
 
 
@@ -9347,60 +9577,67 @@ def _precompile_plan(specs, spec_Q, spec_rows, n_q: int, vt_batch_size: dict, *,
 _HEIGHT_CLASS_REPS = (1, 16, 17)
 
 
-def _file_skip_plan(plan, specs, spec_Q) -> None:
-    """Add the kernel versions the file-level dead-query skip can launch.
+def _file_skip_plan(plan, specs, spec_Q, tp_by_group: dict | None = None) -> None:
+    """Add kernel variants for file-level dead-query skipping to the plan.
 
-    A compacted dense group scores a query matrix of one of the bucketed
-    heights the run's cutoff can reach (`file_skip.usable_heights`), so
-    two-pass groups are planned at each of them (those a `slice-padded` run
-    admits; a group is never compacted below its floor). The compacted call
-    keeps the full group's shared-Gram flag and two-pass groups, so the
-    full group's score variants carry over; a group with a euclidean member
-    is never compacted. Member state, score rows and narrowed filter masks take any
-    height, so each is planned once per integer class. Compacted members read
-    freshly gathered query norms and mask rows (both start aligned, mask rows
-    at row 0) and score rows starting at row 0, or at any row when several
-    searches share the group."""
+    Only dense groups with supported per-query filters and no Euclidean
+    searches are eligible for compaction.
+
+    Plan two-pass variants at supported compacted query heights, preserving
+    the group's scoring settings. Selection and filter-mask variants are
+    planned once per integer class.
+
+    tp_by_group supplies each group's two-pass plans (None means all
+    plans belong to a single dense group).
+    """
     from nova_bf import precompile as pc
 
     if not file_skip.enabled():
         return
     use_combo = filters_mod.combo_enabled()
-    dense = [m for m, s in enumerate(specs) if s.vector_type == "dense"]
-    if not any(_is_per_query(specs[m].filter)
-               and (_gpu_eligible(specs[m].filter)
-                    or (use_combo and _is_mixed(specs[m].filter)))
-               for m in dense):
-        return
-    if any(specs[m].metric == "euclidean" for m in dense):
-        return
-    Q = spec_Q[dense[0]]
-    if not hasattr(Q, "shape"):
-        return
-    buckets = file_skip.usable_heights(int(Q.shape[0]), file_skip.cutoff())
-    if not buckets:
-        return
-    tp_buckets = [b for b in buckets
-                  if not twopass.padded_mode() or twopass.padded_admits(b)]
-    several = len(dense) > 1
-    extra = []
-    for m in dense:
-        f0 = plan.searches[m]
-        pack = {(p[0], p[1], 0, True) for p in f0.pack}
-        if several:
-            pack |= {(p[0], p[1], None, True) for p in f0.pack}
-        pack = sorted(pack, key=repr)
-        bm = sorted({(*p, 0) for p in pack}, key=repr) if f0.bm_pack else []
-        for n in _HEIGHT_CLASS_REPS:
-            extra.append(pc.SearchFacts(
-                vector_type=f0.vector_type, metric=f0.metric, k=f0.k,
-                cos_scale=f0.cos_scale, n_q=n, pack=pack, bm_pack=bm))
+    spec_group = _batch_group_keys(specs)
+    extra, extra_tp, extra_leaf = [], [], []
+    for grp in dict.fromkeys(spec_group):
+        if _group_vt(grp) != "dense":
+            continue
+        dense = [m for m in range(len(specs)) if spec_group[m] == grp]
+        # Only a group with a per-query filter the skip can judge compacts.
+        if not any(_is_per_query(specs[m].filter)
+                   and (_gpu_eligible(specs[m].filter)
+                        or (use_combo and _is_mixed(specs[m].filter)))
+                   for m in dense):
+            continue
+        if any(specs[m].metric == "euclidean" for m in dense):
+            continue
+        Q = spec_Q[dense[0]]
+        if not hasattr(Q, "shape"):
+            continue
+        buckets = file_skip.usable_heights(int(Q.shape[0]), file_skip.cutoff())
+        if not buckets:
+            continue
+        tp_buckets = [b for b in buckets
+                      if not twopass.padded_mode() or twopass.padded_admits(b)]
+        several = len(dense) > 1
+        for m in dense:
+            f0 = plan.searches[m]
+            pack = {(p[0], p[1], 0, True) for p in f0.pack}
+            if several:
+                pack |= {(p[0], p[1], None, True) for p in f0.pack}
+            pack = sorted(pack, key=repr)
+            bm = sorted({(*p, 0) for p in pack}, key=repr) if f0.bm_pack else []
+            for n in _HEIGHT_CLASS_REPS:
+                extra.append(pc.SearchFacts(
+                    vector_type=f0.vector_type, metric=f0.metric, k=f0.k,
+                    cos_scale=f0.cos_scale, n_q=n, pack=pack, bm_pack=bm))
+        own_tp = plan.tp_groups if tp_by_group is None else tp_by_group.get(grp, [])
+        extra_tp += [{**g, "rows": int(b)} for g in own_tp for b in tp_buckets]
+        # Per-query filters belong to this group alone: the other dense
+        # group, if any, is unfiltered.
+        extra_leaf += [{**e, "n_q": n} for e in plan.leaf_bits if e["vt"] == "dense"
+                       for n in _HEIGHT_CLASS_REPS]
     plan.searches = list(plan.searches) + extra
-    plan.tp_groups = list(plan.tp_groups) + [
-        {**g, "rows": int(b)} for g in plan.tp_groups for b in tp_buckets]
-    plan.leaf_bits = list(plan.leaf_bits) + [
-        {**e, "n_q": n} for e in plan.leaf_bits if e["vt"] == "dense"
-        for n in _HEIGHT_CLASS_REPS]
+    plan.tp_groups = list(plan.tp_groups) + extra_tp
+    plan.leaf_bits = list(plan.leaf_bits) + extra_leaf
 
 
 def _pq_mask_plan(plan, specs, spec_rows, n_q, device, spec_qsel, spec_qrows,
@@ -9492,20 +9729,18 @@ def run_compute(
     max_files: int | None = None,
     timing_hooks=None,
 ) -> dict[str, str]:
-    """Runs every search in `cfg.searches` — independent vector_type/metric/k/
-    filter combinations — against the corpus in ONE pass: each file is read
-    and decoded once per vector_type actually needed (not once per spec), and
-    every distinct filter is evaluated once per file regardless of how many
-    searches share it. Per vector_type, every search then shares one GPU
-    batch grid via `_process_shared_batch` — the whole file when some search
-    is unfiltered, otherwise the union of every active filter's surviving
-    rows (`_union_keep`) — see this module's docstring. Only each search's
-    own scoring and top-K accumulation stay independent. Returns
-    `{spec.name: output_path}`.
+    """Execute all searches in cfg.searches in a single corpus pass.
 
-    `timing_hooks`: an optional object with `corpus_start`, `pause`, `resume`
-    and `done` methods, called at fixed points for an outside clock (see
-    `nova_bf.timing_hooks`). None means no hooks.
+    Each file is read once, decoded once per required vector type, and
+    evaluated once per distinct filter. Searches within each batch group
+    share GPU batches, using either the full file or the union of rows
+    surviving their filters. Filtered and unfiltered dense searches form
+    separate groups to preserve their independent scoring and pruning paths.
+
+    Returns {spec.name: output_path}.
+
+    timing_hooks: Optional callbacks (corpus_start, pause, resume, done)
+    for external timing. See nova_bf.timing_hooks.
     """
     hooks = timing_hooks if timing_hooks is not None else NO_HOOKS
     hooks_started = False  # set by the multivector token sample's corpus_start()
@@ -9644,11 +9879,18 @@ def run_compute(
     # small columns, so reading them first is cheap next to the vector columns.
     spec_rows: list = [None] * len(specs)
     vt_rows: dict[str, np.ndarray | None] = {}
+    # Each search's batch group (see `_batch_group_keys`): the query matrix,
+    # row layout, scoring pass and file-skip decision are per group; the
+    # corpus read and decode are per vector type.
+    spec_group = _batch_group_keys(specs)
+    groups = _ordered_groups(spec_group, vts_needed)
+    group_rows: dict[str, np.ndarray | None] = {}
     n_q_pre: int | None = None  # None = no selectors, so nothing to cross-check
     if subset_cols:
         pre = _load_query_columns(qstore, cfg.queries, subset_cols)
         n_q_pre = len(next(iter(pre.values())))
         spec_rows, vt_rows = _resolve_spec_rows(specs, pre, n_q_pre)
+        group_rows = _union_rows_by_key(spec_group, spec_rows, n_q_pre)
     Q_np_by_vt: dict[str, np.ndarray] = {}
     query_vocab = None  # sparse only: sorted distinct query token ids (see _build_query_vocab)
     query_vocab_lut = None  # built once from `query_vocab` (see _build_vocab_lut)
@@ -9814,110 +10056,138 @@ def run_compute(
     # and eligible for two-pass scoring. Keep the original file order on the
     # host and restore top-k results to that order after scanning.
     # Threshold exchange handles the row mapping during the scan.
-    vt_order: dict[str, np.ndarray | None] = {}
-    row_layout: dict[str, dict] = {}
-    for vt in vts_needed:
-        vt_specs = [m for m, s in enumerate(specs) if s.vector_type == vt]
+    # Searches of one batch group share one query matrix: their vector type's
+    # loaded matrix itself, or the rows of it the group asks for when the
+    # vector type holds several groups.
+    Q_np_by_group: dict[str, np.ndarray] = {}
+    for grp in groups:
+        vt = _group_vt(grp)
+        Q_np_by_group[grp] = (
+            Q_np_by_vt[vt] if sum(_group_vt(h) == vt for h in groups) == 1
+            else _group_query_matrix(Q_np_by_vt[vt], group_rows.get(grp), vt_rows.get(vt)))
+    vt_order: dict[str, np.ndarray | None] = {}   # per batch group
+    row_layout: dict[str, dict] = {}               # per batch group
+    for grp in groups:
+        vt = _group_vt(grp)
+        vt_specs = [m for m in range(len(specs)) if spec_group[m] == grp]
         if vt == "multivector" or all(spec_rows[m] is None for m in vt_specs):
-            vt_order[vt], status, why = None, "file_order", None
+            vt_order[grp], status, why = None, "file_order", None
         else:
-            vt_order[vt], status, why = _vt_row_layout(
-                vt_specs, spec_rows, vt_rows.get(vt), n_q)
+            vt_order[grp], status, why = _vt_row_layout(
+                vt_specs, spec_rows, group_rows.get(grp), n_q)
             if status == "reordered" and vt != "dense":
                 # Only the dense two-pass gains from contiguity; sparse would
                 # trade a gather for a view while moving each query's
                 # nonzeros to another position in the query CSR, whose
                 # summation order on GPU (cuSPARSE) is not verified to be
                 # position-independent. Keep file order.
-                vt_order[vt], status, why = (
+                vt_order[grp], status, why = (
                     None, "fallback",
                     f"{vt}: reordering is dense-only (no two-pass to gain)")
             elif status == "reordered" and all(
                     specs[m].metric == "euclidean" for m in vt_specs):
                 # Euclidean-only scores with `cdist`: never two-pass eligible,
                 # and its bits depend on a row's position.
-                vt_order[vt], status, why = (
+                vt_order[grp], status, why = (
                     None, "fallback",
                     "euclidean-only: no two-pass to gain, and cdist is "
                     "row-position dependent")
-        row_layout[vt] = {"status": status, "reason": why}
-    Q_gpu_by_vt: dict[str, object] = {}
-    for vt in vts_needed:
-        if vt_order.get(vt) is None:
-            flat = torch.tensor(Q_np_by_vt[vt], dtype=torch.float32, device=device)
+        row_layout[grp] = {"status": status, "reason": why}
+    Q_gpu_by_vt: dict[str, object] = {}            # per batch group
+    for grp in groups:
+        vt = _group_vt(grp)
+        # Two groups of one vector type asking for the same rows in file
+        # order read one matrix (and so one set of query norms and one
+        # cached half-precision copy) instead of two identical ones.
+        twin = next((h for h in Q_gpu_by_vt
+                     if vt == "dense" and _group_vt(h) == vt
+                     and vt_order.get(h) is None and vt_order.get(grp) is None
+                     and _same_rows(group_rows.get(h), group_rows.get(grp))), None)
+        if twin is not None:
+            Q_gpu_by_vt[grp] = Q_gpu_by_vt[twin]
+            continue
+        if vt_order.get(grp) is None:
+            flat = torch.tensor(Q_np_by_group[grp], dtype=torch.float32, device=device)
         else:
             flat = _permuted_query_matrix(
-                Q_np_by_vt[vt], vt_order[vt], vt_rows.get(vt), device)
+                Q_np_by_group[grp], vt_order[grp], group_rows.get(grp), device)
             # Permuting is output-neutral only if a row's GEMM / norm bits do
             # not depend on its position (false e.g. for MKL CPU kernels at
             # many (d, n_q) shapes). Checked once on this device; a mismatch keeps file
             # order.
-            ref = torch.tensor(Q_np_by_vt[vt], dtype=torch.float32, device=device)
-            why = _reorder_bit_check(ref, flat, vt_order[vt], vt_rows.get(vt))
+            ref = torch.tensor(Q_np_by_group[grp], dtype=torch.float32, device=device)
+            why = _reorder_bit_check(ref, flat, vt_order[grp], group_rows.get(grp))
             if why is None:
                 del ref
             else:
-                flat, vt_order[vt] = ref, None
-                row_layout[vt] = {"status": "fallback", "reason": why}
-        st_ = row_layout[vt]
+                flat, vt_order[grp] = ref, None
+                row_layout[grp] = {"status": "fallback", "reason": why}
+        st_ = row_layout[grp]
         if st_["status"] == "reordered":
             logger.info(
                 "query rows (%s): matrix rows permuted so every search's row "
                 "subset is one contiguous block (%s); results are written in "
-                "file order", vt,
-                ", ".join(s.name for s in specs if s.vector_type == vt))
+                "file order", grp,
+                ", ".join(s.name for m, s in enumerate(specs) if spec_group[m] == grp))
         elif st_["status"] == "fallback":
             logger.warning(
                 "query rows (%s): kept file order (%s); non-contiguous subsets "
                 "index the query matrix with a gather and get no two-pass "
-                "pruning", vt, st_["reason"])
+                "pruning", grp, st_["reason"])
         if vt == "multivector":
             # The token matrix + offsets (device for reductions, host for the
             # block-loop bounds) + tile size, wrapped so a spec's `Q` carries
             # everything `MultiVectorBatchSlice.score` needs.
             off_cpu = np.ascontiguousarray(mv_q_offsets, dtype=np.int64)
-            Q_gpu_by_vt[vt] = MultiVectorQuery(
+            Q_gpu_by_vt[grp] = MultiVectorQuery(
                 flat, torch.tensor(off_cpu, dtype=torch.int64, device=device),
                 off_cpu, n_q, mv_queries_per_tile, cfg.params.multivector_kernel,
             )
         else:
-            Q_gpu_by_vt[vt] = flat
-    # How many DISTINCT metrics each vector_type carries — the same quantity
+            Q_gpu_by_vt[grp] = flat
+    # How many DISTINCT metrics each batch group carries — the same quantity
     # `_process_batch_group` gates the shared-Gram path on (its `member_idxs`
-    # is exactly this vt's spec list), computed here so a euclidean spec that
+    # is exactly this group's spec list), computed here so a euclidean spec that
     # can never share is not charged for query norms it will not read.
     vt_distinct_metrics = {
-        vt: len({s.metric for s in specs if s.vector_type == vt}) for vt in vts_needed
+        grp: len({specs[m].metric for m in range(len(specs)) if spec_group[m] == grp})
+        for grp in groups
     }
-    q_norms_by_vt: dict[str, object] = {}
+    q_norms_by_vt: dict[str, object] = {}   # per batch group
     spec_Q, spec_q_norms, spec_top_key, spec_top_enc = [], [], [], []
     spec_thr = []
     for i_spec, s in enumerate(specs):
+        grp = spec_group[i_spec]
         # Multivector cosine normalizes each TOKEN inside score() (not a
         # per-query scalar divide like dense/sparse), so it needs no `q_norms`
         # — and Q here is a MultiVectorQuery, not a tensor with .norm().
         #
         # `euclidean` (dense-only — rejected for sparse/multivector at config
         # load) takes `q_norms` ONLY when the shared-Gram derivation can
-        # actually engage for its vector_type, i.e. some sibling spec uses a
+        # actually engage for its batch group, i.e. some sibling spec uses a
         # different metric: `_scores`'s euclidean branch ignores the argument,
         # so building it for a euclidean-only run would be one O(n_q × dim)
         # reduction and an (n_q,) tensor that nothing ever reads.
         needs_q_norms = s.metric == "cosine" or (
-            s.metric == "euclidean" and vt_distinct_metrics[s.vector_type] > 1
+            s.metric == "euclidean" and vt_distinct_metrics[grp] > 1
         )
         if needs_q_norms and s.vector_type != "multivector":
-            if s.vector_type not in q_norms_by_vt:
+            if grp not in q_norms_by_vt:
+                # One norm vector per query matrix: groups sharing a matrix
+                # share its norms too.
+                shared = next((q_norms_by_vt[h] for h in q_norms_by_vt
+                               if Q_gpu_by_vt[h] is Q_gpu_by_vt[grp]), None)
                 # clamp matches F.normalize's eps — a zero query scores 0
                 # everywhere instead of NaN (and its no-overlap gate already
                 # -infs every cell anyway).
-                q_norms_by_vt[s.vector_type] = (
-                    Q_gpu_by_vt[s.vector_type].norm(dim=1).clamp_min(1e-12)
+                q_norms_by_vt[grp] = (
+                    shared if shared is not None
+                    else Q_gpu_by_vt[grp].norm(dim=1).clamp_min(1e-12)
                 )
-            spec_q_norms.append(q_norms_by_vt[s.vector_type])
+            spec_q_norms.append(q_norms_by_vt[grp])
         else:
             spec_q_norms.append(None)
-        spec_Q.append(Q_gpu_by_vt[s.vector_type])
+        spec_Q.append(Q_gpu_by_vt[grp])
         # Height is this spec's OWN query count, not the file's: with several
         # specs over a unioned queries file that is the difference between
         # sum(len(subset)) and n_specs * n_q rows of running top-K state.
@@ -10217,11 +10487,11 @@ def run_compute(
     spec_to_state: list = [None] * len(specs)
     spec_qsel = []
     for m in range(len(specs)):
-        vt = specs[m].vector_type
-        order = vt_order.get(vt)
+        grp = spec_group[m]
+        order = vt_order.get(grp)
         if order is None:
             spec_qsel.append(_row_selector(
-                _local_positions(spec_rows[m], vt_rows.get(vt)), device))
+                _local_positions(spec_rows[m], group_rows.get(grp)), device))
             continue
         # A whole-file search means the matrix is full height (its union is
         # every row), so its canonical rows are all of them.
@@ -10358,14 +10628,14 @@ def run_compute(
     for f in list(filter_rows):
         if f is None or not filter_is_per_query[f]:
             filter_rows[f] = None
-    # Build filters used by one reordered vector type in its query row order,
+    # Build filters used by one reordered batch group in its query row order,
     # keeping each search's mask rows contiguous. Shared filters stay in
     # file order, so reordered searches gather their mask rows.
     for f in list(filter_rows):
         if f is None or not filter_is_per_query[f]:
             continue
-        f_vts = {s.vector_type for s in specs if s.filter == f}
-        order = vt_order.get(next(iter(f_vts))) if len(f_vts) == 1 else None
+        f_groups = {spec_group[m] for m, s in enumerate(specs) if s.filter == f}
+        order = vt_order.get(next(iter(f_groups))) if len(f_groups) == 1 else None
         if order is None:
             continue
         base = filter_rows[f]
@@ -10467,40 +10737,44 @@ def run_compute(
     fskip_qrows_np = [
         _selector_rows(spec_qrows[m], int(spec_thr[m].shape[0])) for m in range(len(specs))]
 
-    vt_spec_idxs: dict[str, list[int]] = {vt: [] for vt in vts_needed}
+    # Batch group -> its searches (see `_batch_group_keys`).
+    vt_spec_idxs: dict[str, list[int]] = {grp: [] for grp in groups}
     for i, s in enumerate(specs):
-        vt_spec_idxs[s.vector_type].append(i)
+        vt_spec_idxs[spec_group[i]].append(i)
 
     vt_configured_batch = {
         "dense": cfg.params.dense_batch_size,
         "sparse": cfg.params.sparse_batch_size,
         "multivector": mv_docs_per_slice,  # derived from multivector_budget_mib
     }
+    # Per batch group: the whole file, or the union of its filters' rows.
     has_baseline: dict[str, bool] = {}
-    vt_batch_size: dict[str, int | None] = {}
-    vt_union_filters: dict[str, list[Filter]] = {}
-    for vt, idxs in vt_spec_idxs.items():
+    vt_batch_size: dict[str, int | None] = {}     # per vector type
+    vt_union_filters: dict[str, list[Filter]] = {}  # per batch group
+    for vt in vts_needed:
+        # Every search of this vector_type slices the corpus with one batch
+        # size, so k_floor spans ALL of them, not just a same-filter subset
+        # — see _resolve_vt_batch_size's docstring.
+        k_floor = max(s.k for s in specs if s.vector_type == vt)
+        vt_batch_size[vt] = _resolve_vt_batch_size(vt_configured_batch[vt], k_floor, vt,
+                                                   device)
+    for grp, idxs in vt_spec_idxs.items():
         # Front B: a per-query filter no longer forces the whole file — see
         # keeps[f]'s row-level union for a per-query filter (built in the
         # scan's build stage below) and _row_union_from_gpu_leaves's docstring.
-        has_baseline[vt] = any(_is_unfiltered(specs[i].filter) for i in idxs)
-        # Every search of this vector_type shares one batch grid regardless of
-        # which branch below applies, so k_floor spans ALL of them, not just a
-        # same-filter subset — see _resolve_vt_batch_size's docstring.
-        k_floor = max(specs[i].k for i in idxs)
-        vt_batch_size[vt] = _resolve_vt_batch_size(vt_configured_batch[vt], k_floor, vt,
-                                                   device)
-        if has_baseline[vt]:
+        has_baseline[grp] = any(_is_unfiltered(specs[i].filter) for i in idxs)
+        bs = vt_batch_size[_group_vt(grp)]
+        if has_baseline[grp]:
             logger.info(
                 "vector_type=%r: %d search(es) share one full-file batch pass (batch_size=%s)",
-                vt, len(idxs), vt_batch_size[vt],
+                grp, len(idxs), bs,
             )
         else:
-            vt_union_filters[vt] = list(dict.fromkeys(spec_filter[i] for i in idxs))
+            vt_union_filters[grp] = list(dict.fromkeys(spec_filter[i] for i in idxs))
             logger.info(
                 "vector_type=%r: no unfiltered search — %d search(es) share one batch pass "
                 "over the union of %d distinct filter(s) (batch_size=%s)",
-                vt, len(idxs), len(vt_union_filters[vt]), vt_batch_size[vt],
+                grp, len(idxs), len(vt_union_filters[grp]), bs,
             )
     # Keep the sparse dense-swap decision fixed for the run using the resolved batch size.
     sparse_q_cache.batch_size = vt_batch_size.get("sparse")
@@ -10529,9 +10803,11 @@ def run_compute(
     # (meaning no memory-bounding is wanted either), so coalescing is
     # skipped then too, rather than accumulating an unbounded number of
     # files before ever flushing.
-    coalesce_eligible_vts: set[str] = {
-        vt for vt in vt_union_filters
-        if vt_batch_size[vt] is not None and not any(filter_is_per_query[f] for f in vt_union_filters[vt])
+    dense_groups = [grp for grp in groups if _group_vt(grp) == "dense"]
+    coalesce_eligible_vts: set[str] = {   # batch groups
+        grp for grp in vt_union_filters
+        if vt_batch_size[_group_vt(grp)] is not None
+        and not any(filter_is_per_query[f] for f in vt_union_filters[grp])
     }
 
     # Prefetch corpus files with a POOL of reader threads so many S3 GETs are in
@@ -10762,6 +11038,10 @@ def run_compute(
     # Fetched before the clock resumes, so replacing or trimming a pool kept
     # from an earlier scan is not timed.
     dense_pool = dense_pool_key = None
+    # Buffers for the filtered dense group's compacted rows when a scan holds
+    # both dense groups (`DenseCorpusBatch.compact_copy`): one per file that
+    # can be in flight, as for the file buffers, made for this scan only.
+    compact_pool = None
     sparse_pool = None
     scan_ok = False
     # The `per-file-extra` line's state; made in the scan's `try`, closed in
@@ -10770,6 +11050,14 @@ def run_compute(
     try:
         dense_pool, dense_pool_key = _dense_host_pool(
             io_workers, device, "dense" in vts_needed and use_native_dense)
+        if dense_pool is not None and DENSE_FILTERED_GROUP in dense_groups:
+            from nova_bf.host_pool import DenseHostPool
+
+            # Yields to the file pool: when memory is short the compacted
+            # rows fall back to pageable memory, never the file pool (whose
+            # refusal stops the run) is refused because of them.
+            compact_pool = DenseHostPool(_dense_pool_count(io_workers),
+                                         cudart=dense_pool.cudart, yield_to=dense_pool)
         from nova_bf import sparse_host_pool
         # Only whole-file sparse batches are served from the pool: a scan
         # whose sparse searches are all filtered compacts every file first.
@@ -10799,6 +11087,8 @@ def run_compute(
                 if sparse_pool is not None:
                     sparse_host_pool.finish_pool(sparse_pool, False, _device_sync(device))
             finally:
+                if compact_pool is not None:
+                    compact_pool.close()        # no buffer was handed out yet
                 if dense_pool is not None:
                     _finish_dense_host_pool(dense_pool, dense_pool_key, False, device)
         raise
@@ -10975,12 +11265,18 @@ def run_compute(
                 raw_stats["dense"] = (
                     b.n_rows, int(b.arr.shape[0]) * int(b.arr.shape[1]) * 4,
                 )
-                if has_baseline["dense"]:
-                    batches["dense"], batch_orig_rows["dense"] = b, None
-                else:
-                    batches["dense"], batch_orig_rows["dense"] = b.compact(
-                        _union_keep(vt_union_filters["dense"], keeps, n_rows)
-                    )
+                # With two dense batch groups the unfiltered one scores the
+                # whole file, so the filtered one compacts without moving rows
+                # within the shared array (`compact_copy`).
+                for grp in dense_groups:
+                    if has_baseline[grp]:
+                        batches[grp], batch_orig_rows[grp] = b, None
+                    else:
+                        keep = _union_keep(vt_union_filters[grp], keeps, n_rows)
+                        batches[grp], batch_orig_rows[grp] = (
+                            b.compact(keep) if len(dense_groups) == 1
+                            else b.compact_copy(keep, compact_pool))
+                keep = None
             if "multivector" in vts_needed:
                 mv_offsets, mv_flat = arrs["multivector"]
                 b = MultiVectorCorpusBatch(mv_offsets, mv_flat)
@@ -11164,20 +11460,21 @@ def run_compute(
             mv_prune = Fp16State(
                 min_prune_rate=cfg.params.multivector_min_prune_rate)
 
-        # Per-vector-type buffers for coalescing compacted file batches into larger
+        # Per-batch-group buffers for coalescing compacted file batches into larger
         # `_process_shared_batch` calls. Flush when accumulated rows reach the target,
         # with a final flush for any remainder.
-        coalesce_buf: dict[str, list[tuple]] = {vt: [] for vt in coalesce_eligible_vts}
-        coalesce_rows: dict[str, int] = {vt: 0 for vt in coalesce_eligible_vts}
+        coalesce_buf: dict[str, list[tuple]] = {grp: [] for grp in coalesce_eligible_vts}
+        coalesce_rows: dict[str, int] = {grp: 0 for grp in coalesce_eligible_vts}
 
-        def _flush_coalesce_group(vt: str) -> float:
-            buf = coalesce_buf[vt]
+        def _flush_coalesce_group(grp: str) -> float:
+            vt = _group_vt(grp)
+            buf = coalesce_buf[grp]
             # A file contributing no rows — an empty shard, or every row dropped by
             # the union filter — must be dropped BEFORE concatenating.
             buf = [e for e in buf if e[1].n_rows]
             if not buf:
-                coalesce_buf[vt] = []
-                coalesce_rows[vt] = 0
+                coalesce_buf[grp] = []
+                coalesce_rows[grp] = 0
                 return 0.0
             concat = {
                 "dense": _concat_dense_batches,
@@ -11210,10 +11507,10 @@ def run_compute(
                 f: _join([
                     file_keeps[f][orig_rows] for _, _, orig_rows, file_keeps, _, _ in buf
                 ])
-                for f in vt_union_filters[vt]
+                for f in vt_union_filters[grp]
             }
             elapsed = _process_shared_batch(
-                combined_batch, vt_spec_idxs[vt], specs, spec_Q, spec_q_norms,
+                combined_batch, vt_spec_idxs[grp], specs, spec_Q, spec_q_norms,
                 spec_top_key, spec_top_enc, spec_thr,
                 combined_keeps, filter_is_per_query, filter_is_gpu_eligible, {}, gpu_query_by_filter,
                 filter_share_count, vt_batch_size[vt], 0, device, orig_rows=None,
@@ -11230,8 +11527,8 @@ def run_compute(
                 mv_prune=mv_prune if vt == "multivector" else None,
                 spec_thr_ext=spec_thr_ext,
             )
-            coalesce_buf[vt] = []
-            coalesce_rows[vt] = 0
+            coalesce_buf[grp] = []
+            coalesce_rows[grp] = 0
             return elapsed
 
         prof_window = profiling.configure()
@@ -11306,93 +11603,142 @@ def run_compute(
                     rows_seen += raw_rows
                     bytes_seen += raw_bytes
 
-                for vt in vts_needed:
-                    if vt in coalesce_eligible_vts:
-                        coalesce_buf[vt].append((
-                            gidx, batches[vt], batch_orig_rows[vt],
-                            {f: keeps[f] for f in vt_union_filters[vt]},
+                def _group_compaction(grp):
+                    """File-level dead-query skip: the group's queries that
+                    can match this file (see `_compact_group`), None for
+                    all of them, or `_ALL_DEAD`."""
+                    if not (file_live and _group_vt(grp) == "dense"
+                            and isinstance(batches[grp], DenseCorpusBatch)
+                            and batches[grp].n_rows
+                            and any(specs[m].filter in file_live
+                                    for m in vt_spec_idxs[grp])):
+                        return None
+                    return _compact_group(
+                        vt_spec_idxs[grp], specs, file_live, fskip_qsel_np,
+                        fskip_qrows_np, spec_Q, spec_q_norms, spec_top_key,
+                        spec_top_enc, spec_thr, spec_thr_ext, spec_cos_scale,
+                        spec_qsel, spec_qrows, keeps, gpu_query_by_filter,
+                        filter_n_q, filter_is_gpu_eligible, device, fskip_cut,
+                        two_pass=cfg.params.two_pass == "auto")
+
+                def _group_score(grp, g, defer=False):
+                    """Score (or, with `defer`, set up) one group on this
+                    file's batch, `g` its compaction or None."""
+                    vt = _group_vt(grp)
+                    return _process_shared_batch(
+                        batches[grp], vt_spec_idxs[grp] if g is None else g.members,
+                        specs, spec_Q if g is None else g.spec_Q,
+                        spec_q_norms if g is None else g.spec_q_norms,
+                        spec_top_key if g is None else g.top_key,
+                        spec_top_enc if g is None else g.top_enc,
+                        spec_thr if g is None else g.thr,
+                        keeps if g is None else g.keeps,
+                        filter_is_per_query, filter_is_gpu_eligible, leaf_gpu,
+                        gpu_query_by_filter if g is None else g.query_gpu_by_filter,
+                        filter_share_count, vt_batch_size[vt], gidx, device,
+                        orig_rows=batch_orig_rows[grp],
+                        ordinal_base=ordinal_base,
+                        ordinal_row_ids=(
+                            None if file_ordinals is None
+                            else (
+                                file_ordinals if batch_orig_rows[grp] is None
+                                else file_ordinals[batch_orig_rows[grp]]
+                            )
+                        ),
+                        spec_qsel=spec_qsel if g is None else g.qsel,
+                        spec_qrows=spec_qrows if g is None else g.qrows,
+                        filter_n_q=filter_n_q if g is None else g.filter_n_q,
+                        spec_cos_scale=spec_cos_scale if g is None else g.cos_scale,
+                        multivector_budget_elements=(
+                            mv_budget_elements if vt == "multivector" else None),
+                        multivector_double_buffer=(
+                            cfg.params.multivector_double_buffer
+                            if vt == "multivector" else False),
+                        two_pass=cfg.params.two_pass == "auto",
+                        mv_prune=mv_prune if vt == "multivector" else None,
+                        spec_thr_ext=spec_thr_ext if g is None else g.thr_ext,
+                        group_config=None if g is None else g.config,
+                        defer=defer,
+                    )
+
+                def _group_done(g) -> None:
+                    if g is not None:
+                        g.scatter(spec_top_key, spec_top_enc, spec_thr)
+                        g.release()
+
+                # Dense groups over the same rows of this file (a filtered
+                # group none of whose rows its filters drop) score each
+                # device slice together (`_drive_dense_groups`).
+                together = [grp for grp in dense_groups
+                            if grp not in coalesce_eligible_vts
+                            and batches[grp].rows_shared_with(batches[dense_groups[0]])]
+                if len(together) < 2:
+                    together = []
+                for grp in groups:
+                    vt = _group_vt(grp)
+                    if grp in coalesce_eligible_vts:
+                        coalesce_buf[grp].append((
+                            gidx, batches[grp], batch_orig_rows[grp],
+                            {f: keeps[f] for f in vt_union_filters[grp]},
                             ordinal_base, file_ordinals,
                         ))
-                        coalesce_rows[vt] += batches[vt].n_rows
-                        if coalesce_rows[vt] >= vt_batch_size[vt]:
-                            compute_stage_secs += _flush_coalesce_group(vt)
+                        coalesce_rows[grp] += batches[grp].n_rows
+                        if coalesce_rows[grp] >= vt_batch_size[vt]:
+                            compute_stage_secs += _flush_coalesce_group(grp)
+                    elif grp in together:
+                        if grp != together[0]:
+                            continue        # scored with the first
+                        live_cps = [(h, cp) for h in together
+                                    for cp in (_group_compaction(h),)
+                                    if cp is not _ALL_DEAD]
+                        if len(live_cps) == 1:
+                            compute_stage_secs += _group_score(*live_cps[0])
+                        elif live_cps:
+                            handles = [_group_score(h, cp, defer=True)
+                                       for h, cp in live_cps]
+                            empty = [hd is None for hd in handles]
+                            if any(empty) and not all(empty):
+                                # Only an empty batch defers to None, and
+                                # these groups share one batch's rows.
+                                raise RuntimeError(
+                                    "dense batch groups scored together: one "
+                                    "group has rows to score and another none")
+                            if not any(empty):
+                                compute_stage_secs += _drive_dense_groups(
+                                    handles, device)
+                            handles = empty = None
+                        for _, cp in live_cps:
+                            _group_done(cp)
+                        live_cps = cp = None
                     else:
-                        # File-level dead-query skip: score only the queries
-                        # that can match this file (see `_compact_group`).
-                        cp = None
-                        if (file_live and vt == "dense"
-                                and isinstance(batches[vt], DenseCorpusBatch)
-                                and batches[vt].n_rows
-                                and any(specs[m].filter in file_live
-                                        for m in vt_spec_idxs[vt])):
-                            cp = _compact_group(
-                                vt_spec_idxs[vt], specs, file_live, fskip_qsel_np,
-                                fskip_qrows_np, spec_Q, spec_q_norms, spec_top_key,
-                                spec_top_enc, spec_thr, spec_thr_ext, spec_cos_scale,
-                                spec_qsel, spec_qrows, keeps, gpu_query_by_filter,
-                                filter_n_q, filter_is_gpu_eligible, device, fskip_cut,
-                                two_pass=cfg.params.two_pass == "auto")
+                        cp = _group_compaction(grp)
                         if cp is _ALL_DEAD:
                             continue
-                        g = cp
-                        compute_stage_secs += _process_shared_batch(
-                            batches[vt], vt_spec_idxs[vt] if g is None else g.members,
-                            specs, spec_Q if g is None else g.spec_Q,
-                            spec_q_norms if g is None else g.spec_q_norms,
-                            spec_top_key if g is None else g.top_key,
-                            spec_top_enc if g is None else g.top_enc,
-                            spec_thr if g is None else g.thr,
-                            keeps if g is None else g.keeps,
-                            filter_is_per_query, filter_is_gpu_eligible, leaf_gpu,
-                            gpu_query_by_filter if g is None else g.query_gpu_by_filter,
-                            filter_share_count, vt_batch_size[vt], gidx, device, orig_rows=batch_orig_rows[vt],
-                            ordinal_base=ordinal_base,
-                            ordinal_row_ids=(
-                                None if file_ordinals is None
-                                else (
-                                    file_ordinals if batch_orig_rows[vt] is None
-                                    else file_ordinals[batch_orig_rows[vt]]
-                                )
-                            ),
-                            spec_qsel=spec_qsel if g is None else g.qsel,
-                            spec_qrows=spec_qrows if g is None else g.qrows,
-                            filter_n_q=filter_n_q if g is None else g.filter_n_q,
-                            spec_cos_scale=spec_cos_scale if g is None else g.cos_scale,
-                            multivector_budget_elements=(
-                                mv_budget_elements
-                                if vt == "multivector"
-                                else None
-                            ),
-                            multivector_double_buffer=(
-                                cfg.params.multivector_double_buffer
-                                if vt == "multivector"
-                                else False
-                            ),
-                            two_pass=cfg.params.two_pass == "auto",
-                            mv_prune=(
-                                mv_prune if vt == "multivector" else None),
-                            spec_thr_ext=spec_thr_ext if g is None else g.thr_ext,
-                            group_config=None if g is None else g.config,
-                        )
-                        if g is not None:
-                            g.scatter(spec_top_key, spec_top_enc, spec_thr)
-                            g.release()
-                            g = cp = None
+                        compute_stage_secs += _group_score(grp, cp)
+                        _group_done(cp)
+                        cp = None
 
                 t_book = time.perf_counter()
                 # This file's dense rows are done with: a coalesced batch still
                 # waiting for later files takes a copy of its own, and the pool
                 # buffer goes back, to be reused once every GPU copy recorded
                 # on it has run.
-                file_buf = getattr(batches.get("dense"), "buffer", None)
-                if file_buf is not None:
-                    if "dense" in coalesce_buf:
-                        coalesce_buf["dense"] = [
-                            (e[0], e[1].detached(), *e[2:]) if e[1].buffer is file_buf else e
-                            for e in coalesce_buf["dense"]
-                        ]
-                    file_buf.release()
-                    file_buf = None
+                # With two dense groups the filtered one may hold its
+                # compacted rows in a buffer of its own (`compact_pool`).
+                file_bufs = list({id(b.buffer): b.buffer for grp in dense_groups
+                                  for b in (batches.get(grp),)
+                                  if getattr(b, "buffer", None) is not None}.values())
+                if file_bufs:
+                    for grp in dense_groups:
+                        if grp in coalesce_buf:
+                            coalesce_buf[grp] = [
+                                (e[0], e[1].detached(), *e[2:])
+                                if any(e[1].buffer is fb for fb in file_bufs) else e
+                                for e in coalesce_buf[grp]
+                            ]
+                    for fb in file_bufs:
+                        fb.release()
+                file_bufs = None
                 # The same for this file's sparse pool buffer.
                 file_buf = getattr(batches.get("sparse"), "buffer", None)
                 if file_buf is not None:
@@ -11581,8 +11927,13 @@ def run_compute(
                 if sparse_pool is not None:
                     sparse_host_pool.finish_pool(sparse_pool, scan_ok, _device_sync(device))
             finally:
-                if dense_pool is not None:
-                    _finish_dense_host_pool(dense_pool, dense_pool_key, scan_ok, device)
+                try:
+                    if compact_pool is not None:
+                        compact_pool.close(sync=_device_sync(device))
+                finally:
+                    if dense_pool is not None:
+                        _finish_dense_host_pool(dense_pool, dense_pool_key, scan_ok,
+                                                device)
 
     # NOVA_BF_STRICT_NO_COMPILE: a compile in the scan's last file ends the run.
     _precompile.check()
