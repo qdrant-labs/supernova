@@ -31,8 +31,9 @@ VCPUS_PER_NODE = 32            # g5.8xlarge
 PRICE_PER_HOUR = 2.448         # g5.8xlarge on-demand, us-east-1
 DEFAULT_FILES = 1008               # ~1.003B rows; divisible by 1, 2, 4, 8 and 16
 
-# where the S3 writes of this study may go: the agent role writes only under AGENT-SAFE
-SAFE_MARK = "/AGENT-SAFE/"
+# where the S3 writes of this study may go: the agent role writes only under one path segment,
+# named here by its sha256 (ablation_common's digest) so the name itself is never committed
+SAFE_SEGMENT_SHA256 = ac.SAFE_SEGMENT_SHA256
 
 # the queries file and the query sets it must hold (as in the shared-search ablation)
 QUERIES_NAME = "ms_marco_shared_queries_fp32.parquet"
@@ -107,8 +108,16 @@ def records_uri(write: str, launch_id: str) -> str:
 
 
 def write_is_safe(uri: str) -> bool:
-    """Local paths are fine (local checks); S3 writes only under an AGENT-SAFE prefix."""
-    return "://" not in uri or SAFE_MARK in uri.split("?", 1)[0] + "/"
+    """Local paths are fine (local checks); an object-store URI only when one of its path
+    segments after the scheme (bucket or key component, not the query string) has the sha256
+    SAFE_SEGMENT_SHA256."""
+    import hashlib
+
+    if "://" not in uri:
+        return True
+    # the segments with a `/` on both sides of `<uri without query>/`
+    segs = (uri.split("?", 1)[0] + "/").split("/")[1:-1]
+    return any(hashlib.sha256(s.encode()).hexdigest() == SAFE_SEGMENT_SHA256 for s in segs)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -139,15 +148,20 @@ def list_names(uri: str) -> list[str]:
     return sorted(os.path.basename(i.path) for i in infos if i.type == pafs.FileType.File)
 
 
+# the incremental launcher's marker: the launch is being torn down, every wait stops on it
+LAUNCHER_FAILED = "failed_launcher"
+
+
 def wait_for(uri: str, want: set[str], fail_prefix: str = "failed_",
              timeout_s: float | None = 2700, poll_s: float = 5.0) -> dict:
     """Wait until every name in `want` exists under `uri`. Stops early when a `failed_*`
-    marker appears (a peer gave up), or after `timeout_s` (None or <= 0: no limit). Returns
-    what happened; a time-out's reason starts with "timed out"."""
+    marker appears (a peer gave up; `fail_prefix` narrows which) or the launcher's
+    failed_launcher marker does (always), or after `timeout_s` (None or <= 0: no limit).
+    Returns what happened; a time-out's reason starts with "timed out"."""
     t0 = time.time()
     while True:
         names = set(list_names(uri))
-        failed = sorted(n for n in names if n.startswith(fail_prefix))
+        failed = sorted(n for n in names if n.startswith(fail_prefix) or n == LAUNCHER_FAILED)
         if failed:
             return {"ok": False, "reason": f"peer failure markers {failed}",
                     "waited_s": time.time() - t0}

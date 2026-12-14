@@ -20,3 +20,8 @@ __pycache__/
 /tests/fixtures/novabf/filtered/
 
 /tests/fixtures/novabf/.generate.lock
+# one-off testing / profiling runs and their notes (local only; paper experiments live in experiments/)
+/TESTING_RESULTS/
+# the scaling study's frozen corpus file list (names the private corpus layout; regenerate with
+# launch_scaling.py list-corpus)
+/experiments/scaling/corpus_files.json

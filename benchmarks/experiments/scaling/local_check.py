@@ -7,6 +7,9 @@ outputs identical to the 1-rank plain outputs for all four searches, and report 
 
     python experiments/scaling/local_check.py [--work DIR] [--files 8] [--rows 400]
 
+--stagger-s S runs the 2-rank case the way an incremental launch's nodes run (explicit --rank
+under SkyPilot's rank 0 of a 1-node cluster, rank 1 starting S seconds late).
+
 Queries are a small sample of the real shared queries file (every column kept), so the
 filters see real filter values. Nothing leaves the machine.
 """
@@ -19,6 +22,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -82,7 +86,7 @@ def rank_cmd(py, n, rank, launch_id, write, cdir, qpath, files, res, warm):
             "--files", files, "--device", "cpu", "--threads", "4", "--io-workers", "2",
             "--res-root", res, "--any-query-counts", "--allow-no-textscan", "--merge-jobs", "2",
             "--barrier-timeout-s", "600", "--round-timeout-s", "900", "--merge-timeout-s", "600",
-            "--merge-wait-timeout-s", "1500", "--warmup-dir", warm]
+            "--merge-wait-timeout-s", "1500", "--warmup-dir", warm, "--local-peers"]
 
 
 def plain_n1_problems(write: str, res: str, warm: str) -> list[str]:
@@ -117,6 +121,11 @@ def main(argv=None) -> int:
     ap.add_argument("--work", default="/tmp/novabf_scaling_local_check")
     ap.add_argument("--files", type=int, default=8)
     ap.add_argument("--rows", type=int, default=400)
+    ap.add_argument("--stagger-s", type=float, default=0.0,
+                    help="run the N=2 ranks as an incremental launch's nodes do: each sees "
+                         "SkyPilot rank 0 of a 1-node cluster and gets --rank, and rank 1 "
+                         "starts this many seconds after rank 0 (it must still start the timed "
+                         "scan together with rank 0, at the start barrier)")
     a = ap.parse_args(argv)
     py = sys.executable
     if os.path.exists(a.work):
@@ -134,9 +143,17 @@ def main(argv=None) -> int:
     rcs = {}
     for n in (1, 2):
         lid = f"local_n{n}"
-        procs = [subprocess.Popen(rank_cmd(py, n, r, lid, write, cdir, qpath, files, res, warm),
-                                  env=env, stdout=open(os.path.join(a.work, f"n{n}_rank{r}.out"), "w"),
-                                  stderr=subprocess.STDOUT) for r in range(n)]
+        procs = []
+        for r in range(n):
+            renv = env
+            if n > 1 and a.stagger_s:
+                renv = {**env, "SKYPILOT_NODE_RANK": "0", "SKYPILOT_NUM_NODES": "1"}
+                if r:
+                    time.sleep(a.stagger_s)
+            procs.append(subprocess.Popen(
+                rank_cmd(py, n, r, lid, write, cdir, qpath, files, res, warm), env=renv,
+                stdout=open(os.path.join(a.work, f"n{n}_rank{r}.out"), "w"),
+                stderr=subprocess.STDOUT))
         rcs[n] = [p.wait() for p in procs]
         print(f"N={n}: rank exit codes {rcs[n]}")
     # summarize reads fetched launch dirs: records/rank*/ (here the local write tree)
@@ -154,6 +171,14 @@ def main(argv=None) -> int:
     plain = plain_n1_problems(write, res, warm)
     for x in plain:
         print(f"  PROBLEM: {x}")
+    if a.stagger_s:
+        bars = [json.load(open(os.path.join(res, "novabf_scaling_local_n2", f"rank{r:05d}",
+                                            "barrier_r1.json"))) for r in range(2)]
+        waits = [round(b["waited_s"], 1) for b in bars]
+        spread = max(b["started_unix"] for b in bars) - min(b["started_unix"] for b in bars)
+        print(f"staggered N=2: barrier waits {waits} s, timed-scan start spread {spread:.3f} s")
+        if spread > 0.5 or waits[0] < a.stagger_s / 2:
+            plain.append(f"staggered start not synchronised (waits {waits}, spread {spread:.3f} s)")
     ttr = {n: v.get("ttr_s") for n, v in s["scaling"].items()}
     print(f"time to result: {ttr}")
     ok = (all(rc == 0 for v in rcs.values() for rc in v) and p.returncode == 0

@@ -260,6 +260,32 @@ def coverage(ld: dict, rows: dict) -> list[str]:
     return problems
 
 
+def _text(path: str) -> str | None:
+    try:
+        return open(path, errors="replace").read().strip()
+    except OSError:
+        return None
+
+
+def node_uniformity(ld: dict) -> list[str]:
+    """Incremental launches: every rank should have run the same stage (stage_sha.txt) with
+    the same toolchain (toolchain.txt); an adopted node may keep an older one. Only ranks that
+    recorded the file are compared."""
+    out = []
+    for name, what in (("stage_sha.txt", "stage hash"), ("toolchain.txt", "toolchain")):
+        got = {r: _text(os.path.join(rk["dir"], "paper_run", name))
+               for r, rk in sorted(ld["ranks"].items())}
+        got = {r: v for r, v in got.items() if v is not None}
+        if len(set(got.values())) > 1:
+            groups: dict = {}
+            for r, v in got.items():
+                groups.setdefault(v, []).append(r)
+            detail = "; ".join(f"ranks {rs}: {' | '.join(v.splitlines())[:160]}"
+                               for v, rs in groups.items())
+            out.append(f"N={ld['n']}: ranks differ in {what} ({name}): {detail}")
+    return out
+
+
 def rank_checks(ld: dict, rows: dict) -> list[str]:
     """Failed, missing, aborted and timed-out ranks, exit codes, stack check, THP, late starts,
     the exchange's health, the fetch error counters."""
@@ -400,7 +426,7 @@ def main(argv=None) -> int:
             rr = round_rows(ld)
             ld["round_rows"] = rr
             checks += coverage(ld, rr)
-            checks += rank_checks(ld, rr)
+            checks += rank_checks(ld, rr) + node_uniformity(ld)
             for rnd in sorted(rr):
                 k += 1
                 rows[k] = dict(rr[rnd], launch_id=ld["launch_id"], launch_round=rnd)
