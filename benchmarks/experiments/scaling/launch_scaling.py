@@ -4,7 +4,7 @@
 Run from benchmarks/ with bench and nova_bf installed.
 
 Commands:
-    list-corpus [--files 512]
+    list-corpus [--files 1008]
         Generate corpus_files.json, fixing the files and row count
         across all GPU counts.
 

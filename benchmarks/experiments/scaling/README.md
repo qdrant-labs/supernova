@@ -6,7 +6,7 @@ Measures how nova-bf's search performance scales as GPUs are added while keeping
 
 | Setting | Value |
 |---|---|
-| Corpus | FineWeb, first 512 files (approximately 507–508M rows) |
+| Corpus | FineWeb, first 1008 files (1,003,142,655 rows, ~1B) |
 | GPUs | 1, 2, 4, 8, 16; optionally 32 |
 | Node | AWS g5.8xlarge (1 A10G, 32 vCPUs, 128 GiB RAM, 25 Gbps) |
 | Region | us-east-1 |
@@ -28,7 +28,7 @@ All searches use k=1000 and the shared-search ablation's parameters.
 
 ## Corpus partitioning
 
-The corpus is fixed at 512 files so every rank receives the same number of files at each GPU count.
+The corpus is fixed at 1008 files (the first 1005 reach 1B rows; 1008 is the nearest count divisible by 16) so every rank receives the same number of files at each GPU count up to 16. The optional 32-GPU point would need 1024 files (1,019,980,365 rows).
 
 `list-corpus` generates `corpus_files.json`, recording the exact file list and row count. The configuration restricts the corpus to these files before partitioning, ensuring every GPU count searches the same data.
 

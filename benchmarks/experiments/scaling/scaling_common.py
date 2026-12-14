@@ -29,7 +29,7 @@ DEFAULT_N = [1, 2, 4, 8, 16]
 ALL_N = [1, 2, 4, 8, 16, 32]
 VCPUS_PER_NODE = 32            # g5.8xlarge
 PRICE_PER_HOUR = 2.448         # g5.8xlarge on-demand, us-east-1
-DEFAULT_FILES = 512
+DEFAULT_FILES = 1008               # ~1.003B rows; divisible by 1, 2, 4, 8 and 16
 
 # where the S3 writes of this study may go: the agent role writes only under AGENT-SAFE
 SAFE_MARK = "/AGENT-SAFE/"
