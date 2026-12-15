@@ -68,6 +68,18 @@ TIMEOUT_FACTOR = 2.5
 MIN_ROUND_TIMEOUT_MIN = 30
 MIN_MERGE_TIMEOUT_MIN = 30
 THP_MODES = ("always", "defer", "defer+madvise", "madvise", "never")
+# leave the node's transparent huge page defrag mode as the OS set it
+THP_AUTO = "auto"
+
+
+def thp_lines(mode: str, thp: str) -> list[str]:
+    """Job lines that set the THP defrag mode before any timed run, or none for `auto` (the
+    node keeps its OS default; the job still logs what it is)."""
+    if mode == THP_AUTO:
+        return ['log "STEP thp (transparent huge page defrag left at the OS default)"']
+    return [f'log "STEP thp (transparent huge page defrag = {mode}, before any timed run)"',
+            f"sudo sh -c 'echo {mode} > {thp}' "
+            '|| log "WARN could not set THP defrag"']
 
 
 def estimate(n: int, rounds: int, files: int, s_file: float, overhead_min: float) -> dict:
@@ -250,9 +262,7 @@ def run_block(n: int, a, launch_id: str, queries_arg: str, git: dict, files: int
          *(pool_stage_check_lines(pr, stage_sha) if pool else []),
          *(pool_build_lines(pr, stage_sha) if pool else bl.build_lines(EXP)),
          *bl.prewarm_lines(),
-         f'log "STEP thp (transparent huge page defrag = {a.thp_defrag}, before any timed run)"',
-         f"sudo sh -c 'echo {a.thp_defrag} > {thp}' "
-         '|| log "WARN could not set THP defrag"',
+         *thp_lines(a.thp_defrag, thp),
          f'log "thp defrag: $(cat {thp})"',
          *([] if rank is None else node_state_lines(pr)),
          "export OMP_NUM_THREADS=32",
@@ -791,9 +801,9 @@ def main(argv=None) -> int:
                     help="override the per-round limit (one rank process)")
     la.add_argument("--merge-timeout-s", type=float, default=None,
                     help="override the merge process's limit")
-    la.add_argument("--thp-defrag", choices=THP_MODES, default="defer+madvise",
+    la.add_argument("--thp-defrag", choices=(THP_AUTO, *THP_MODES), default=THP_AUTO,
                     help="transparent huge page defrag mode set on every node before the run "
-                         "(default: the paper finals' defer+madvise)")
+                         "(default: auto, leave the OS default)")
     la.add_argument("--on-short-creds", choices=("warn", "down"), default=None,
                     help="after `sky launch` returns, if the credentials no longer cover the "
                          "job: warn loudly or take the cluster down (default: warn)")

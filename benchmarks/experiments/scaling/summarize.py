@@ -330,6 +330,8 @@ def rank_checks(ld: dict, rows: dict) -> list[str]:
             if not want:
                 out.append(f"{tag} rank {rank}: no intended THP defrag mode recorded "
                            f"(actual: {have})")
+            elif want == "auto":
+                pass    # the launch left the OS default; node.json records what it was
             elif f"[{want}]" not in have:
                 out.append(f"{tag} rank {rank}: THP defrag {have!r}, the launch set {want!r}")
         for p in (nd or {}).get("problems") or []:

@@ -1874,7 +1874,9 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--merge-timeout-s", type=float, default=None)
     rn.add_argument("--start-window-min", type=float, default=20,
                     help="extra start barrier allowance for nodes that start up slower")
-    rn.add_argument("--thp-defrag", choices=ls.THP_MODES, default="defer+madvise")
+    rn.add_argument("--thp-defrag", choices=(ls.THP_AUTO, *ls.THP_MODES), default=ls.THP_AUTO,
+                    help="transparent huge page defrag mode set on every node before the run "
+                         "(default: auto, leave the OS default)")
     rn.add_argument("--creds-expire", default=None)
     rn.add_argument("--creds-margin", type=float, default=1.5)
     rn.add_argument("--allow-dirty", action="store_true")

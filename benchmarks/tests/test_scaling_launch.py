@@ -535,3 +535,23 @@ def test_ec2_parses_describe_instances():
                  "launch_unix": i["launch_unix"], "reason": "",
                  "tags": {"skypilot-cluster-name": "c-3e9a"}, "cluster": "c-3e9a", "vcpus": 32}
     assert e.g_vcpus_in_use() == 32
+
+
+def test_thp_auto_leaves_the_os_default_and_other_modes_set_it():
+    thp = "/sys/kernel/mm/transparent_hugepage/defrag"
+    auto = "\n".join(ls.thp_lines(ls.THP_AUTO, thp))
+    assert thp not in auto and "sudo" not in auto
+    for mode in ls.THP_MODES:
+        lines = "\n".join(ls.thp_lines(mode, thp))
+        assert f"echo {mode} > {thp}" in lines
+
+
+def test_summarize_does_not_flag_an_auto_thp_launch():
+    import summarize
+    ld = {"n": 1, "launch": {"thp_defrag": "auto"},
+          "ranks": {0: {"node": {"instance_id": "i-x", "thp_defrag_intended": "auto",
+                                 "thp_defrag": "always defer defer+madvise [madvise] never"},
+                        "aborted": None, "job_exit": {"rc": 0}, "stack_ok": True}}}
+    assert not [p for p in summarize.rank_checks(ld, {}) if "THP" in p]
+    ld["ranks"][0]["node"]["thp_defrag_intended"] = "defer"
+    assert [p for p in summarize.rank_checks(ld, {}) if "THP" in p]
