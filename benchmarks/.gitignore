@@ -24,4 +24,4 @@ __pycache__/
 /TESTING_RESULTS/
 # the scaling study's frozen corpus file list (names the private corpus layout; regenerate with
 # launch_scaling.py list-corpus)
-/experiments/scaling/corpus_files.json
+/experiments/scaling/corpus_files*.json

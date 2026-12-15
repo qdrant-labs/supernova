@@ -7,8 +7,9 @@ outputs identical to the 1-rank plain outputs for all four searches, and report 
 
     python experiments/scaling/local_check.py [--work DIR] [--files 8] [--rows 400]
 
---stagger-s S runs the 2-rank case the way an incremental launch's nodes run (explicit --rank
-under SkyPilot's rank 0 of a 1-node cluster, rank 1 starting S seconds late).
+--stagger-s S runs the 2-rank case the way a pool run's one-node-per-rank jobs start (explicit
+--rank, here under SkyPilot's rank 0 of a 1-node cluster, which --rank must override; rank 1
+starting S seconds late).
 
 Queries are a small sample of the real shared queries file (every column kept), so the
 filters see real filter values. Nothing leaves the machine.
@@ -122,8 +123,8 @@ def main(argv=None) -> int:
     ap.add_argument("--files", type=int, default=8)
     ap.add_argument("--rows", type=int, default=400)
     ap.add_argument("--stagger-s", type=float, default=0.0,
-                    help="run the N=2 ranks as an incremental launch's nodes do: each sees "
-                         "SkyPilot rank 0 of a 1-node cluster and gets --rank, and rank 1 "
+                    help="run the N=2 ranks as one-node-per-rank jobs: each sees SkyPilot "
+                         "rank 0 of a 1-node cluster and gets --rank, and rank 1 "
                          "starts this many seconds after rank 0 (it must still start the timed "
                          "scan together with rank 0, at the start barrier)")
     a = ap.parse_args(argv)

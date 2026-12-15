@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Manage per-node strong-scaling experiments and distributed merging.
 
-Runs on every SkyPilot node through env/paper_run.sh. On a gang cluster
-the node rank and count come from SkyPilot's environment variables; an
-incremental launch (one 1-node cluster per rank) passes --rank instead.
+Runs on every node through env/paper_run.sh. On a gang cluster the node
+rank and count come from SkyPilot's environment variables; an SSH pool run
+(pool.py, one node per rank) passes --rank instead.
 
 Commands:
     run     Execute benchmark rounds.
@@ -62,8 +62,8 @@ WARMUP_FREE_GB = 20
 
 
 def resolve_rank(explicit: int | None, default: str = "-1") -> int:
-    """This node's rank: --rank when given (an incremental launch, where every node is rank 0
-    of its own 1-node cluster, or a local check), else $SKYPILOT_NODE_RANK (a gang cluster)."""
+    """This node's rank: --rank when given (a pool run, where each node is its own 1-node
+    cluster, or a local check), else $SKYPILOT_NODE_RANK (a gang cluster)."""
     if explicit is not None:
         return explicit
     return int(os.environ.get("SKYPILOT_NODE_RANK", default))
@@ -230,7 +230,7 @@ def _run(a, rank: int) -> int:
         print(f"rank_run: --n {a.n} but SKYPILOT_NUM_NODES={nodes}", file=sys.stderr)
         return 2
     if a.rank is not None and nodes not in (1, a.n):
-        # an explicit rank runs on its own 1-node cluster (incremental) or a gang of all N
+        # an explicit rank runs on its own 1-node cluster (a pool node) or a gang of all N
         print(f"rank_run: --rank {a.rank} --n {a.n} on a {nodes}-node cluster", file=sys.stderr)
         return 2
     if not sc.write_is_safe(a.write):
@@ -239,11 +239,11 @@ def _run(a, rank: int) -> int:
         return 2
     files = sc.load_files(a.files)
     keys = [f["key"] for f in files["files"]]
-    include = sc.include_regex(keys)
+    include = sc.files_include(files)
     corpus = ac.with_region(a.corpus, a.region)
     if "://" in a.queries:
         # every timed process then loads the queries from local disk, as in the ablation
-        # per launch: a node kept from an earlier launch never reuses an older download
+        # per launch: a pool node reused across runs never reuses an older download
         queries = os.path.join(os.path.expanduser("~/data"), a.launch_id, os.path.basename(
             a.queries.split("?", 1)[0]))
         if not os.path.isfile(queries):
@@ -442,8 +442,6 @@ def one_round(a, rank: int, rnd: int, cenv: dict, rdir: str, rec_uri: str,
             print(f"    rank {rank}: no merge for round {rnd}: {w['reason']}", flush=True)
             if "timed out" in w["reason"]:
                 stop = f"round {rnd}: no merge within {a.merge_wait_timeout_s:.0f} s"
-            elif sc.LAUNCHER_FAILED in w["reason"]:
-                stop = f"round {rnd}: the launcher tore the launch down while waiting to merge"
     if stop:
         mark_failed_from(a, rank, rnd + 1 if rank else rnd, stop)
     upload_records(rdir, rec_uri)
@@ -528,20 +526,20 @@ def cmd_upload(a) -> int:
         return 0
     finally:
         if a.done_marker:
-            # the job's last step, written whether or not the upload worked: an incremental
-            # launcher takes this node's cluster down once it sees it
+            # the job's last step, written whether or not the upload worked: `pool.py status`
+            # reads it as this rank's job having ended
             try:
-                sc.put_text(f"{base}/{done_marker_name()}",
+                sc.put_text(f"{base}/{sc.DONE_MARKER}",
                             json.dumps({"rank": rank, "upload_rc": rc, "job_rc": a.job_rc,
                                         "unix": time.time()}))
-            except Exception as exc:  # noqa: BLE001  the launcher's time cap still applies
+            except Exception as exc:  # noqa: BLE001  reported; the job still ends normally
                 print(f"rank_run upload: done marker not written: {type(exc).__name__}: {exc}",
                       file=sys.stderr)
 
 
 def stray_problems(a) -> list[str]:
-    """Other benchmark processes on this machine, or anything on the GPU (a node kept from an
-    earlier launch could still hold either). Skipped with --local-peers, where the other ranks
+    """Other benchmark processes on this machine, or anything on the GPU (a pool node reused
+    from an earlier run could still hold either). Skipped with --local-peers, where the other ranks
     run on this machine on purpose."""
     if a.local_peers:
         return []
@@ -556,8 +554,8 @@ def stray_problems(a) -> list[str]:
 
 
 def study_strays() -> list[str]:
-    """This study's own compute and merge processes (a node kept from an earlier launch could
-    still be running one)."""
+    """This study's own compute and merge processes (a pool node reused from an earlier run
+    could still be running one)."""
     p = subprocess.run(["pgrep", "-af", "[n]ovabf_rank.py compute|[n]ova_bf.cli merge"],
                        capture_output=True, text=True)
     return [ln for ln in p.stdout.splitlines() if ln.strip()]
@@ -577,11 +575,6 @@ def gpu_problem() -> str | None:
                 f"{(p.stderr or p.stdout).strip()[-300:]}")
     procs = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
     return f"processes already on the GPU: {procs}" if procs else None
-
-
-def done_marker_name() -> str:
-    """Kept equal to incremental.DONE_MARKER (rank_run.py runs on the node without it)."""
-    return "job_done.json"
 
 
 def cmd_abort(a) -> int:
@@ -623,8 +616,7 @@ def main(argv=None) -> int:
     r = sub.add_parser("run")
     r.add_argument("--n", type=int, required=True, help="ranks (nodes) in this run")
     r.add_argument("--rank", type=int, default=None,
-                   help="this rank (default $SKYPILOT_NODE_RANK; incremental launches and "
-                        "local checks)")
+                   help="this rank (default $SKYPILOT_NODE_RANK; pool runs and local checks)")
     r.add_argument("--rounds", type=int, default=1)
     r.add_argument("--launch-id", required=True)
     r.add_argument("--write", required=True, help="output base (${WRITE})")
@@ -674,7 +666,7 @@ def main(argv=None) -> int:
     u.add_argument("--as", dest="as_name", default="paper_run")
     u.add_argument("--rank", type=int, default=None)
     u.add_argument("--done-marker", action="store_true",
-                   help="then write records/rank<r>/job_done.json (incremental launches)")
+                   help="then write records/rank<r>/job_done.json (pool runs)")
     u.add_argument("--job-rc", type=int, default=None,
                    help="the job's exit code, recorded in the done marker")
     b = sub.add_parser("abort")

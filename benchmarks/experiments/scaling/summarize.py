@@ -268,14 +268,18 @@ def _text(path: str) -> str | None:
 
 
 def node_uniformity(ld: dict) -> list[str]:
-    """Incremental launches: every rank should have run the same stage (stage_sha.txt) with
-    the same toolchain (toolchain.txt); an adopted node may keep an older one. Only ranks that
-    recorded the file are compared."""
+    """One-node-per-rank runs: every rank should have run the same stage (stage_sha.txt) with
+    the same toolchain (toolchain.txt); a node reused from an earlier run may keep an older
+    one. Only ranks that recorded the file are compared."""
     out = []
     for name, what in (("stage_sha.txt", "stage hash"), ("toolchain.txt", "toolchain")):
         got = {r: _text(os.path.join(rk["dir"], "paper_run", name))
                for r, rk in sorted(ld["ranks"].items())}
         got = {r: v for r, v in got.items() if v is not None}
+        if name == "toolchain.txt":
+            # bash prefixes "command not found" with the script's name and line, which carries
+            # the rank (job_r00.sh, job_r01.sh): drop that prefix so only the tools compare
+            got = {r: re.sub(r"(?m)^\S+: line \d+: ", "", v) for r, v in got.items()}
         if len(set(got.values())) > 1:
             groups: dict = {}
             for r, v in got.items():

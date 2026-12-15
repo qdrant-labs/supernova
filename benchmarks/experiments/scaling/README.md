@@ -38,12 +38,12 @@ Single-GPU runs use standard single-worker execution without partitioning, thres
 
 ## Experimental protocol
 
-Each GPU count runs as either one SkyPilot multi-node cluster or multiple independent single-node clusters.
+Experiments run on either a SkyPilot multi-node cluster or a reusable pool of independent single-node clusters.
 
 - Every node uses the same software environment and repository revision.
 - Shared libraries are prewarmed before benchmarking.
 - Each rank runs in a fresh process with an untimed one-file warmup.
-- A start barrier synchronizes all ranks immediately before the timed scan.
+- A start barrier synchronizes all ranks before the timed scan.
 - Distributed ranks exchange running top-k thresholds through S3.
 - Rank 0 merges partial results after all ranks finish.
 
@@ -53,7 +53,7 @@ Warmup outputs are written to local disk and deleted before the timed scan.
 
 | Metric | Definition |
 |---|---|
-| Search time | Slowest rank's search time (primary metric). |
+| Search time | Slowest rank's search time. |
 | Time to result | Synchronized scan start to final output completion, including partial writes and merging. |
 | Merge time | Distributed merge runtime. |
 | Speedup | T(1) / T(N). |
@@ -61,7 +61,7 @@ Warmup outputs are written to local disk and deleted before the timed scan.
 | Rank imbalance | Slowest rank / median rank runtime. |
 | Peak RSS | Peak host memory usage per rank. |
 
-Provisioning, environment setup, process startup, warmup, query loading, kernel compilation, and barrier waiting are excluded from search time and time to result.
+Provisioning, environment setup, process startup, warmup, query loading, kernel compilation, and barrier waiting are excluded from both search time and time to result. Search time also excludes output writes.
 
 Median runtimes are reported when multiple rounds are available.
 
@@ -69,14 +69,13 @@ Median runtimes are reported when multiple rounds are available.
 
 The summary checks:
 
-- Successful completion of every rank.
-- Complete corpus coverage without duplicate files.
+- Successful rank completion and complete corpus coverage.
 - Consistent code and software environments.
 - Rank start times within 0.5 seconds of the shared start.
 - Threshold exchange participation and errors.
 - S3 download errors, memory usage, and timing consistency.
 
-Distributed top-k results are compared against the single-GPU output. Small floating-point differences caused by different scoring shapes are reported but do not automatically invalidate runs.
+Distributed top-k results are compared against the single-GPU output. Small floating-point differences are reported but do not automatically invalidate runs.
 
 ## Running the experiments
 
@@ -104,7 +103,7 @@ python experiments/scaling/launch_scaling.py launch --dry-run
 python experiments/scaling/launch_scaling.py estimate --rounds 1
 ```
 
-### Launch a multi-node cluster
+### Multi-node cluster
 
 ```bash
 python experiments/scaling/launch_scaling.py launch --n 4 \
@@ -113,46 +112,67 @@ python experiments/scaling/launch_scaling.py launch --n 4 \
 
 Launch each GPU count separately using the same repository commit. Refresh temporary AWS credentials before each launch.
 
-### Incremental launches
+Clusters automatically terminate after the configured idle period (default: five minutes).
 
-When AWS cannot provision all requested nodes simultaneously, `--incremental` launches independent single-node clusters that participate in the same distributed run.
+### SSH pool
+
+When AWS cannot provision all nodes simultaneously, `pool.py` provisions independent single-node clusters and reuses them across experiments. Nodes execute rank jobs over SSH and synchronize through the same S3 barrier.
+
+**Pool runs require active supervision. Nodes have no SkyPilot autostop.** A local backstop process attempts to terminate all instances at its configured deadline or 15 minutes before its credentials expire, whichever comes first.
+
+Create a pool:
 
 ```bash
-python experiments/scaling/launch_scaling.py launch --incremental --n 8 \
-    --creds-expire <UTC-expiration> --retry-until-up
+python experiments/scaling/pool.py up --nodes 16 \
+    --creds-expire <UTC-expiration>
 ```
 
-All ranks share the same configuration, staged code, launch ID, and S3 output prefix. Nodes may occupy different availability zones but synchronize through the same S3 barrier.
+Run experiments using the same pool:
 
-The launcher manages provisioning retries, assembly deadlines, credential expiration, failure propagation, and verified cluster teardown.
+```bash
+python experiments/scaling/pool.py run --n 8 \
+    --files experiments/scaling/corpus_files.json \
+    --queries s3://<bucket>/<path>/ms_marco_shared_queries_fp32.parquet
 
-Keep the launcher running in a persistent terminal session, such as `tmux`.
+python experiments/scaling/pool.py status
+```
+
+Repeat for other GPU counts after the previous run completes.
+
+Pool nodes reuse builds when the staged code and installed packages match. Each rank verifies its stage hash, records its toolchain, drops the page cache, and compacts memory before warmup.
+
+### Pool management
+
+| Command | Description |
+|---|---|
+| `up` | Provision or resume a pool. |
+| `run` | Start an experiment on N available nodes. |
+| `status` | Report node state, progress, and projected completion. |
+| `cancel` | Stop the current experiment without terminating nodes. |
+| `creds` | Refresh credentials and restart the backstop. |
+| `down` | Terminate all pool instances and verify cleanup. |
+| `stray` | List remaining live instances across all pools. |
+
+Useful options:
 
 | Option | Description |
 |---|---|
-| `--max-concurrent-launches` | Concurrent provisioning attempts (default: 8). |
-| `--assembly-deadline-min` | Base assembly deadline (default: 60 minutes). |
-| `--retry-until-up` | Retry failed provisioning attempts. |
-| `--keep` | Retain nodes after a successful run. |
-| `--keep-on-failure` | Also retain eligible nodes after failures. |
-| `--adopt` | Reuse specified existing clusters. |
-| `--adopt-from` | Reuse retained clusters from a previous launch. |
-| `--restart-api-server` | Restart SkyPilot's API server to refresh credentials. |
+| `--pool ID` | Select a specific pool. |
+| `--deadline-h H` | Set the backstop deadline relative to the current time. |
+| `--deadline TIME` | Set an absolute backstop deadline. |
+| `--nodes` | Select specific nodes for an experiment. |
+| `--start-window-min` | Allow for differences in rank startup times. |
 
-Every incremental rank verifies its staged code hash and records its toolchain and memory state. Both fresh and adopted nodes drop the page cache and compact memory before warmup.
+Refresh credentials before starting experiments that would exceed their remaining lifetime. Running jobs retain the credentials they started with.
 
-### Manage clusters
+Always terminate the pool explicitly after the experiments:
 
 ```bash
-python experiments/scaling/launch_scaling.py status --launch-id <id>
-python experiments/scaling/launch_scaling.py watch --launch-id <id>
-python experiments/scaling/launch_scaling.py teardown --launch-id <id>
-python experiments/scaling/launch_scaling.py release --launch-id <id>
+python experiments/scaling/pool.py down
+python experiments/scaling/pool.py stray
 ```
 
-Use `teardown` to cancel provisioning and terminate clusters. Killing a SkyPilot client alone does not cancel its provisioning request.
-
-Retained clusters continue incurring costs until released, adopted, or automatically terminated.
+Verify that no instances remain. If cleanup cannot be confirmed, the backstop remains armed where possible.
 
 ### Collect and summarize results
 
@@ -183,18 +203,18 @@ python experiments/scaling/local_check.py --stagger-s 45
 |---|---|
 | `shared_all_scaling.yaml` | Search configuration. |
 | `launch_scaling.py` | Corpus preparation, launch management, and result collection. |
-| `incremental.py` | Incremental provisioning, node reuse, and teardown. |
+| `pool.py` | Reusable SSH node pool and lifecycle management. |
+| `sky_ec2.py` | SkyPilot and EC2 helpers, credential and quota checks. |
 | `rank_run.py` | Per-node execution, synchronization, and merging. |
 | `novabf_rank.py` | Per-rank benchmark runner. |
 | `scaling_common.py` | Shared distributed execution helpers. |
 | `summarize.py` | Scaling metrics, validation, and correctness comparisons. |
 | `local_check.py` | Local distributed correctness tests. |
-| `corpus_files.json` | Generated corpus file list and row count. |
+| `corpus_files.json` | Generated, git-ignored corpus manifest. |
 
 ## Notes
 
-- Host memory usage is bounded by running top-k results, files in flight, and working buffers. Explicit corpus ID columns are disabled to avoid retaining corpus-wide ID arrays.
+- Explicit corpus ID columns are disabled to avoid retaining corpus-wide ID arrays.
 - Verify peak memory usage using the shared-search ablation before running the scaling experiment.
 - Equal file counts do not guarantee equal workloads because file sizes and pruning effectiveness vary.
-- Run incremental launches separately to avoid competing for instance quotas.
 - Restart SkyPilot's API server after refreshing credentials.

@@ -60,6 +60,19 @@ def include_regex(keys: list[str]) -> str:
     return rf"(?:^|/)(?:{alts})$"
 
 
+def files_include(doc: dict) -> str:
+    """The include regex for a corpus_files.json document. A list that is the whole corpus
+    listing gets a short regex (the keys' common directory, then any .parquet below it): the
+    one-alternative-per-key form would not fit in one environment variable at that size.
+    Either way rank_run checks that the node's filtered listing is exactly the list."""
+    keys = [f["key"] for f in doc["files"]]
+    if doc.get("corpus_files_listed") != len(keys):
+        return include_regex(keys)
+    common = os.path.commonprefix([k.lstrip("/") for k in keys])
+    common = common[:common.rfind("/") + 1]
+    return rf"(?:^|/){re.escape(common)}.*\.parquet$"
+
+
 def stride(n_files: int, n_jobs: int, rank: int) -> list[int]:
     """Global file indices rank `rank` of `n_jobs` scans: nova-bf's own rule in run_compute,
     `i % num_jobs == job_rank` over the listing after include/exclude."""
@@ -148,20 +161,20 @@ def list_names(uri: str) -> list[str]:
     return sorted(os.path.basename(i.path) for i in infos if i.type == pafs.FileType.File)
 
 
-# the incremental launcher's marker: the launch is being torn down, every wait stops on it
-LAUNCHER_FAILED = "failed_launcher"
+# records/rank<r>/job_done.json: a rank's job has ended (rank_run.py upload --done-marker)
+DONE_MARKER = "job_done.json"
 
 
 def wait_for(uri: str, want: set[str], fail_prefix: str = "failed_",
              timeout_s: float | None = 2700, poll_s: float = 5.0) -> dict:
     """Wait until every name in `want` exists under `uri`. Stops early when a `failed_*`
-    marker appears (a peer gave up; `fail_prefix` narrows which) or the launcher's
-    failed_launcher marker does (always), or after `timeout_s` (None or <= 0: no limit).
+    marker appears (a peer gave up; `fail_prefix` narrows which), or after `timeout_s` (None or
+    <= 0: no limit).
     Returns what happened; a time-out's reason starts with "timed out"."""
     t0 = time.time()
     while True:
         names = set(list_names(uri))
-        failed = sorted(n for n in names if n.startswith(fail_prefix) or n == LAUNCHER_FAILED)
+        failed = sorted(n for n in names if n.startswith(fail_prefix))
         if failed:
             return {"ok": False, "reason": f"peer failure markers {failed}",
                     "waited_s": time.time() - t0}
