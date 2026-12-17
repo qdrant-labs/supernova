@@ -110,11 +110,26 @@ def _family(exp: dict) -> str:
 # ---------------------------------------------------------------------------------------------
 # the node and the task
 # ---------------------------------------------------------------------------------------------
+def image_id() -> str:
+    """The node's machine image: BENCH_IMAGE_ID, else IMAGE_ID from the unsectioned lines of
+    experiments/local_paths.env. Kept out of the repo like the S3 paths (bench/paths.py)."""
+    from bench import paths
+    v = os.environ.get("BENCH_IMAGE_ID") or (paths.read_file(paths.FILE).get("") or {}).get("IMAGE_ID")
+    if not v:
+        raise LaunchError(
+            f"{NODE_YAML}: image_id is ${{IMAGE_ID}}; set IMAGE_ID = ami-... at the top of "
+            f"{paths.FILE} (before any [section]) or BENCH_IMAGE_ID in the environment")
+    return v
+
+
 def load_node() -> dict:
-    """env/node.yaml, refused unless it asks for on-demand instances only."""
+    """env/node.yaml with its ${IMAGE_ID} filled in, refused unless it asks for on-demand
+    instances only."""
     import yaml
     node = yaml.safe_load(open(NODE_YAML))
     res = node.get("resources") or {}
+    if res.get("image_id") == "${IMAGE_ID}":
+        res["image_id"] = image_id()
     if res.get("use_spot") is not False:
         raise LaunchError(f"{NODE_YAML}: resources.use_spot must be false (on-demand only)")
     if any(k in res for k in ("spot_recovery", "job_recovery")):

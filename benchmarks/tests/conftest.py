@@ -34,6 +34,10 @@ for _k, _v in (("READ", "s3://example-bucket/datasets"), ("WRITE", "s3://example
         os.environ[_env] = _v
     if os.environ.get(_env) == _v:
         EXAMPLE_PATHS[_k] = _v
+# the node's machine image (env/node.yaml's ${IMAGE_ID}, bench/launch.py): a dummy when the
+# checkout's local_paths.env has none
+if not os.environ.get("BENCH_IMAGE_ID") and not (_paths.read_file().get("") or {}).get("IMAGE_ID"):
+    os.environ["BENCH_IMAGE_ID"] = "ami-0123456789abcdef0"
 # the test folders: test modules import each other's helpers by name (test_run,
 # test_h2d, ...), also when one file runs alone; readhooks / conftest live here in tests/
 for _d in ("data", os.path.join("data", "formats"), os.path.join("data", "filters"),

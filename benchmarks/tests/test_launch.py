@@ -111,7 +111,7 @@ def test_dry_run_writes_the_task_and_launches_nothing(name, tmp_path, fake_cloud
     sky = [x.strip() for x in open(os.path.join(st, ".skyignore")) if x.strip()]
     assert sky and all(x.startswith("#") for x in sky)
     t = yaml.safe_load(open(os.path.join(d, "task.yaml")))
-    node = yaml.safe_load(open(L.NODE_YAML))
+    node = L.load_node()
     assert t["resources"] == node["resources"] and t["resources"]["use_spot"] is False
     assert t["secrets"] == node["secrets"]
     rec = json.load(open(os.path.join(d, "launch.json")))
@@ -404,6 +404,23 @@ def test_spot_is_refused(tmp_path, monkeypatch):
     node["resources"].pop("use_spot")
     y.write_text(yaml.safe_dump(node))
     with pytest.raises(L.LaunchError, match="on-demand"):
+        L.load_node()
+
+
+def test_the_image_id_is_private(tmp_path, monkeypatch):
+    # committed node.yaml names no AMI: load_node fills ${IMAGE_ID} from the environment or
+    # the unsectioned IMAGE_ID of local_paths.env, and refuses a launch with neither
+    from bench import paths
+    assert yaml.safe_load(open(L.NODE_YAML))["resources"]["image_id"] == "${IMAGE_ID}"
+    monkeypatch.setenv("BENCH_IMAGE_ID", "ami-0aaaaaaaaaaaaaaaa")
+    assert L.load_node()["resources"]["image_id"] == "ami-0aaaaaaaaaaaaaaaa"
+    monkeypatch.delenv("BENCH_IMAGE_ID")
+    f = tmp_path / "local_paths.env"
+    f.write_text("IMAGE_ID = ami-0bbbbbbbbbbbbbbbb\n[dense_coyo]\nREAD = s3://x/y\n")
+    monkeypatch.setattr(paths, "FILE", str(f))
+    assert L.load_node()["resources"]["image_id"] == "ami-0bbbbbbbbbbbbbbbb"
+    f.write_text("[dense_coyo]\nIMAGE_ID = ami-0bbbbbbbbbbbbbbbb\n")   # inside a section: not used
+    with pytest.raises(L.LaunchError, match="IMAGE_ID"):
         L.load_node()
 
 

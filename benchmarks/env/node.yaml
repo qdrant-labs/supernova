@@ -1,11 +1,13 @@
 # Shared SkyPilot configuration for all paper experiments.
 # bench launch adds experiment-specific settings.
-# image_id pins the prebuilt, verified paper environment.
+# image_id pins the prebuilt, verified paper environment. The AMI itself is private: set
+# IMAGE_ID = ami-... at the top of experiments/local_paths.env (before any [section]) or
+# BENCH_IMAGE_ID in the environment; bench launch fills it in.
 
 resources:
   cloud: aws
   region: us-east-1
-  image_id: ami-04dcd7b67b2c57a66
+  image_id: ${IMAGE_ID}
   instance_type: g5.8xlarge
   use_spot: false
   disk_size: 200
