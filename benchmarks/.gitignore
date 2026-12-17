@@ -1,14 +1,10 @@
-# results/: written only by bench, never tracked
-/results/**
-!/results/.gitkeep
+
 # notes for agents driving benchmark nodes (local only)
 /NODE_GOTCHAS.md
 # built artifacts
 __pycache__/
 *.egg-info/
-/baselines/cuvs/sparse_binding/libnova_cuvs_sparse.so
-# the repo root's .gitignore ignores every `env/` (virtualenvs); this one is code:
-# the pinned environment
+
 !/env/
 /.review_scratch/
 # the private path values (local_paths.env.example lists the names)
@@ -20,8 +16,6 @@ __pycache__/
 /tests/fixtures/novabf/filtered/
 
 /tests/fixtures/novabf/.generate.lock
-# one-off testing / profiling runs and their notes (local only; paper experiments live in experiments/)
-/TESTING_RESULTS/
-# the scaling study's frozen corpus file list (names the private corpus layout; regenerate with
-# launch_scaling.py list-corpus)
+
+# the scaling study's frozen corpus file list
 /experiments/scaling/corpus_files*.json

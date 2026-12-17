@@ -110,10 +110,10 @@ Tests run on CPU and do not require cloud resources.
 
 ```bash
 # Fast development tests
-OMP_NUM_THREADS=2 python -m pytest -q -n 6 -m "not slow" tests
+python -m pytest -q -n 6 -m "not slow" tests
 
 # Full correctness and integration suite
-OMP_NUM_THREADS=2 python -m pytest -q -n 6 tests
+python -m pytest -q -n 6 tests
 ```
 
 Run the full suite before committing changes or launching GPU experiments.

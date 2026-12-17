@@ -15,8 +15,6 @@ All searches use k=1000 and the same FineWeb-100M corpus (101 files).
 
 The comparison is three separate corpus passes (dense, sparse, and filtered) versus one shared pass. Both filtered searches already share a pass in `filtered_10k`.
 
-All configurations use identical corpus, query, and parameter settings. The driver verifies that each search is defined identically across configurations.
-
 ## Experimental protocol
 
 - One GPU (NVIDIA A10G).
@@ -32,19 +30,6 @@ All configurations use the same I/O settings:
 | Concurrent ranged GETs | 512 |
 | GET size | 16 MiB |
 | Read-ahead | On |
-
-Other parameters follow the paper's benchmark configurations, with common values selected where configurations differ. Dense search settings follow the Pes2o-VE experiments.
-
-## Validation
-
-The driver validates each run using the benchmark timing checks and nova-bf's compute manifest. A run is rejected if:
-
-- Timing records are missing, invalid, or inconsistent.
-- The expected number of corpus files is not processed.
-- Required native text scanning is not used.
-- The run fails, times out, or produces an unreadable manifest.
-
-PyArrow decoding fallbacks are recorded but do not invalidate a run. Rejected runs are excluded from reported medians.
 
 ## Running the experiments
 
@@ -87,32 +72,3 @@ bash env/paper_run.sh --run-dir ~/res/shared_ablation_env -- \
 | `--gets` | Concurrent ranged GETs. |
 | `--part-mib` | Ranged read size. |
 | `--read-ahead` | Read-ahead setting. |
-
-## Results
-
-Run directories are saved under `~/res/novabf_shared_ablation_<UTC>/` and contain configurations, logs, timing records, validation results, and scoring counters.
-
-Generate a summary with:
-
-```bash
-python experiments/ablation/shared_search/summarize.py \
-    ~/res/novabf_shared_ablation_<UTC>
-```
-
-The summary reports:
-
-- Per-round and median search and end-to-end runtimes.
-- Shared-search speedup (sum of separate medians / shared median).
-- Scoring paths and pruning counters.
-- Rejected runs and their reasons.
-- Shared versus separate top-k IDs and score comparisons.
-
-Use `--reverify` to repeat validation before summarizing.
-
-## Interpretation
-
-Shared search reduces redundant corpus reads, decoding, and computation. It also allows filtered searches to share dense scoring operations with unfiltered searches, making them eligible for two-pass pruning.
-
-The measured speedup therefore captures the combined benefits of shared execution, not just reduced I/O.
-
-Different scoring paths and matrix sizes may produce small floating-point differences and reorder near-tied results. These differences are reported but do not automatically invalidate runs. Missing or empty outputs are treated as errors.

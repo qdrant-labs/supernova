@@ -14,8 +14,7 @@ to run on a GPU node.
 | `filtered/` | Structured and text-filtered search |
 | `novabf/` | nova-bf configurations |
 | `ablation/` | nova-bf-only ablations run by their own driver (not `bench run`) |
-| `scaling/` | nova-bf strong scaling, 1-16 GPU nodes (32 later), on a multi-node SkyPilot cluster by its own driver (not `bench run`) |
-| `stalls_fx50/` | nova-bf CPU-stall diagnosis on `structured_fixed50` (FineWeb-100M): knob variants vs a repeated baseline, each a `bench run` with per-thread samplers, analysed against fixed rules by its own driver |
+| `scaling/` | nova-bf strong scaling, 1-16 GPU nodes, on a multi-node SkyPilot cluster by its own driver (not `bench run`) |
 
 The ablations (each directory has its configs, a driver with `--dry-run`, `summarize.py` and a
 README with node staging, commands and cost):
@@ -28,8 +27,7 @@ README with node staging, commands and cost):
 Data locations are written as `${READ}` and `${WRITE}`.
 
 These files are the record of each experiment's final settings, for anyone recreating the
-runs. Tests use their own copies in `tests/fixtures/experiments/`; only `tests/test_real_experiments.py`
-reads these, to check that each loads and validates (never which values it holds).
+runs. 
 
 ## Experimental Workflow
 

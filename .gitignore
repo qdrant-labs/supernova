@@ -43,18 +43,7 @@ site/
 # Local-only notes: never committed, never published
 claude_only/
 
-# local-only, never committed: the decision log, the working plan, the reference recordings
-# and the tests that read them, the sweep tracker, and a local GPU check kit
-/benchmarks/DECISIONS.md
-/benchmarks/PLAN.md
-/benchmarks/SWEEPS.md
-/benchmarks/tests/reference/
-/benchmarks/tests/equivalence/
-/benchmarks/s8/
-/benchmarks/experiments/sweeps/
-# local-only: the archived old benchmark tree and the AWS cost ledger
 /archive/
-/benchmarks/COST_LEDGER.md
 
 # local helper scripts (not tracked)
 scripts/
