@@ -91,7 +91,7 @@ def small(monkeypatch):
     monkeypatch.setattr(twopass, "PAD_QUANTUM", 8)
     monkeypatch.setattr(twopass, "PAD_FLOOR", 8)
     monkeypatch.setattr(twopass, "PAD_SMALL", ())
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 16)
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 1)
     monkeypatch.setattr(twopass, "CPU_TILE", TILE)
     monkeypatch.setattr(twopass, "TILE_CROSSOVER", 1.0)
     monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
@@ -214,7 +214,7 @@ def _assert_accounting(st, st_off=None):
 # --- 1. byte identity, end to end ---------------------------------------------
 
 
-@pytest.mark.parametrize("mode", ["slice", "tiles"])
+@pytest.mark.parametrize("mode", ["slice-padded", "slice", "tiles"])
 @pytest.mark.parametrize("metric", ["cosine", "dot"])
 @pytest.mark.parametrize("batch", [40, 72])
 @pytest.mark.parametrize("filtered", [True, False])
@@ -252,7 +252,7 @@ class _FlipHint(dict):
         super().__setitem__(key, 2.0 if self.writes % 3 == 0 else 0.0)
 
 
-@pytest.mark.parametrize("mode", ["slice", "tiles"])
+@pytest.mark.parametrize("mode", ["slice-padded", "slice", "tiles"])
 def test_a_hint_that_flips_between_launch_and_decision(ds, tmp_path, small,
                                                        monkeypatch, mode):
     monkeypatch.setattr(compute, "_TP_LIVE_HINT", _FlipHint())
@@ -294,7 +294,7 @@ def _fail_in_launch(monkeypatch, exc_factory):
     return state
 
 
-@pytest.mark.parametrize("mode", ["slice", "tiles"])
+@pytest.mark.parametrize("mode", ["slice-padded", "slice", "tiles"])
 @pytest.mark.parametrize("kind", ["oom", "error"])
 def test_a_failed_launch_reruns_pass_one_inline(ds, tmp_path, small,
                                                 monkeypatch, mode, kind):
@@ -386,7 +386,7 @@ _SOME_SLICES = [(0, 80), (1, 40), (1, 120), (3, 80), (5, 40), (5, 160),
                 (6, 120)]
 
 
-@pytest.mark.parametrize("mode", ["slice", "tiles"])
+@pytest.mark.parametrize("mode", ["slice-padded", "slice", "tiles"])
 @pytest.mark.parametrize("flip", [False, True])
 def test_a_guard_refused_launch_books_its_refusal_only_if_used(
     ds, tmp_path, small, monkeypatch, mode, flip
@@ -443,7 +443,7 @@ def test_a_guard_refused_launch_books_its_refusal_only_if_used(
         assert all(ran(d) for r, d in refused), "refused launches ran a kernel"
 
 
-@pytest.mark.parametrize("mode", ["slice", "tiles"])
+@pytest.mark.parametrize("mode", ["slice-padded", "slice", "tiles"])
 def test_a_persistent_pass_one_oom_fails_both_the_launch_and_the_retry(
     ds, tmp_path, small, monkeypatch, mode
 ):
@@ -517,7 +517,7 @@ def _cuda_like_fused(monkeypatch, fail, cur):
     return state
 
 
-@pytest.mark.parametrize("mode", ["slice", "tiles"])
+@pytest.mark.parametrize("mode", ["slice-padded", "slice", "tiles"])
 @pytest.mark.parametrize("flip", [False, True])
 # (0, 40) would be the certification slice: the kernel never runs at all.
 @pytest.mark.parametrize("at", [(0, 80), (0, 120), (0, 160), (1, 80), (3, 40)])
@@ -564,7 +564,7 @@ def test_a_fused_failure_in_a_launch_is_deferred_to_its_decision(
         return real_prepare(tp_groups, sl, *a, **kw)
 
     monkeypatch.setattr(compute, "_twopass_prepare", prepare)
-    _, st = _run(ds, tmp_path / "on", "dot", "slice", True)
+    _, st = _run(ds, tmp_path / "on", "dot", "slice-padded", True)
     assert state["launch_fail"] == 1 and state["inline_fail"] == 0, state
     # Some decision ran with the failure pending but the kernel still on.
     assert (None, "test: fused kernel failed") in during, during
@@ -572,7 +572,7 @@ def test_a_fused_failure_in_a_launch_is_deferred_to_its_decision(
     assert st["pipeline_used"] > 0, st
 
 
-@pytest.mark.parametrize("mode", ["slice", "tiles"])
+@pytest.mark.parametrize("mode", ["slice-padded", "slice", "tiles"])
 def test_a_mid_run_disable_discards_the_launch_already_issued(
     ds, tmp_path, small, monkeypatch, mode
 ):
@@ -611,8 +611,8 @@ def test_a_certification_refusal_launches_nothing(ds, tmp_path, small,
                                                   monkeypatch):
     monkeypatch.setattr(compute, "_certify_two_pass",
                         lambda *a, **kw: "test: refused")
-    off, st_off = _run(ds, tmp_path / "off", "cosine", "slice", False)
-    on, st_on = _run(ds, tmp_path / "on", "cosine", "slice", True)
+    off, st_off = _run(ds, tmp_path / "off", "cosine", "slice-padded", False)
+    on, st_on = _run(ds, tmp_path / "on", "cosine", "slice-padded", True)
     assert st_on["slices_twopass"] == 0 and st_on["pipeline_launched"] == 0
     _assert_identical(on, off, st_on, st_off)
 
@@ -641,7 +641,7 @@ def test_an_exception_in_phase_b_releases_the_pending_launch(ds, tmp_path,
     monkeypatch.setattr(twopass, "upper_bounds_begin", begin)
     monkeypatch.setattr(compute, "_twopass_prepare", prepare)
     with pytest.raises(RuntimeError, match="phase B boom"):
-        _run(ds, tmp_path / "on", "cosine", "slice", True)
+        _run(ds, tmp_path / "on", "cosine", "slice-padded", True)
     assert pendings and all(not p.launched for p in pendings)
 
 
@@ -681,7 +681,7 @@ def test_a_failing_release_never_replaces_the_exception_in_flight(
     monkeypatch.setattr(compute, "_twopass_prepare", prepare)
     try:
         with pytest.raises(RuntimeError, match="phase B boom"):
-            _run(ds, tmp_path / "on", "cosine", "slice", True)
+            _run(ds, tmp_path / "on", "cosine", "slice-padded", True)
         # The ones nothing consumed: B(N)'s own (process_slice) and A(N+1)'s
         # (the driver). Every one of them was attempted despite the raises.
         left = [p for p in pendings if p.launched]
@@ -826,7 +826,7 @@ class _Order:
         monkeypatch.setattr(compute, "_merge_topk", merge)
 
 
-@pytest.mark.parametrize("mode", ["slice", "tiles"])
+@pytest.mark.parametrize("mode", ["slice-padded", "slice", "tiles"])
 def test_launch_precedes_the_previous_decision_and_decisions_see_the_fold(
     ds, tmp_path, small, monkeypatch, mode
 ):
@@ -879,13 +879,11 @@ def test_the_drivers_issue_a_of_the_next_slice_before_b(monkeypatch):
                      ("T", 8), ("A", 8), ("B", 4), ("B", 8)]
 
 
-@pytest.mark.parametrize("inline", ["1", "0"])
-def test_the_prefetch_driver_order_and_device_backlog(monkeypatch, inline):
-    """The CUDA ring driver against a fake GPU that only progresses when the
-    host waits: A(N+1) precedes B(N), staging keeps one in flight, and the
+def test_the_prefetch_driver_order_and_device_backlog(monkeypatch):
+    """The CUDA prefetch driver against a fake GPU that only progresses when
+    the host waits: A(N+1) precedes B(N), one copy is enqueued ahead, and the
     device backlog is bounded at FOUR corpus slices (two scored, one with its
     pass one queued, one prefetched) -- one deeper than unpipelined."""
-    monkeypatch.setenv("NOVA_BF_PREFETCH_INLINE", inline)
     calls = []
     submitted = completed = allocated = peak = 0
     stream = object()
@@ -909,18 +907,11 @@ def test_the_prefetch_driver_order_and_device_backlog(monkeypatch, inline):
 
     class Batch:
         def prefetch(self, r0, r1, device):
-            self.stage_prefetch(self.prepare_prefetch(r0, r1, device))
-
-        def prepare_prefetch(self, r0, r1, device):
             nonlocal allocated, peak
             allocated += 1
             peak = max(peak, allocated - completed)
             assert allocated - completed <= 4, "unbounded device backlog"
             calls.append(("P", r0))
-            return r0
-
-        def stage_prefetch(self, plan):
-            pass
 
         def transfer(self, r0, r1, device):
             calls.append(("T", r0))
@@ -937,23 +928,20 @@ def test_the_prefetch_driver_order_and_device_backlog(monkeypatch, inline):
 
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
     monkeypatch.setattr(torch.cuda, "Event", Event)
-    try:
+    compute._run_dense_prefetch_pipelined(
+        Batch(), [(0, 1), (1, 2), (2, 3)], "cuda", launch, process)
+    assert calls == [
+        ("P", 0), ("T", 0), ("W", 0), ("A", 0), ("P", 1),
+        ("T", 1), ("W", 1), ("A", 1), ("P", 2), ("B", 0),
+        ("T", 2), ("W", 2), ("A", 2), ("B", 1),
+        ("B", 2),
+    ], calls
+    for count in (64, 1, 2, 9):
         compute._run_dense_prefetch_pipelined(
-            Batch(), [(0, 1), (1, 2), (2, 3)], "cuda", launch, process)
-        assert calls == [
-            ("P", 0), ("T", 0), ("W", 0), ("A", 0), ("P", 1),
-            ("T", 1), ("W", 1), ("A", 1), ("P", 2), ("B", 0),
-            ("T", 2), ("W", 2), ("A", 2), ("B", 1),
-            ("B", 2),
-        ], calls
-        for count in (64, 1, 2, 9):
-            compute._run_dense_prefetch_pipelined(
-                Batch(), [(i, i + 1) for i in range(count)], "cuda",
-                launch, process)
-            assert submitted == completed == allocated
-        assert peak == 4
-    finally:
-        compute._close_dense_staging()
+            Batch(), [(i, i + 1) for i in range(count)], "cuda",
+            launch, process)
+        assert submitted == completed == allocated
+    assert peak == 4
 
 
 # --- 4. config, env and manifest ------------------------------------------------
@@ -998,7 +986,7 @@ def test_the_manifest_records_the_policy_and_consistent_counters(
 def test_the_env_override_reaches_the_run_and_the_manifest(ds, tmp_path, small,
                                                           monkeypatch):
     monkeypatch.setenv("NOVA_BF_PIPELINE_PASS_ONE", "1")
-    _, st = _run(ds, tmp_path / "e", "dot", "slice", False)
+    _, st = _run(ds, tmp_path / "e", "dot", "slice-padded", False)
     assert st["pipeline_used"] > 0 and st["pipeline_pass_one"] is True
     doc = json.loads(next((tmp_path / "e").rglob("*manifest*/*.json")).read_text())
     assert doc["params"]["pipeline_pass_one"] is True
@@ -1008,19 +996,18 @@ def test_the_env_override_reaches_the_run_and_the_manifest(ds, tmp_path, small,
 
 
 # Device-shape fixture: d=128, 1024-row slices, k=10. The query height is per
-# mode. Slice mode re-scores the live rows with ONE padded GEMM whose height
-# comes from the production ladder (`twopass.pad_candidates`: PAD_SMALL's
-# 2048/4096/5120, then PAD_FLOOR's 7168 and up, each kept only if it is below
-# the full height, and a height is a candidate only if it holds every live
-# row). At 512 queries every rung is >= the full height, so the only
-# candidate is the full height itself and every slice is scored plain ("no
-# useful query-row reduction") -- whatever the live fraction. At 8192 rows
-# (the production MIN_QUERY_ROWS) all four rungs 2048..7168 are below the
-# full height, but these Gaussian vectors keep ~60-65% of rows live, so only
-# 5120 and 7168 are reached (on CPU: four slices at 7168, three at 5120). No
-# ladder is patched, so these are the production heights. Tiles mode needs
-# no padded height and keeps the small, fast 512-row shape.
-DEVICE_NQ = {"slice": 8192, "tiles": 512}
+# mode. `slice-padded` mode re-scores the live rows with ONE padded GEMM whose
+# height comes from the production ladder (`twopass.pad_candidates`:
+# PAD_SMALL's 2048/4096/5120, then PAD_FLOOR's 7168 and up, each kept only if
+# it is below the full height, and a height is a candidate only if it holds
+# every live row). 512 queries are below `PADDED_MIN_QUERY_ROWS`, so the
+# group would be scored in one pass. At 8192 rows (the floor) all four rungs
+# 2048..7168 are below the full height, but these Gaussian vectors keep ~60-65% of rows
+# live, so only 5120 and 7168 are reached (on CPU: four slices at 7168, three
+# at 5120). No ladder is patched, so these are the production heights.
+# `slice` and `tiles` need no padded height and keep the small, fast 512-row
+# shape.
+DEVICE_NQ = {"slice-padded": 8192, "slice": 512, "tiles": 512}
 
 
 def _device_shape_data(tmp_path, nq):
@@ -1045,7 +1032,6 @@ def _device_shape_data(tmp_path, nq):
 def _device_shape_runs(tmp_path, monkeypatch, mode, metric, one_pass=False):
     """Unpipelined then pipelined run over `_device_shape_data`, and with
     `one_pass` also the two-pass-off run (returned last)."""
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 256)
     monkeypatch.setenv("NOVA_BF_TWOPASS_FORCE_ENGAGE", "1")
     monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
     monkeypatch.setenv("NOVA_BF_TWOPASS_TILE_THRESHOLD", "1.0")
@@ -1087,7 +1073,7 @@ def _assert_slice_mode_engaged(st):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-@pytest.mark.parametrize("mode", ["slice", "tiles"])
+@pytest.mark.parametrize("mode", ["slice-padded", "slice", "tiles"])
 @pytest.mark.parametrize("metric", ["cosine", "dot"])
 @pytest.mark.parametrize("pinned", ["2", "0"])
 def test_pipelined_is_byte_identical_on_cuda(tmp_path, monkeypatch, mode,
@@ -1102,7 +1088,7 @@ def test_pipelined_is_byte_identical_on_cuda(tmp_path, monkeypatch, mode,
     assert st_on["slices_fused"] > 0, st_on
     assert st_on["audit_violations"] == 0, st_on
     _assert_identical(on, off, st_on, st_off, f"cuda/{mode}/{metric}")
-    if mode == "slice":
+    if mode == "slice-padded":
         # A real row reduction, and through `_verify_shape`'s padded heights
         # the output is the one-pass output, byte for byte.
         _assert_slice_mode_engaged(st_on)
@@ -1124,7 +1110,7 @@ def test_the_device_shape_engages_slice_mode(tmp_path, monkeypatch, metric):
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
     monkeypatch.setenv("NOVA_BF_DEVICE", "cpu")
     off, st_off, on, st_on, base = _device_shape_runs(
-        tmp_path, monkeypatch, "slice", metric, one_pass=True)
+        tmp_path, monkeypatch, "slice-padded", metric, one_pass=True)
     assert st_on["pipeline_used"] > 0, st_on
     _assert_slice_mode_engaged(st_on)
     _assert_identical(on, off, st_on, st_off, f"cpu/slice/{metric}")
@@ -1173,7 +1159,7 @@ _DEGENERATE_REASONS = {"corpus norm", "corpus overflow", "all rows refused"}
 
 
 @pytest.mark.parametrize("metric", ["cosine", "dot"])
-@pytest.mark.parametrize("mode", ["slice", "tiles"])
+@pytest.mark.parametrize("mode", ["slice-padded", "slice", "tiles"])
 def test_guard_refused_slices_prune_nothing_and_match_one_pass(
     ds_degenerate, tmp_path, small, monkeypatch, metric, mode
 ):
@@ -1196,7 +1182,7 @@ def test_guard_refused_slices_prune_nothing_and_match_one_pass(
                     abs_tol=tol)
 
 
-@pytest.mark.parametrize("mode", ["slice", "tiles"])
+@pytest.mark.parametrize("mode", ["slice-padded", "slice", "tiles"])
 def test_each_degenerate_slice_is_refused_with_its_own_reason(
     ds_degenerate, tmp_path, small, monkeypatch, mode
 ):
@@ -1265,7 +1251,7 @@ def _install_read_counter(monkeypatch, state):
     monkeypatch.setattr(torch.Tensor, "to", to)
 
 
-@pytest.mark.parametrize("mode", ["slice", "tiles"])
+@pytest.mark.parametrize("mode", ["slice-padded", "slice", "tiles"])
 @pytest.mark.parametrize("metric", ["cosine", "dot"])
 def test_phase_a_reads_nothing_back(ds_degenerate, tmp_path, small,
                                     monkeypatch, metric, mode):
@@ -1356,7 +1342,7 @@ def _zero_rows_ds(tmp_path):
     return {"cdir": str(cdir), "qpath": str(qpath)}
 
 
-@pytest.mark.parametrize("mode", ["slice", "tiles"])
+@pytest.mark.parametrize("mode", ["slice-padded", "slice", "tiles"])
 @pytest.mark.parametrize("kind", ["oom", "error"])
 def test_a_launch_failure_on_a_refused_slice_changes_nothing(
     tmp_path, small, monkeypatch, mode, kind
@@ -1384,7 +1370,7 @@ def test_a_launch_failure_on_a_refused_slice_changes_nothing(
     _assert_identical(on, off, st_on, st_off, f"{mode}/{kind}")
 
 
-@pytest.mark.parametrize("mode", ["slice", "tiles"])
+@pytest.mark.parametrize("mode", ["slice-padded", "slice", "tiles"])
 def test_a_fused_failure_on_a_refused_slice_keeps_the_kernel_on(
     tmp_path, small, monkeypatch, mode
 ):
@@ -1415,7 +1401,7 @@ def test_a_fused_failure_on_a_refused_slice_keeps_the_kernel_on(
         assert twopass._FUSE_OFF == "kernel boom", pipeline
 
 
-@pytest.mark.parametrize("mode", ["slice", "tiles"])
+@pytest.mark.parametrize("mode", ["slice-padded", "slice", "tiles"])
 def test_a_discard_reads_nothing_back(ds_degenerate, tmp_path, small,
                                       monkeypatch, mode):
     """The hint flipping to plain discards a launch; telling whether it was
@@ -1445,13 +1431,12 @@ def test_a_discard_reads_nothing_back(ds_degenerate, tmp_path, small,
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-@pytest.mark.parametrize("mode", ["slice", "tiles"])
+@pytest.mark.parametrize("mode", ["slice-padded", "slice", "tiles"])
 @pytest.mark.parametrize("metric", ["cosine", "dot"])
 def test_phase_a_never_synchronises_on_cuda(tmp_path, monkeypatch, mode,
                                             metric):
     """torch's own sync detector around every `_twopass_launch` of a real
     pipelined CUDA run, a zero corpus row included (a refused slice)."""
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 256)
     monkeypatch.setenv("NOVA_BF_TWOPASS_FORCE_ENGAGE", "1")
     monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
     monkeypatch.setenv("NOVA_BF_TWOPASS_TILE_THRESHOLD", "1.0")
@@ -1502,7 +1487,7 @@ def test_phase_a_never_synchronises_on_cuda(tmp_path, monkeypatch, mode,
 
 
 
-@pytest.mark.parametrize("mode", ["slice", "tiles"])
+@pytest.mark.parametrize("mode", ["slice-padded", "slice", "tiles"])
 def test_a_flag_a_refused_launch_flipped_stays_if_a_later_launch_used_it(
     ds, tmp_path, small, monkeypatch, mode
 ):

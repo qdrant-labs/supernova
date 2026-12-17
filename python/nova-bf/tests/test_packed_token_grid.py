@@ -472,3 +472,56 @@ def test_indexing_a_mask_with_an_integer_says_why():
     # the constructor's ndim check rather than claim the axis was dropped.
     with pt.raises(ValueError, match="2-D uint8"):
         m[True]
+
+
+# --- native scanner vs the Arrow fallback, whole function -------------------
+
+
+_TEXT_ALPH = (list("abcXYZ019 ,._-/:!?\n\t")
+              + ["é", "É", "İ", "ı", "K", "中", "文", "́", "ß", "🙂", "Σ", "σ", "ς"])
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_native_and_arrow_token_grids_are_byte_identical(seed, monkeypatch):
+    """`_token_row_masks` with the native scanner (bits set in place) against
+    the Arrow fallback (bool grid + packbits): random row counts off the byte
+    grid, nulls, empty strings, non-ASCII text, 0/1/many tokens, multi-chunk
+    input, unaligned batch sizes, serial and pooled execution."""
+    from nova_bf import nativetok
+    from nova_bf.tokenize import tokenize_many
+    if not nativetok.available():
+        pytest.skip(f"nova_textscan unavailable: {nativetok.unavailable_reason()}")
+
+    rng = np.random.default_rng(9000 + seed)
+    n = int(rng.choice([1, 5, 8, 13, 100, 1003, int(rng.integers(1, 3000))]))
+    rows = []
+    for _ in range(n):
+        u = rng.random()
+        if u < 0.07:
+            rows.append(None)
+        elif u < 0.12:
+            rows.append("")
+        else:
+            rows.append("".join(rng.choice(_TEXT_ALPH, size=int(rng.integers(0, 50)))))
+    seen = sorted({t for toks in tokenize_many([r for r in rows if r])
+                   for t in (toks or [])})
+    k = int(rng.choice([0, 1, 3, 50]))
+    tokens = set(rng.choice(seen, size=min(k, len(seen)), replace=False).tolist()) if seen else set()
+    if k and rng.random() < 0.3:
+        tokens.add("zzznowhere")
+    cuts = sorted(rng.choice(np.arange(1, n), size=min(3, n - 1), replace=False).tolist()) if n > 1 else []
+    parts = np.split(np.arange(n), cuts)
+    col = pa.chunked_array([pa.array([rows[i] for i in p], type=pa.large_string()) for p in parts])
+    batch = int(rng.choice([8, 13, 64, 1001, 4096]))
+    monkeypatch.setattr(F, "_scan_batch_rows", lambda *a, **kw: batch)
+
+    def build(pool):
+        return _token_row_masks(col, tokens, n, pool).packed
+
+    monkeypatch.setenv("NOVA_BF_NO_NATIVE_TOKENIZER", "1")
+    want = build(None)
+    monkeypatch.delenv("NOVA_BF_NO_NATIVE_TOKENIZER")
+    assert nativetok.prepare(sorted(tokens) or ["x"]) is not None
+    np.testing.assert_array_equal(build(None), want)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        np.testing.assert_array_equal(build(pool), want)

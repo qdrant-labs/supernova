@@ -10,6 +10,8 @@
 
 corpus:
   path: s3://my-bucket/corpus/          # parquet file or directory
+  # s3: {anonymous: true}               # public bucket: unsigned reads. Omit for
+  #                                     # the default AWS credential chain.
   dense_column: dense_embedding
   # sparse_column: sparse_embedding     # for vector_type: sparse
   # multivector_column: multivector_embedding   # for vector_type: multivector
@@ -23,6 +25,9 @@ queries:
 
 output:
   path: s3://my-bucket/eval/            # must be shared (s3://) for a fleet run
+  # s3: {access_key_id: ..., secret_access_key: ..., session_token: ...}
+  #                                     # credentials for this path only (pass them
+  #                                     # as env vars; see the docs' "S3 access")
 
 params:
   # Fleet runs: ranks share their running top-k thresholds so each prunes
@@ -34,6 +39,9 @@ params:
   # id (lower corpus.id_column, survives re-sharding the corpus).
   tiebreak: ordinal
   two_pass: auto                        # exact pruning; `off` = plain fp32 scoring
+  # Per-query text filters: per-file budget for each distinct-phrase table the
+  # GPU combines; above it phrases are combined on the CPU (slower, a warning).
+  combo_parts_max_bytes: 2147483648
 
 searches:                               # all searches share one corpus scan
   - name: dense                         # optional; goes into the output filename

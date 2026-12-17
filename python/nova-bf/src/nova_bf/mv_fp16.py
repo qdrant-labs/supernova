@@ -23,6 +23,7 @@ semantics being pruned against.
 from __future__ import annotations
 
 import logging
+import math
 
 logger = logging.getLogger(__name__)
 
@@ -340,6 +341,29 @@ def certify(dim: int, device) -> str | None:
     return twopass.certify_closed_form(dim, device, rowmax_fn=_probe_rowmax)
 
 
+def tf32_reason(device) -> str | None:
+    """Reason TF32 rules out pruning on `device` right now, or `None`.
+
+    TF32 makes CUDA float32 matmuls round their inputs to fewer mantissa bits.
+    The survivors are rescored, and the thresholds were set, by float32
+    matmuls, and the allowance is proved only for true IEEE float32 there, so
+    under TF32 the prune must not run. The flag changes nothing off CUDA, so
+    other devices pass, as in the dense two-pass guard.
+
+    The torch flag is process-global and can change after a device was
+    certified, so callers read it live on every slice instead of caching the
+    answer with the certification.
+    """
+    import torch
+
+    if not str(device).startswith("cuda"):
+        return None
+    if torch.backends.cuda.matmul.allow_tf32:
+        return ("params.allow_tf32 is enabled, and the float16 prune's error "
+                "bound assumes the non-TF32 float32 path")
+    return None
+
+
 def _probe_rowmax(Qh, Ch, cs):
     """Adapt the ragged kernel to `twopass.probe_accumulation`.
 
@@ -416,8 +440,10 @@ def norm_upper(x) -> float:
             return v                        # NaN propagates; callers refuse
         n = max(n, v)
     # gamma_n = n*u / (1 - n*u) with u = 2^-53, binary64's unit roundoff.
-    k = (int(x.shape[1]) + 2) * 2.0 ** -53
-    return n * (1.0 + k / (1.0 - k)) * (1.0 + 2.0 ** -40)
+    # `ldexp` gives the powers of two exactly by definition, where `**` would
+    # rely on the C library's `pow`.
+    k = (int(x.shape[1]) + 2) * math.ldexp(1.0, -53)
+    return n * (1.0 + k / (1.0 - k)) * (1.0 + math.ldexp(1.0, -40))
 
 
 def slack(q_tokens, q_norm_max: float, d_norm_max: float, dim: int):
@@ -547,6 +573,12 @@ def _pruned_maxsim_scores(q_flat, c_flat, q_offsets, doc_offsets, thresholds,
     if n_rows == 0 or c_flat.shape[0] == 0 or q_flat.shape[0] == 0:
         return out, torch.ones((n_q, n_rows), dtype=torch.bool, device=dev), None
 
+    # Checked here as well as in `Fp16State`, and regardless of `certified`:
+    # a certification done earlier says nothing about the TF32 flag now, and
+    # this is the one function every pruning caller goes through.
+    if tf32_reason(dev):
+        return None
+
     if not certified:
         reason = certify(int(c_flat.shape[1]), dev)
         if reason:
@@ -598,7 +630,7 @@ class Fp16State:
     """
 
     __slots__ = (
-        "_certified_dims", "_failed", "_q_cache", "_warned",
+        "_certified_dims", "_failed", "_q_cache", "_warned", "_tf32_warned",
         "min_prune_rate", "_latched", "_good", "_bad",
     )
 
@@ -622,6 +654,7 @@ class Fp16State:
         # Cache by tensor identity and in-place version to detect replacement or mutation.
         self._q_cache: list = []
         self._warned = False
+        self._tf32_warned = False
 
         # Prune-rate floor used by the throughput gate.
         self.min_prune_rate = rate
@@ -633,6 +666,18 @@ class Fp16State:
 
     def _ensure_certified(self, dim: int, device) -> bool:
         key = (dim, str(device))
+        # Read live before the cached answers below: the TF32 flag can be
+        # switched on after this key certified. The refusal is recorded with
+        # the certification refusals so the run summary names it.
+        reason = tf32_reason(device)
+        if reason:
+            self._failed.setdefault(key, reason)
+            if not self._tf32_warned:
+                self._tf32_warned = True
+                logger.warning(
+                    "float16 multivector prune is off for this run: %s. "
+                    "Falling back to ordinary unpruned scoring.", reason)
+            return False
         if key in self._certified_dims:
             return True
         if key in self._failed:

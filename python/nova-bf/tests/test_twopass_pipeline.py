@@ -10,14 +10,14 @@ level at which the pieces are wired the way a run wires them — a direct
 tensor-level test would re-implement `process_slice` and pin the
 re-implementation instead.
 
-The two-pass thresholds are scaled down (`PAD_QUANTUM`/`PAD_FLOOR`,
-`MIN_QUERY_ROWS`) so a fixture-sized run reaches the path at all; nothing else
-is changed.
+The two-pass thresholds are scaled down (`PAD_QUANTUM`/`PAD_FLOOR`) so a
+fixture-sized run reaches the padded path at all; nothing else is changed.
 """
 
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -39,8 +39,8 @@ from nova_bf.config import (
     SearchSpec,
 )
 
-# DIM is 64 and not 32 because the closed-form bound's P6 requires
-# `64 <= d <= 2**20`: Lemma 2' needs `d >= 64` for its block count, and below
+# DIM is 64 and not 32 because the closed-form bound admits only
+# `64 <= d <= 2**20`: the accumulation model needs `d >= 64` for its block count, and below
 # it there is no bound to evaluate, so `upper_bounds` refuses every row and the
 # two-pass never engages. A fixture under the floor would test nothing.
 DIM, K, NQ = 64, 5, 64
@@ -109,38 +109,37 @@ def _cfg(ds, out, metric="cosine", tiebreak="ordinal") -> BruteForceConfig:
 
 
 # The pass-two mode the current test runs in; see `_small_twopass`.
-MODE = "slice"
+MODE = "slice-padded"
 
 
 TILES_TOL = tolerance(DIM, NORM_MAX ** 2)
 
 
 def _same(got, want, label=""):
-    """Byte identity in slice mode; near-tie-aware equality in tiles mode,
-    within the gamma_d bound on its summation-order difference (see
-    `twopass_compare`)."""
+    """Byte identity in `slice-padded` mode; near-tie-aware equality in the
+    `slice` and `tiles` modes, within the gamma_d bound on their
+    summation-order difference (see `twopass_compare`)."""
     assert_same(MODE, got, want, label, abs_tol=TILES_TOL)
 
 
-@pytest.fixture(autouse=True, params=["slice", "tiles"])
+@pytest.fixture(autouse=True, params=["slice-padded", "slice", "tiles"])
 def _small_twopass(monkeypatch, request):
     """Scale the two-pass down to fixture size, in each pass-two mode.
 
     `PAD_FLOOR` / `PAD_QUANTUM` are the GEMM heights that keep cuBLAS on one
-    kernel; `MIN_QUERY_ROWS` is the height below which pass one cannot pay for
-    itself. Neither is a correctness parameter.
+    kernel in `slice-padded` mode. Not a correctness parameter.
 
-    Every test runs in both `params.two_pass_rescore` modes (set through
+    Every test runs in every `params.two_pass_rescore` mode (set through
     `NOVA_BF_TWOPASS_RESCORE`, which overrides the config) unless marked
-    `slice_only` -- for the padded-height machinery tiles mode never uses.
+    `slice_only` -- for the padded-height machinery only `slice-padded` uses.
     Tiles mode shrinks `CPU_TILE` to 16 so a 64-row fixture slice has four
     tiles, and opens its own engage gate as `NOVA_BF_TWOPASS_THRESHOLD` opens
     slice mode's.
     """
     global MODE
     MODE = request.param
-    if MODE == "tiles" and request.node.get_closest_marker("slice_only"):
-        pytest.skip("slice-mode machinery (padded heights / verification)")
+    if MODE != "slice-padded" and request.node.get_closest_marker("slice_only"):
+        pytest.skip("slice-padded machinery (padded heights / verification)")
     if MODE == "tiles":
         monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "tiles")
         monkeypatch.setenv("NOVA_BF_TWOPASS_TILE_THRESHOLD", "1.0")
@@ -150,11 +149,11 @@ def _small_twopass(monkeypatch, request):
         monkeypatch.setattr(twopass, "TILE_CROSSOVER", 1.0)
     else:
         # Pinned, not left to the default (`tiles` since 2026-10-17).
-        monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice")
+        monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", MODE)
     monkeypatch.setattr(twopass, "PAD_QUANTUM", 8)
     monkeypatch.setattr(twopass, "PAD_FLOOR", 8)
     monkeypatch.setattr(twopass, "PAD_SMALL", ())
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 16)
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 1)
     monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
     # `_verify_shape` stays ON. It is the guard the byte-identity of these
@@ -652,18 +651,15 @@ def test_every_distinct_execution_configuration_is_certified_separately(
         _same(pq.read_table(x[0]), pq.read_table(y[0]), name)
 
 
-def test_a_dense_batch_can_never_have_two_eligible_score_groups(ds, tmp_path):
+def test_each_eligible_score_group_is_certified_on_its_own(ds, tmp_path):
     """Why certifying per configuration is enough on the score-group axis.
 
-    Two facts combine. A score key is `(metric, scale_in_packer)`, so a batch
-    scored by one metric collapses to ONE key. And a dense batch scored by two
-    or more DISTINCT metrics has `share_gram` set — the two metrics are derived
-    from a single shared raw Gram — which the two-pass refuses outright,
-    because it narrows the query axis and the two cannot then share a matrix.
-
-    So a dense batch either has one eligible group or none. If a future change
-    lets two eligible groups coexist, this test fails and the coverage
-    argument needs revisiting.
+    A score key is `(metric, scale_in_packer)`, so a batch scored by one metric
+    collapses to ONE key and ONE certified configuration. A dense batch scored
+    by two DISTINCT metrics (`share_gram`) used to be refused outright; it now
+    has two eligible groups, and `_tp_cert_key` carries the group's member key,
+    so each is certified as its own configuration -- neither prunes on the
+    other's evidence.
     """
     def build(out, searches):
         out.mkdir()
@@ -687,8 +683,7 @@ def test_a_dense_batch_can_never_have_two_eligible_score_groups(ds, tmp_path):
         f"one metric produced {st_one['certified_configs']} configurations; "
         f"the score key was expected to collapse to one: {st_one}")
 
-    # Two metrics: `share_gram`, refused wholesale — so the two-pass never
-    # sees two groups, and never prunes one on another's evidence.
+    # Two metrics: `share_gram`, two eligible groups, two certifications.
     two = tmp_path / "two_metrics"
     twopass.reset()
     run_compute(build(two, [SearchSpec(name="cos", metric="cosine", k=K),
@@ -696,11 +691,254 @@ def test_a_dense_batch_can_never_have_two_eligible_score_groups(ds, tmp_path):
                 num_jobs=1, job_rank=0)
     st_two = twopass.stats()
     assert st_two["groups_seen"] > 0
-    assert st_two["groups_refused"] == st_two["groups_seen"], (
-        f"a batch with two distinct metrics was admitted; `share_gram` was "
-        f"expected to refuse every one: {st_two}")
-    assert st_two["slices_twopass"] == 0
-    assert st_two["certified_configs"] == 0
+    assert st_two["groups_refused"] == 0, st_two
+    assert st_two["groups_shared_gram"] == st_two["groups_seen"], st_two
+    assert st_two["slices_twopass"] > 0
+    assert st_two["certified_configs"] == 2, (
+        f"two score groups produced {st_two['certified_configs']} certified "
+        f"configurations: {st_two}")
+
+
+def _multi_cfg(ds, out, metrics, **params):
+    """One search per entry of `metrics` over one dense column, plus (for the
+    first metric) a contiguous row-subset member, so a multi-metric dense batch
+    group sets `share_gram`."""
+    out.mkdir(parents=True, exist_ok=True)
+    searches = [SearchSpec(name=mt[:3], metric=mt, k=K) for mt in metrics]
+    searches.append(SearchSpec(name=f"{metrics[0][:3]}half", metric=metrics[0],
+                               k=K, rows={"column": "qset", "isin": ["b"]}))
+    return BruteForceConfig(
+        corpus=CorpusConfig(path=ds["cdir"], id_column="id"),
+        queries=QueriesConfig(path=ds["qpath"], id_column="qid",
+                              payload_fields=["qset"]),
+        output=OutputConfig(path=str(out)),
+        params=ParamsConfig(io_workers=1, dense_batch_size=BATCH, **params),
+        searches=searches)
+
+
+def _multi_tables(out, cfg):
+    return _tables(out, names=[s.name for s in cfg.searches])
+
+
+def _spy_plans(monkeypatch):
+    """Count the score keys `_twopass_prepare` returned a plan for."""
+    from collections import Counter
+
+    from nova_bf import compute as compute_mod
+
+    planned = Counter()
+    real = compute_mod._twopass_prepare
+
+    def spy(*a, **kw):
+        got = real(*a, **kw)
+        planned.update(got.keys())
+        return got
+
+    monkeypatch.setattr(compute_mod, "_twopass_prepare", spy)
+    return planned
+
+
+@pytest.mark.parametrize("metrics", [("cosine", "dot"), ("dot", "cosine")])
+def test_multi_metric_dense_engages_two_pass_for_every_eligible_group(
+    ds, tmp_path, monkeypatch, metrics
+):
+    """A dense batch group with >1 distinct metric (`share_gram`) used to be
+    refused wholesale, silently turning the fp16 two-pass off for every search
+    on that vector. Now each eligible (metric, scaling) score group gets its
+    own pass one; a slice on which any group goes plain is scored entirely
+    from the one shared Gram.
+
+    Outputs equal the two-pass-off run (itself the shared-Gram run), byte for
+    byte in slice mode.
+    """
+    planned = _spy_plans(monkeypatch)
+    cfg_on = _multi_cfg(ds, tmp_path / "on", metrics)
+    twopass.reset()
+    run_compute(cfg_on, num_jobs=1, job_rank=0)
+    st = twopass.stats()
+
+    eligible = {(mt, mt == "cosine") for mt in metrics}
+    assert st["groups_shared_gram"] > 0, f"share_gram never set: {st}"
+    assert st["groups_shared_gram_twopass"] == st["groups_shared_gram"], st
+    assert st["groups_refused"] == 0, st
+    assert set(planned) == eligible, (
+        f"two-pass planned {sorted(planned)}, expected every eligible group "
+        f"{sorted(eligible)}")
+    assert st["certified_configs"] >= len(eligible), st
+    assert st["rows_live"] < st["rows_full"], f"nothing pruned: {st}"
+
+    cfg_off = _multi_cfg(ds, tmp_path / "off", metrics)
+    monkeypatch.setenv("NOVA_BF_NO_TWOPASS", "1")
+    twopass.reset()
+    run_compute(cfg_off, num_jobs=1, job_rank=0)
+    monkeypatch.delenv("NOVA_BF_NO_TWOPASS")
+    assert twopass.stats()["slices_twopass"] == 0
+
+    got = _multi_tables(tmp_path / "on", cfg_on)
+    want = _multi_tables(tmp_path / "off", cfg_off)
+    for name in want:
+        _same(got[name], want[name], f"{metrics}/{name}")
+
+
+def test_multi_metric_two_pass_matches_single_metric_runs(ds, tmp_path,
+                                                          monkeypatch):
+    """Dot and cosine through the shared batch group equal their SOLO runs
+    (unshared `_scores`, two-pass off), byte for byte in slice mode: the
+    shared derivation and the two-pass both reproduce `_scores` exactly."""
+    cfg = _multi_cfg(ds, tmp_path / "multi", ("cosine", "dot"))
+    twopass.reset()
+    run_compute(cfg, num_jobs=1, job_rank=0)
+    assert twopass.stats()["slices_twopass"] > 0
+    got = _multi_tables(tmp_path / "multi", cfg)
+
+    monkeypatch.setenv("NOVA_BF_NO_TWOPASS", "1")
+    for mt in ("cosine", "dot"):
+        solo = _multi_cfg(ds, tmp_path / f"solo_{mt}", (mt,))
+        twopass.reset()
+        run_compute(solo, num_jobs=1, job_rank=0)
+        assert twopass.stats()["groups_shared_gram"] == 0
+        want = _multi_tables(tmp_path / f"solo_{mt}", solo)
+        _same(got[mt[:3]], want[mt[:3]], f"multi vs solo {mt}")
+        if mt == "cosine":
+            _same(got["coshalf"], want["coshalf"], "multi vs solo coshalf")
+
+
+@pytest.mark.parametrize("how", ["cpu_without_debug_env", "no_twopass_env",
+                                 "config_off", "below_the_padded_floor"])
+def test_shared_gram_is_kept_where_no_group_can_two_pass(
+    ds, tmp_path, monkeypatch, how
+):
+    """Where no score group is two-pass eligible, a multi-metric batch group
+    keeps the shared Gram: ONE raw GEMM per slice serves every metric."""
+    from nova_bf import compute as compute_mod
+
+    params = {}
+    if how == "cpu_without_debug_env":
+        # This case is about the CPU default: on a GPU box run_compute would
+        # pick CUDA, where two-pass is (correctly) on.
+        monkeypatch.setenv("NOVA_BF_DEVICE", "cpu")
+        monkeypatch.delenv("NOVA_BF_TWOPASS_ON_CPU")
+    elif how == "no_twopass_env":
+        monkeypatch.setenv("NOVA_BF_NO_TWOPASS", "1")
+    elif how == "config_off":
+        params["two_pass"] = "off"
+    else:
+        # `slice-padded` below its query floor.
+        monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice-padded")
+        monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", NQ + 1)
+
+    built = []
+    real_score = compute_mod.DenseBatchSlice.score
+
+    def score(self, Q, metric, *a, **kw):
+        had = self._raw is not None
+        out = real_score(self, Q, metric, *a, **kw)
+        if self.share_gram and not had and self._raw is not None:
+            built.append(metric)
+        return out
+
+    monkeypatch.setattr(compute_mod.DenseBatchSlice, "score", score)
+    cfg = _multi_cfg(ds, tmp_path / how, ("cosine", "dot"), **params)
+    twopass.reset()
+    run_compute(cfg, num_jobs=1, job_rank=0)
+    st = twopass.stats()
+    assert st["groups_shared_gram"] > 0, st
+    assert st["groups_shared_gram_twopass"] == 0, st
+    assert st["slices_twopass"] == 0, st
+    # 8 files x 200 rows at a 64-row step = 4 slices per file.
+    assert len(built) == 8 * 4, (
+        f"{len(built)} shared Grams built, expected one per slice: {built}")
+
+
+@pytest.mark.parametrize("metrics", [("cosine", "euclidean"),
+                                     ("cosine", "dot", "euclidean")])
+def test_a_member_that_needs_the_full_gram_keeps_the_two_pass_off(
+    ds, tmp_path, monkeypatch, metrics
+):
+    """Euclidean is never two-pass eligible and is scored from the full shared
+    Gram on EVERY slice; cosine/dot then derive from that Gram for one divide,
+    so pruning them would only add a pass one and a narrowed exact GEMM. The
+    batch group keeps the two-pass off (recorded as `groups_shared_gram_kept`)
+    and every output, euclidean's Gram-derived bits included, is unchanged."""
+    planned = _spy_plans(monkeypatch)
+    cfg = _multi_cfg(ds, tmp_path / "on", metrics)
+    twopass.reset()
+    run_compute(cfg, num_jobs=1, job_rank=0)
+    st = twopass.stats()
+    assert not planned, planned
+    assert st["slices_twopass"] == 0, st
+    assert st["groups_shared_gram_kept"] == st["groups_shared_gram"] > 0, st
+    got = _multi_tables(tmp_path / "on", cfg)
+
+    monkeypatch.setenv("NOVA_BF_NO_TWOPASS", "1")
+    ref = _multi_cfg(ds, tmp_path / "off", metrics)
+    twopass.reset()
+    run_compute(ref, num_jobs=1, job_rank=0)
+    want = _multi_tables(tmp_path / "off", ref)
+    for name in want:
+        assert got[name].equals(want[name]), name
+
+
+def _identity(st):
+    return (st["slices_fused"] + st["slices_unfused"],
+            st["slices_twopass"] + st["slices_discarded"])
+
+
+@pytest.mark.parametrize("metrics", [("cosine", "dot"), ("dot", "cosine")])
+def test_a_refusal_in_the_second_group_keeps_the_counter_identity(
+    ds, tmp_path, monkeypatch, metrics
+):
+    """`_twopass_prepare` abandons the whole slice when a LATER group's
+    certification refuses; the earlier group's built plan is then dropped and
+    must be booked as discarded, or the manifest's identity breaks."""
+    from nova_bf import compute as compute_mod
+
+    real = compute_mod._certify_two_pass
+
+    def cert(Q, Cb, metric, *a, **kw):
+        got = real(Q, Cb, metric, *a, **kw)
+        if metric == metrics[1] and got is None:
+            return "test: refuse the second group"
+        return got
+
+    monkeypatch.setattr(compute_mod, "_certify_two_pass", cert)
+    cfg = _multi_cfg(ds, tmp_path / "on", metrics)
+    twopass.reset()
+    run_compute(cfg, num_jobs=1, job_rank=0)
+    ran, booked = _identity(twopass.stats())
+    assert ran == booked, (ran, booked)
+    got = _multi_tables(tmp_path / "on", cfg)
+    monkeypatch.setenv("NOVA_BF_NO_TWOPASS", "1")
+    ref = _multi_cfg(ds, tmp_path / "off", metrics)
+    twopass.reset()
+    run_compute(ref, num_jobs=1, job_rank=0)
+    want = _multi_tables(tmp_path / "off", ref)
+    for name in want:
+        _same(got[name], want[name], name)
+
+
+def test_a_disable_in_the_second_groups_audit_keeps_the_counter_identity(
+    ds, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("NOVA_BF_TWOPASS_DEAD_AUDIT", "1")
+    real = twopass.audit_decisions
+    calls = {"n": 0}
+
+    def audit(Q, Cb, metric, *a, **kw):
+        out = real(Q, Cb, metric, *a, **kw)
+        if metric == "dot":
+            calls["n"] += 1
+            if calls["n"] == 3:
+                twopass.disable("test: audit failure on the second group")
+        return out
+
+    monkeypatch.setattr(twopass, "audit_decisions", audit)
+    cfg = _multi_cfg(ds, tmp_path / "on", ("cosine", "dot"))
+    twopass.reset()
+    run_compute(cfg, num_jobs=1, job_rank=0)
+    assert calls["n"] >= 3, "the audit never reached the second group"
+    ran, booked = _identity(twopass.stats())
+    assert ran == booked, (ran, booked)
 
 
 def test_certification_actually_consults_the_accumulator_guard(
@@ -793,18 +1031,21 @@ def test_an_eligibility_refusal_is_distinguishable_in_the_manifest(
     That is the difference between "your config silently disabled the
     optimisation" and "the optimisation looked and decided not to bother".
     """
-    # The query-height floor, not TF32: `run_compute` sets `allow_tf32` from
-    # the config on its way in, so monkeypatching the torch flag here is
-    # overwritten before `_twopass_groups` ever reads it. This guard is a
-    # module constant the run does not touch.
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 10 ** 9)
+    # `slice-padded` below its query floor, not TF32:
+    # `run_compute` sets `allow_tf32` from the config on its way in, so
+    # monkeypatching the torch flag here is overwritten before
+    # `_twopass_groups` ever reads it. This guard reads module constants the
+    # run does not touch.
+    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice-padded")
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 10 ** 9)
     out = tmp_path / "refused"
     out.mkdir()
     twopass.reset()
     run_compute(_cfg(ds, out), num_jobs=1, job_rank=0)
     refused = twopass.stats()
 
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 16)
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 1)
+    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", MODE)
     ok = tmp_path / "eligible"
     ok.mkdir()
     twopass.reset()
@@ -1197,6 +1438,8 @@ def _groups_args(**over):
         batch=compute_mod.DenseCorpusBatch(
             np.random.default_rng(0).standard_normal((rows, dim), dtype=np.float32)),
         score_groups={("cosine", True): [0]},
+        # Unfiltered searches; only `.filter` is read.
+        specs=[SimpleNamespace(filter=None) for _ in range(4)],
         spec_Q=[Q],
         spec_q_norms=[Q.norm(dim=1)],
         spec_qsel=[None],
@@ -1213,7 +1456,6 @@ def _eligible(monkeypatch):
     import torch
 
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 4)
     torch.backends.cuda.matmul.allow_tf32 = False  # restored by conftest
     twopass.reset()
 
@@ -1320,17 +1562,23 @@ def test_a_non_float32_query_matrix_is_refused(_eligible, dtype):
              spec_q_norms=[Q.float().norm(dim=1)])
 
 
-def test_a_shared_gram_batch_is_refused(_eligible):
-    """The shared-Gram derivation caches one raw `Q @ Cb.T` across metrics; the
-    two-pass narrows the query axis, so the two cannot use the same matrix."""
-    args = _groups_args()
-    args["batch"].share_gram = True
+def test_a_shared_gram_batch_is_admitted(_eligible):
+    """The shared raw `Q @ Cb.T` is a lazy cache read only by one-pass
+    members; a two-pass plan never builds or reads it, so `share_gram` no
+    longer refuses an eligible group (dot AND cosine on one query matrix)."""
+    import torch
+
     from nova_bf import compute as compute_mod
 
-    assert compute_mod._twopass_groups(**_groups_args()), "control was refused"
-    assert compute_mod._twopass_groups(**args) == {}, (
-        "a share_gram batch was admitted; the narrowed pass two cannot share "
-        "the cached full-height Gram")
+    Q = torch.randn(64, 64, dtype=torch.float32)
+    n = Q.norm(dim=1)
+    args = _groups_args(score_groups={("cosine", True): [0], ("dot", False): [1],
+                                      ("euclidean", False): [2]},
+                        spec_Q=[Q, Q, Q], spec_q_norms=[n, None, n],
+                        spec_qsel=[None, None, None])
+    args["batch"].share_gram = True
+    got = compute_mod._twopass_groups(**args)
+    assert set(got) == {("cosine", True), ("dot", False)}, got
 
 
 def test_a_non_dense_corpus_batch_is_refused(_eligible):
@@ -1365,7 +1613,6 @@ def test_tf32_turns_the_two_pass_off_rather_than_widening_the_bound(monkeypatch)
     # the device solely via `str(device).startswith("cuda")`, so a string
     # reaches the branch that a CPU box otherwise cannot.
     args = _groups_args(device="cuda:0")
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 4)
 
     # Control: with TF32 off the group is eligible, or the assertion below
     # would pass for any reason at all.
@@ -1463,7 +1710,7 @@ def test_members_with_different_k_union_their_live_rows(ds, tmp_path, monkeypatc
     for out, on in ((out_on, True), (out_off, False)):
         out.mkdir(parents=True, exist_ok=True)
         if not on:
-            monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 1 << 30)
+            monkeypatch.setenv("NOVA_BF_NO_TWOPASS", "1")
         cfg = BruteForceConfig(
             corpus=CorpusConfig(path=ds["cdir"], id_column="id"),
             queries=QueriesConfig(path=str(qpath), id_column="qid",
@@ -1508,7 +1755,7 @@ def test_the_prune_counter_does_not_move_with_the_two_pass(ds, tmp_path, monkeyp
     def _launches(out, twopass_on):
         out.mkdir(parents=True, exist_ok=True)
         if not twopass_on:
-            monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 1 << 30)
+            monkeypatch.setenv("NOVA_BF_NO_TWOPASS", "1")
         twopass.reset()
         # A SMALL k and a SMALL batch, deliberately: the missing increment
         # lives on the fully-pruned-slice path, and the module's default
@@ -1547,23 +1794,42 @@ def test_the_prune_counter_does_not_move_with_the_two_pass(ds, tmp_path, monkeyp
         f"invisible")
 
 
-def test_a_query_matrix_below_the_minimum_height_is_refused(_eligible, monkeypatch):
-    """Below `MIN_QUERY_ROWS` the padded exact GEMM is most of the full one,
-    so pass one cannot pay for itself. Performance only — but it is also the
-    gate that decides whether any of this machinery runs at all, and every
-    other test in this file monkeypatches it, so nothing was checking that it
-    still works."""
+def test_slice_padded_refuses_a_group_below_its_query_floor(
+        _eligible, monkeypatch):
+    """`slice-padded` scores a group shorter than `PADDED_MIN_QUERY_ROWS` in
+    one pass; the other modes admit the same group."""
     from nova_bf import compute as compute_mod
 
-    # Control FIRST, at the fixture's low minimum — `_refuses` cannot be used
-    # here because raising the threshold is a global change that would refuse
-    # its control too, so the helper would fail for the wrong reason.
+    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice-padded")
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 64)    # == the 64-row Q
     assert compute_mod._twopass_groups(**_groups_args()), (
-        "control: the 64-row Q should be eligible at the fixture's minimum")
+        "control: the 64-row Q should be eligible at a floor of 64")
 
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 128)   # above the 64-row Q
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 65)
     assert compute_mod._twopass_groups(**_groups_args()) == {}, (
-        "a query matrix shorter than MIN_QUERY_ROWS was admitted")
+        "slice-padded admitted a group below its query floor")
+
+    for mode in ("slice", "tiles"):
+        monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", mode)
+        assert compute_mod._twopass_groups(**_groups_args()), mode
+
+
+@pytest.mark.parametrize("n_q", [1, 7])
+def test_any_query_height_is_admitted_without_padding(_eligible, monkeypatch, n_q):
+    """A one-row or seven-row matrix is eligible in the unpadded modes, and
+    refused by `slice-padded` at its production floor."""
+    import torch
+
+    from nova_bf import compute as compute_mod
+
+    Q = torch.randn(n_q, 64, dtype=torch.float32)
+    over = dict(spec_Q=[Q], spec_q_norms=[Q.norm(dim=1)])
+    for mode in ("slice", "tiles"):
+        monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", mode)
+        assert compute_mod._twopass_groups(**_groups_args(**over)), mode
+    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice-padded")
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 8192)
+    assert compute_mod._twopass_groups(**_groups_args(**over)) == {}
 
 
 def test_members_reading_different_query_matrices_are_refused(_eligible):
@@ -2013,7 +2279,9 @@ def ds_filt(tmp_path):
 
 def _cfg_filt(ds_filt, out):
     """One unfiltered search and one column-filtered search, same metric and
-    vector type, so they share a single dense score group and a single GEMM."""
+    vector type. They score as two dense batch groups
+    (`compute._batch_group_keys`), unless a test makes the filter count as
+    unfiltered, which puts them in one score group and one GEMM."""
     from nova_bf.config import Filter, FilterCondition
     return BruteForceConfig(
         corpus=CorpusConfig(path=ds_filt["cdir"], id_column="id"),
@@ -2050,6 +2318,9 @@ def test_a_column_filtered_member_is_skipped_by_the_audit_not_mis_graded(
     before it, deleting the skip entirely passed the whole suite.
     """
     monkeypatch.setenv("NOVA_BF_TWOPASS_DEAD_AUDIT", "1")
+    # The filtered search is a batch group of its own, which two-passes only
+    # with this knob; the unfiltered one is graded in its own group.
+    monkeypatch.setenv("NOVA_BF_TWOPASS_FILTERED", "1")
     out = tmp_path / "on"
     out.mkdir(parents=True, exist_ok=True)
     monkeypatch.delenv("NOVA_BF_NO_TWOPASS", raising=False)
@@ -2129,14 +2400,13 @@ def test_tf32_does_not_veto_the_cpu_opt_in_path(monkeypatch):
     precisely so a GPU-less suite can exercise this plumbing.
 
     That is the silent-non-engagement shape that has already cost this feature
-    two separate suites' worth of coverage — a d=16 parity fixture below P6,
+    two separate suites' worth of coverage — a d=16 parity fixture below the admitted dimensions,
     and an audit that reported zero violations over zero rows.
     """
     import torch
     from nova_bf import compute as compute_mod
 
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 4)
     torch.backends.cuda.matmul.allow_tf32 = True  # restored by conftest
 
     assert compute_mod._twopass_groups(**_groups_args(device="cpu")), (
@@ -2177,7 +2447,6 @@ def test_only_a_contiguous_unit_stride_query_block_is_admitted(
     from nova_bf import compute as compute_mod
 
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 4)
 
     assert compute_mod._twopass_groups(**_groups_args(spec_qsel=[slice(0, 8)])), (
         "control: a plain forward block must be admitted")
@@ -2198,12 +2467,9 @@ def test_a_numpy_built_slice_is_still_admitted():
     import os
     os.environ["NOVA_BF_TWOPASS_ON_CPU"] = "1"
     try:
-        real_min = twopass.MIN_QUERY_ROWS
-        twopass.MIN_QUERY_ROWS = 4
         got = compute_mod._twopass_groups(
             **_groups_args(spec_qsel=[slice(np.int64(0), np.int64(8))]))
     finally:
-        twopass.MIN_QUERY_ROWS = real_min
         os.environ.pop("NOVA_BF_TWOPASS_ON_CPU", None)
     assert got, "a numpy-built slice is a valid contiguous block"
 
@@ -2241,10 +2507,10 @@ def test_a_threshold_that_is_not_a_flat_vector_is_refused(
     # a fresh 32-row slice it has not. Without this the test reaches nothing
     # and "DID NOT RAISE" is the wrong reason for a failure.
     monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 4)
     monkeypatch.setattr(twopass, "PAD_QUANTUM", 8)
     monkeypatch.setattr(twopass, "PAD_FLOOR", 8)
     monkeypatch.setattr(twopass, "PAD_SMALL", ())
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 1)
     twopass.reset()
 
     n_q, dim, rows = 64, 64, 32
@@ -2252,7 +2518,8 @@ def test_a_threshold_that_is_not_a_flat_vector_is_refused(
     batch = compute_mod.DenseCorpusBatch(
         np.random.default_rng(0).standard_normal((rows, dim), dtype=np.float32))
     groups = compute_mod._twopass_groups(
-        batch=batch, score_groups={("cosine", True): [0]}, spec_Q=[Q],
+        batch=batch, score_groups={("cosine", True): [0]},
+        specs=[SimpleNamespace(filter=None)], spec_Q=[Q],
         spec_q_norms=[Q.norm(dim=1)], spec_qsel=[None], device="cpu",
         prune=True)
     assert groups, "control: the group must be eligible or this proves nothing"
@@ -2299,3 +2566,174 @@ def test_the_decision_audit_takes_no_scale_arguments():
     # `tile_live` / `tile_width` are tiles mode's grading inputs, both read.
     assert params == ["Q", "Cb", "metric", "live", "thr", "q_norms",
                       "tile_live", "tile_width"], params
+
+
+@pytest.mark.slice_only
+def test_manifest_fractions_are_the_runs_own_ratios(ds, tmp_path):
+    """`live_fraction` / `padded_fraction` in the manifest are VALUES, not just
+    keys: each must be its own numerator over `rows_full`, on a run where the
+    two numerators differ, so swapping `rows_live` and `rows_padded` (or
+    dividing by the wrong total) fails here."""
+    out = tmp_path / "frac"
+    out.mkdir()
+    run_compute(_cfg(ds, out), num_jobs=1, job_rank=0)
+    doc = json.loads(next(out.rglob("_bf_manifest_*/rank000.json")).read_text())
+    tp = doc["params"]["kernels"]["twopass"]
+    assert tp["launches"] > 0, tp
+    assert 0 < tp["rows_live"] < tp["rows_padded"] < tp["rows_full"], (
+        "no slice was padded above its live count, so the two fractions "
+        f"cannot be told apart: {tp}")
+    assert tp["live_fraction"] == round(tp["rows_live"] / tp["rows_full"], 6)
+    assert tp["padded_fraction"] == round(
+        tp["rows_padded"] / tp["rows_full"], 6)
+    assert tp["live_fraction"] < tp["padded_fraction"] < 1.0, tp
+    assert tp["counters_consistent"] is True, tp
+
+
+
+@pytest.mark.slice_only
+def test_a_plain_sibling_is_still_re_probed(ds, tmp_path, monkeypatch):
+    """Dot seeded above the engage threshold, cosine below, on files that are
+    ONE full-width slice each (no tail slice to probe on). Every slice must
+    then be scored plain from the shared Gram (all or nothing), and dot's
+    hint must be re-measured instead of staying frozen at its seed."""
+    from nova_bf import compute as compute_mod
+
+    monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "0.5")
+    seed = {("cosine", True): 0.0, ("dot", False): 0.9}
+    keys = {}
+    real = compute_mod._twopass_groups
+
+    def groups(*a, **kw):
+        got = real(*a, **kw)
+        if not keys:
+            for sk, g in got.items():
+                keys[sk] = g["key"]
+                compute_mod._TP_LIVE_HINT[g["key"]] = seed[sk]
+        return got
+
+    monkeypatch.setattr(compute_mod, "_twopass_groups", groups)
+    planned = _spy_plans(monkeypatch)
+    cfg = _multi_cfg(ds, tmp_path / "on", ("cosine", "dot"))
+    cfg.params.dense_batch_size = 200            # == every file's row count
+    twopass.reset()
+    run_compute(cfg, num_jobs=1, job_rank=0)
+    assert keys, "no two-pass groups were formed"
+    assert compute_mod._TP_LIVE_HINT[keys[("dot", False)]] != 0.9, (
+        "dot's hint was never re-measured")
+    # whatever engaged later engaged for BOTH groups on the same slices
+    assert planned[("cosine", True)] == planned[("dot", False)], planned
+
+
+def test_the_shared_gram_gate_sums_the_groups_hints(monkeypatch):
+    """One shared Gram is ONE GEMM for every group, so the engage threshold
+    bounds the SUM of the groups' live fractions, not each alone."""
+    from nova_bf import compute as compute_mod
+
+    monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "0.5")
+    monkeypatch.setenv("NOVA_BF_TWOPASS_TILE_THRESHOLD", "0.5")
+    monkeypatch.delenv("NOVA_BF_TWOPASS_FORCE_ENGAGE", raising=False)
+    groups = {("cosine", True): {"key": ("g1",)}, ("dot", False): {"key": ("g2",)}}
+    monkeypatch.setattr(compute_mod, "_TP_LIVE_HINT", {})
+    assert not compute_mod._tp_all_engage(groups), "no hints yet"
+    compute_mod._TP_LIVE_HINT.update({("g1",): 0.2, ("g2",): 0.2})
+    assert compute_mod._tp_all_engage(groups)
+    compute_mod._TP_LIVE_HINT.update({("g1",): 0.3, ("g2",): 0.3})
+    assert not compute_mod._tp_all_engage(groups), "0.6 total > 0.5"
+    compute_mod._TP_LIVE_HINT.update({("g1",): 0.0, ("g2",): 0.6})
+    assert not compute_mod._tp_all_engage(groups)
+
+
+def test_a_closed_shared_gram_gate_runs_no_pass_one(ds, tmp_path, monkeypatch):
+    """With the gate shut, a dot+cosine batch never reaches `_twopass_prepare`
+    or a pipelined launch on a full-width slice: every slice is scored from the
+    shared Gram, and the outputs are the two-pass-off run's."""
+    from nova_bf import compute as compute_mod
+
+    monkeypatch.setattr(compute_mod, "_tp_all_engage", lambda g: False)
+    calls = {"prepare": 0, "launch": 0}
+    real_p, real_l = compute_mod._twopass_prepare, compute_mod._twopass_launch
+
+    def prep(*a, **kw):
+        calls["prepare"] += 1
+        return real_p(*a, **kw)
+
+    def launch(*a, **kw):
+        calls["launch"] += 1
+        return real_l(*a, **kw)
+
+    monkeypatch.setattr(compute_mod, "_twopass_prepare", prep)
+    monkeypatch.setattr(compute_mod, "_twopass_launch", launch)
+    cfg = _multi_cfg(ds, tmp_path / "on", ("cosine", "dot"))
+    twopass.reset()
+    run_compute(cfg, num_jobs=1, job_rank=0)
+    st = twopass.stats()
+    assert calls == {"prepare": 0, "launch": 0}, calls
+    assert st["slices_twopass"] == 0 and st["groups_shared_gram_twopass"] > 0, st
+    got = _multi_tables(tmp_path / "on", cfg)
+    monkeypatch.setenv("NOVA_BF_NO_TWOPASS", "1")
+    ref = _multi_cfg(ds, tmp_path / "off", ("cosine", "dot"))
+    twopass.reset()
+    run_compute(ref, num_jobs=1, job_rank=0)
+    want = _multi_tables(tmp_path / "off", ref)
+    for name in want:
+        assert got[name].equals(want[name]), name
+
+
+def test_a_live_audit_disable_stops_every_later_group_in_the_slice(
+    ds, tmp_path, monkeypatch
+):
+    """Once a group's live audit disables the two-pass (its bound failed on
+    this device), no plan from that slice may be used -- not the auditing
+    group's, not a later group's, which would otherwise run pass one on the
+    very bound just shown to be wrong."""
+    from nova_bf import compute as compute_mod
+
+    monkeypatch.setenv("NOVA_BF_TWOPASS_AUDIT", "1")
+    real_audit = twopass.audit_live_rows
+    real_tiles = getattr(twopass, "audit_live_tiles", None)
+    state = {"disabled": False, "bounds_after": 0}
+
+    def audit(*a, **kw):
+        out = real_audit(*a, **kw)
+        if not state["disabled"]:
+            state["disabled"] = True
+            twopass.disable("test: live audit failure")
+        return out
+
+    def audit_t(*a, **kw):
+        out = real_tiles(*a, **kw)
+        if not state["disabled"]:
+            state["disabled"] = True
+            twopass.disable("test: live audit failure")
+        return out
+
+    real_ub = twopass.upper_bounds_begin
+
+    def ub(*a, **kw):
+        if state["disabled"]:
+            state["bounds_after"] += 1
+        return real_ub(*a, **kw)
+
+    real_prep = compute_mod._twopass_prepare
+    used = []
+
+    def prep(*a, **kw):
+        got = real_prep(*a, **kw)
+        if state["disabled"] and got:
+            used.append(sorted(got))
+        return got
+
+    monkeypatch.setattr(twopass, "audit_live_rows", audit)
+    if real_tiles is not None:
+        monkeypatch.setattr(twopass, "audit_live_tiles", audit_t)
+    monkeypatch.setattr(twopass, "upper_bounds_begin", ub)
+    monkeypatch.setattr(compute_mod, "_twopass_prepare", prep)
+    cfg = _multi_cfg(ds, tmp_path / "on", ("cosine", "dot"))
+    twopass.reset()
+    run_compute(cfg, num_jobs=1, job_rank=0)
+    st = twopass.stats()
+    assert state["disabled"], "no live audit ran"
+    assert not used, f"plans used after the disable: {used}"
+    ran, booked = _identity(st)
+    assert ran == booked, (ran, booked)

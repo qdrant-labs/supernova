@@ -14,15 +14,15 @@ evaluates natively. The euclidean and gathered-subset tests are held to the
 naive oracle only: they assert the two-pass did NOT run, so their answers are
 the one-pass path the matrix suite already holds to Qdrant.
 
-Reaching the path at fixture scale takes three knobs, none of them a
-correctness parameter:
+Reaching the `slice-padded` path at fixture scale takes three knobs, none of
+them a correctness parameter:
 
-  * `MIN_QUERY_ROWS` is the query height below which pass one cannot pay for
-    itself (32768 in production). Nothing in this suite is that tall.
-  * `PAD_QUANTUM` / `PAD_FLOOR` / `PAD_SMALL` are the exact-GEMM heights
-    measured to keep cuBLAS on one kernel. At 26 query rows every production
-    height is above `n_full`, so `pad_height` would return the full height and
-    the slice would take the ordinary path.
+  * `PADDED_MIN_QUERY_ROWS` is `slice-padded`'s query floor (8192 in
+    production). Nothing in this suite is that tall.
+  * `PAD_QUANTUM` / `PAD_FLOOR` / `PAD_SMALL` are the `slice-padded` exact-GEMM
+    heights measured to keep cuBLAS on one kernel. At 26 query rows every
+    production height is above `n_full`, so `pad_height` would return the
+    full height and the slice would take the ordinary path.
   * `NOVA_BF_TWOPASS_ON_CPU` opts the CPU in. The CPU path is exact — pass one
     widens the half inputs and multiplies in float32 — it is simply not
     FASTER there, which is why production keeps it CUDA-only.
@@ -66,6 +66,8 @@ changes which rows get pruned. The mechanism is guarded; the margin is not.
 """
 
 from __future__ import annotations
+
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -149,20 +151,25 @@ def _force(monkeypatch, mode, pipeline):
         monkeypatch.setattr(twopass, "TILE_CROSSOVER", 1.0)
     else:
         # Pinned, not left to the default (`tiles` since 2026-10-17).
-        monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice")
+        monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", mode)
     monkeypatch.setattr(twopass, "PAD_QUANTUM", 2)
     monkeypatch.setattr(twopass, "PAD_FLOOR", 2)
     monkeypatch.setattr(twopass, "PAD_SMALL", ())
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 4)
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 1)
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
+    # The filtered cases are lone filtered searches, which score one-pass by
+    # default: allow the two-pass so their masked bounds stay covered.
+    monkeypatch.setenv("NOVA_BF_TWOPASS_FILTERED", "1")
     monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
     # The guard the byte-identity claims rest on.
     monkeypatch.delenv("NOVA_BF_TWOPASS_NO_VERIFY", raising=False)
 
 
 # Every two-pass case runs in all four (mode, pipelining) combinations.
-FORCED = [("slice", False), ("tiles", False), ("slice", True), ("tiles", True)]
-FORCED_IDS = ["slice", "tiles", "slice-pipelined", "tiles-pipelined"]
+FORCED = [("slice-padded", False), ("slice", False), ("tiles", False),
+          ("slice-padded", True), ("slice", True), ("tiles", True)]
+FORCED_IDS = ["slice-padded", "slice", "tiles", "slice-padded-pipelined",
+              "slice-pipelined", "tiles-pipelined"]
 
 
 @pytest.fixture(params=FORCED, ids=FORCED_IDS)
@@ -173,7 +180,7 @@ def forced(monkeypatch, request):
     twopass.reset()
 
 
-_MODE = {"m": "slice", "pipeline": False}
+_MODE = {"m": "slice-padded", "pipeline": False}
 _NOTES: list = []
 
 
@@ -183,8 +190,22 @@ def _run(ds, specs, *, tag, device, params=None):
     p = {"dense_batch_size": BATCH}
     p.update(params or {})
     cfg = build_config(ds, specs, out_tag=f"{tag}_{device or 'auto'}", params=p)
+    _LAST_CFG["cfg"] = cfg
     with pinned_device(device):
         return read_results(run_compute(cfg))
+
+
+_LAST_CFG: dict = {}
+
+
+def _last_row_layout() -> dict:
+    """The `query_row_layout` the last `_run` recorded in its manifest."""
+    import json
+    from pathlib import Path
+
+    out = Path(_LAST_CFG["cfg"].output.path)
+    man = sorted(out.rglob("*manifest*.json"), key=lambda q: q.stat().st_mtime)[-1]
+    return json.loads(man.read_text())["params"]["query_row_layout"]
 
 
 def device_is_cuda():
@@ -225,7 +246,7 @@ def _assert_it_pruned(label):
     st = twopass.stats()
     assert st["slices_twopass"] > 0, (
         f"{label}: the two-pass never ran ({st}) — this case proves nothing "
-        f"about it. Check MIN_QUERY_ROWS / PAD_* against the fixture height.")
+        f"about it. Check PADDED_MIN_QUERY_ROWS / PAD_* against the fixture height.")
     pruned = st["rows_full"] - st["rows_live"]
     assert pruned > 0, (
         f"{label}: the two-pass ran on {st['slices_twopass']} slices but "
@@ -272,7 +293,7 @@ def _assert_it_pruned(label):
         _assert_tiles_pruned(label, st)
     else:
         # Slice mode must not have wandered into the tile re-score.
-        assert st["rescore"] == "slice" and st["slices_tiles"] == 0 \
+        assert st["rescore"] == _MODE["m"] and st["slices_tiles"] == 0 \
             and st["tile_pairs_full"] == 0, (
                 f"{label}: slice mode re-scored tiles: {st}")
         assert all(n[3] is None for n in _NOTES), (
@@ -405,19 +426,21 @@ def test_the_two_pass_agrees_with_qdrant(case, ds_wide, client, collection,
 def test_the_two_pass_is_hit_identical_to_the_one_pass(case, ds_wide, device,
                                                        forced, monkeypatch):
     """Stronger than agreeing with the oracle: the SAME rows and the SAME
-    score bits.
+    score bits, in `slice-padded` mode.
 
-    Pass two runs `_scores` on a narrowed, padded query height and the
+    There pass two runs `_scores` on a narrowed, padded query height and the
     one-pass path runs it at full height. `_verify_shape` proves those agree
     bit-for-bit for the heights used, so anything less than exact equality
     here is a real difference in what was computed, not a tolerance question.
+    `slice` (the live height) and `tiles` are held to the same hits up to
+    near-ties within the summation-order bound instead.
     """
     two = _run(ds_wide, [_at_k(case)], tag=f"tp2_{case.name}", device=device)[case.name]
     _assert_it_pruned(f"[{device}] {case.id}")
 
     # Block eligibility on ANY device, rather than unsetting the CPU opt-in,
     # so the comparison arm is one-pass on a GPU box too.
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 1 << 30)
+    monkeypatch.setenv("NOVA_BF_NO_TWOPASS", "1")
     one = _run(ds_wide, [_at_k(case)], tag=f"tp1_{case.name}", device=device)[case.name]
     assert twopass.stats()["slices_twopass"] == 0, "the control arm used the two-pass"
 
@@ -427,20 +450,20 @@ def test_the_two_pass_is_hit_identical_to_the_one_pass(case, ds_wide, device,
     tiles_tol = tolerance(DIM, 1.0 if case.metric == "cosine" else max(
         1.0, norm_product(ds_wide.corpus_dir, ds_wide.queries_path)))
     for qi in range(len(ds_wide.queries)):
-        if _MODE["m"] == "tiles":
-            # Tiles mode sums in a different order: the same hits up to
+        if _MODE["m"] in ("tiles", "slice"):
+            # These modes sum in a different order: the same hits up to
             # near-ties within the gamma_d bound (`twopass_compare`), never
             # the same-bits claim.
             compare.assert_scores_agree(
                 two[qi], one[qi], metric=case.metric, tol=tiles_tol,
-                label=f"[{device}] tiles {case.id} q{qi}")
+                label=f"[{device}] {_MODE['m']} {case.id} q{qi}")
             continue
         assert two[qi] == one[qi], (
             f"[{device}] {case.id} q{qi}: the two-pass changed the result\n"
             f"  two-pass: {two[qi][:5]}\n  one-pass: {one[qi][:5]}")
 
 
-@pytest.fixture(params=["slice", "tiles"])
+@pytest.fixture(params=["slice-padded", "slice", "tiles"])
 def forced_mode(monkeypatch, request):
     """`forced` without the pipelining axis, for a test that runs both arms."""
     _force(monkeypatch, request.param, False)
@@ -573,18 +596,25 @@ def _assert_subset_agrees(got, want, members, *, label):
                 label=f"{label} {name} q{qi}")
 
 
+@pytest.mark.parametrize("reorder", ["default", "off"])
 def test_a_gathered_row_subset_is_refused_not_mishandled(ds_wide, oracle_wide,
-                                                         device, forced):
-    """A member whose query rows are NOT contiguous must take the ordinary path.
+                                                         device, forced, reorder,
+                                                         monkeypatch):
+    """A member whose query rows are NOT contiguous must never be scored as if
+    they were.
 
-    `_twopass_groups` requires `qsel is None or isinstance(qsel, slice)`,
-    because the live index is sorted and a member's live rows are read as a
-    contiguous SPAN of it. An interleaved selector (`query_set` is even/odd
-    here) resolves to a gathered index tensor, for which that span assumption
-    is false — a group admitted anyway would hand each member the wrong rows.
+    The two-pass reads a member's live rows as a contiguous SPAN of the sorted
+    live index, so an interleaved selector (`query_set` even/odd here) taken
+    as a gathered index tensor would hand each member the wrong rows.
 
-    So this pins the refusal itself: the two-pass must not fire, and the
-    answers must still be right. It is the eligibility guard's only test.
+    Production handles it in two ways, and each is pinned here:
+      * `default`: nova-bf REORDERS the query rows (`_vt_row_layout`,
+        bit-checked) so every member's rows are contiguous; the two-pass may
+        then run, but only if the manifest says the rows were `reordered`.
+      * `off` (`NOVA_BF_NO_ROW_REORDER=1`): the layout falls back to gathers,
+        and `_twopass_groups` must REFUSE (`qsel` is not a slice).
+    Either way the answers must be the oracle's. (Before the reorder landed
+    this test only had the `off` half; on CUDA the default now reorders.)
     """
     specs = [
         spec("even", vector_type="dense", metric="cosine", k=K,
@@ -601,11 +631,20 @@ def test_a_gathered_row_subset_is_refused_not_mishandled(ds_wide, oracle_wide,
          tag="tp_gathered_ctl", device=device)
     _assert_it_pruned(f"[{device}] gathered-subset control")
 
-    got = _run(ds_wide, specs, tag="tp_gathered", device=device)
+    if reorder == "off":
+        monkeypatch.setenv("NOVA_BF_NO_ROW_REORDER", "1")
+    else:
+        monkeypatch.delenv("NOVA_BF_NO_ROW_REORDER", raising=False)
+    got = _run(ds_wide, specs, tag=f"tp_gathered_{reorder}", device=device)
     st = twopass.stats()
-    assert st["slices_twopass"] == 0, (
-        f"[{device}] a gathered (non-slice) row subset was scored through the "
-        f"two-pass ({st}) — `span`/`dst` assume a contiguous slice")
+    layout = _last_row_layout().get("dense", {})
+    if reorder == "off" or layout.get("status") != "reordered":
+        assert st["slices_twopass"] == 0, (
+            f"[{device}] a gathered (non-slice) row subset was scored through the "
+            f"two-pass ({st}, layout {layout}) — `span`/`dst` assume a contiguous "
+            f"slice")
+    if reorder == "off":
+        assert layout.get("status") == "fallback", layout
 
     want = oracle_wide.topk(vector_type="dense", metric="cosine", k=K, filt=None)
     covered = set()
@@ -619,7 +658,7 @@ def test_a_gathered_row_subset_is_refused_not_mishandled(ds_wide, oracle_wide,
         for qi in expected:
             compare.assert_scores_agree(
                 got[name][qi], want[qi], metric="cosine",
-                label=f"[{device}] gathered {name} q{qi}")
+                label=f"[{device}] gathered {name} q{qi} (reorder={reorder})")
     assert covered == set(range(len(ds_wide.queries)))
 
 
@@ -655,7 +694,7 @@ def test_euclidean_never_takes_the_two_pass(ds_wide, oracle_wide, device, forced
         np.random.default_rng(0).standard_normal((32, 8), dtype=np.float32))
     _groups = _compute._twopass_groups(
         batch=_batch, score_groups={("euclidean", False): [0]},
-        spec_Q=[_q], spec_q_norms=[_q.norm(dim=1)], spec_qsel=[None],
+        specs=[SimpleNamespace(filter=None)], spec_Q=[_q], spec_q_norms=[_q.norm(dim=1)], spec_qsel=[None],
         device="cpu", prune=True)
     assert _groups == {}, (
         f"`_twopass_groups` admitted a euclidean score group {list(_groups)}; "

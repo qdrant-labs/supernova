@@ -73,7 +73,7 @@ def small(monkeypatch):
     monkeypatch.setattr(twopass, "PAD_QUANTUM", 8)
     monkeypatch.setattr(twopass, "PAD_FLOOR", 8)
     monkeypatch.setattr(twopass, "PAD_SMALL", ())
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 16)
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 1)
     monkeypatch.setattr(twopass, "CPU_TILE", TILE)
     monkeypatch.setattr(twopass, "TILE_CROSSOVER", 1.0)
     monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
@@ -737,14 +737,23 @@ def _assert_tiles_did_tile_work(st, spy):
 def test_tiles_agrees_with_slice_and_one_pass(ds, tmp_path, small, monkeypatch,
                                               metric, filtered):
     off, _ = _run(ds, tmp_path / "off", metric, "off", filtered=filtered)
+    pad, st_p = _run(ds, tmp_path / "padded", metric, "slice-padded",
+                     filtered=filtered)
+    assert st_p["slices_twopass"] > 0 and st_p["slices_tiles"] == 0
     sl, st_s = _run(ds, tmp_path / "slice", metric, "slice", filtered=filtered)
     assert st_s["slices_twopass"] > 0 and st_s["slices_tiles"] == 0
+    # Unpadded: the GEMM ran on exactly the live rows, with no verification.
+    assert st_s["rows_padded"] == st_s["rows_live"] < st_s["rows_full"], st_s
+    assert st_s["verifications"] == 0, st_s
     spy = _Spy(monkeypatch)
     ti, st_t = _run(ds, tmp_path / "tiles", metric, "tiles", filtered=filtered)
     _assert_tiles_did_tile_work(st_t, spy)
     assert st_t["audit_violations"] == 0 and st_t["audit_tile_pairs"] > 0
     for name in off:
-        assert sl[name].equals(off[name]), f"slice mode is no longer exact: {name}"
+        assert pad[name].equals(off[name]), (
+            f"slice-padded mode is no longer exact: {name}")
+        assert_same_results(sl[name], off[name], abs_tol=_tol(ds, metric),
+                            label=f"slice {metric}/{name}")
         assert_same_results(ti[name], off[name], abs_tol=_tol(ds, metric),
                             label=f"{metric}/{name}")
 
@@ -857,8 +866,8 @@ def test_a_failed_tile_rescore_falls_back_to_the_slice_result(
     ds, tmp_path, small, monkeypatch, exc
 ):
     """Any failure in the tile re-score hands the slice to the slice-mode
-    pass two -- whose output is byte-identical to one-pass -- never to a
-    partial or wrong answer."""
+    pass two (unpadded, as in `slice` mode: the one-pass hits up to
+    near-ties) -- never to a partial or wrong answer."""
     def broken(*a, **kw):
         raise exc
 
@@ -870,8 +879,10 @@ def test_a_failed_tile_rescore_falls_back_to_the_slice_result(
     assert st["slices_twopass"] > 0, "the fallback did not take the slice path"
     ran = st["slices_fused"] + st["slices_unfused"]
     assert ran == st["slices_twopass"] + st["slices_discarded"], st
+    assert st["rows_padded"] == st["rows_live"] and st["verifications"] == 0, st
     for name in off:
-        assert ti[name].equals(off[name]), name
+        assert_same_results(ti[name], off[name], abs_tol=_tol(ds, "cosine"),
+                            label=name)
 
 
 def test_a_kernel_launch_failure_disables_the_kernel_not_the_mode(
@@ -1029,13 +1040,42 @@ def test_the_default_is_tiles_and_slice_is_opt_in(monkeypatch, caplog):
         ParamsConfig(two_pass_rescore="rows")
     twopass.set_rescore_mode("slice")
     assert twopass.rescore_mode() == "slice" and not twopass.tiles_mode()
+    assert not twopass.padded_mode()
     monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "tiles")
     assert twopass.rescore_mode() == "tiles"          # the env override wins
+    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", " Slice-Padded ")
+    assert twopass.rescore_mode() == "slice-padded" and twopass.padded_mode()
+    assert not twopass.tiles_mode()
     monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "bogus")
     assert twopass.rescore_mode() == "slice"          # ignored, with a warning
     assert any("NOVA_BF_TWOPASS_RESCORE" in r.getMessage() for r in caplog.records)
+    monkeypatch.delenv("NOVA_BF_TWOPASS_RESCORE")
+    twopass.set_rescore_mode("slice-padded")
+    assert twopass.padded_mode()
+    assert ParamsConfig(two_pass_rescore="slice-padded").two_pass_rescore == "slice-padded"
     twopass.reset()
     assert twopass.rescore_mode() == "tiles"
+
+
+def test_the_mode_lists_agree():
+    """The config's Literal, its tuple, `twopass.RESCORE_MODES` and the
+    stamped subset are one vocabulary."""
+    import typing
+
+    from nova_bf import config
+
+    lit = typing.get_args(ParamsConfig.model_fields["two_pass_rescore"].annotation)
+    assert lit == config.TWO_PASS_RESCORE_MODES == twopass.RESCORE_MODES
+    assert set(config.TWO_PASS_RESCORE_STAMPED) == set(lit) - {"slice-padded"}
+
+
+def test_the_padded_floor_admits_from_its_value_up(monkeypatch):
+    assert twopass.PADDED_MIN_QUERY_ROWS == 8192
+    assert not twopass.padded_admits(1)
+    assert not twopass.padded_admits(8191)
+    assert twopass.padded_admits(8192)
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 9)
+    assert not twopass.padded_admits(8) and twopass.padded_admits(9)
 
 
 def test_the_tile_cutoff_defaults_to_its_own_value(monkeypatch):
@@ -1050,7 +1090,7 @@ def test_the_tile_cutoff_defaults_to_its_own_value(monkeypatch):
     assert twopass.threshold("tiles") == 0.2
 
 
-def test_only_a_tiles_run_is_stamped_and_identity_ignores_the_mode(tmp_path):
+def test_unpadded_modes_are_stamped_and_identity_ignores_the_mode(tmp_path):
     from nova_bf.results import config_identity, provenance
 
     def cfg(mode):
@@ -1061,10 +1101,11 @@ def test_only_a_tiles_run_is_stamped_and_identity_ignores_the_mode(tmp_path):
             params=ParamsConfig(two_pass_rescore=mode),
             searches=[SearchSpec(name="s", metric="cosine", k=3)])
 
-    s, t = cfg("slice"), cfg("tiles")
+    s, t, p = cfg("slice"), cfg("tiles"), cfg("slice-padded")
     sp = s.searches[0]
-    assert config_identity(s, sp) == config_identity(t, sp)
-    assert b"nova_bf.two_pass_rescore" not in provenance(s, sp)
+    assert config_identity(s, sp) == config_identity(t, sp) == config_identity(p, sp)
+    assert b"nova_bf.two_pass_rescore" not in provenance(p, sp)
+    assert provenance(s, sp)[b"nova_bf.two_pass_rescore"] == b"slice"
     assert provenance(t, sp)[b"nova_bf.two_pass_rescore"] == b"tiles"
 
 
@@ -1074,23 +1115,26 @@ def test_only_a_tiles_run_is_stamped_and_identity_ignores_the_mode(tmp_path):
 def test_past_the_crossover_a_tiles_slice_takes_the_slice_path(ds, tmp_path,
                                                                small,
                                                                monkeypatch):
-    """Above `TILE_CROSSOVER` live pairs the slice uses slice mode's own rule
-    (padded, verified GEMM), so the output is the one-pass output exactly."""
+    """Above `TILE_CROSSOVER` live pairs the slice uses the slice pass two
+    (a GEMM at the live height), so the output is the one-pass output up to
+    near-ties."""
     monkeypatch.setattr(twopass, "TILE_CROSSOVER", 0.0)
     off, _ = _run(ds, tmp_path / "off", "cosine", "off")
     ti, st = _run(ds, tmp_path / "t", "cosine", "tiles")
     assert st["tiles_crossover_bails"] > 0 and st["slices_tiles"] == 0, st
     assert st["slices_twopass"] > 0 and st["gemms"] > 0, st
+    assert st["rows_padded"] == st["rows_live"] < st["rows_full"], st
     for name in off:
-        assert ti[name].equals(off[name]), name
+        assert_same_results(ti[name], off[name], abs_tol=_tol(ds, "cosine"),
+                            label=name)
 
 
 def test_a_gpu_slice_whose_kernel_declines_takes_the_slice_path(
     ds, tmp_path, small, monkeypatch, caplog
 ):
     """On a GPU the torch reference is never used: a declining kernel hands
-    the slice to the verified slice path, warns once with the reason, and
-    the manifest records it. (Simulated: the CPU is treated as a GPU.)"""
+    the slice to the slice path, warns once with the reason, and the
+    manifest records it. (Simulated: the CPU is treated as a GPU.)"""
     monkeypatch.setattr(compute, "_tiles_reference_allowed", lambda dev: False)
     off, _ = _run(ds, tmp_path / "off", "dot", "off")
     with caplog.at_level("WARNING", logger="nova_bf.compute"):
@@ -1101,7 +1145,8 @@ def test_a_gpu_slice_whose_kernel_declines_takes_the_slice_path(
     warned = [r for r in caplog.records if "cannot use its kernel" in r.getMessage()]
     assert len(warned) == 1 and "not a CUDA device" in warned[0].getMessage()
     for name in off:
-        assert ti[name].equals(off[name]), name
+        assert_same_results(ti[name], off[name], abs_tol=_tol(ds, "dot"),
+                            label=name)
     doc = json.loads(next((tmp_path / "t").rglob("*manifest*/*.json")).read_text())
     assert doc["params"]["kernels"]["twopass"]["tiles_kernel_decline_reason"] \
         == "not a CUDA device"
@@ -1203,7 +1248,8 @@ def test_an_oom_building_the_tile_mask_decides_the_slice_per_query(
     assert st["tiles_bound_oom"] > 0 and st["slices_tiles"] == 0, st
     assert st["slices_twopass"] > 0, st
     for name in off:
-        assert ti[name].equals(off[name]), name
+        assert_same_results(ti[name], off[name], abs_tol=_tol(ds, "cosine"),
+                            label=name)
 
 
 def _cfg_prov(ds, out, mode):
@@ -1219,12 +1265,13 @@ def _cfg_prov(ds, out, mode):
 
 @pytest.mark.parametrize("modes,want", [
     (("tiles", "tiles"), b"tiles"), (("tiles", "slice"), b"mixed"),
-    (("slice", "slice"), None)])
+    (("slice", "slice"), b"slice"), (("slice-padded", "slice-padded"), None),
+    (("slice-padded", "slice"), b"mixed")])
 def test_a_merge_carries_the_partials_rescore_stamp(ds, tmp_path, small,
                                                     monkeypatch, modes, want):
-    """The merged artifact's stamp comes from its PARTIALS ("tiles", or
-    "mixed" when they disagree), never from the merge process's own config or
-    environment; and only dense cosine/dot searches are stamped."""
+    """The merged artifact's stamp comes from its PARTIALS (their common
+    mode, or "mixed" when they disagree), never from the merge process's own
+    config or environment; and only dense cosine/dot searches are stamped."""
     from nova_bf.merge import run_merge
     from nova_bf.results import RESCORE_KEY
 
@@ -1234,9 +1281,9 @@ def test_a_merge_carries_the_partials_rescore_stamp(ds, tmp_path, small,
         twopass.reset()
         run_compute(_cfg_prov(ds, out, mode), num_jobs=2, job_rank=rank)
     # The merge is told the opposite on both channels; it must not matter.
-    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE",
-                       "slice" if want == b"tiles" else "tiles")
-    merged = run_merge(_cfg_prov(ds, out, "slice" if want else "tiles"))
+    other = "slice-padded" if want == b"tiles" else "tiles"
+    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", other)
+    merged = run_merge(_cfg_prov(ds, out, "slice-padded" if want else "tiles"))
     meta = {n: pq.read_schema(p).metadata or {} for n, p in merged.items()}
     assert meta["cos"].get(RESCORE_KEY) == want
     assert RESCORE_KEY not in meta["euc"], "euclidean never takes the two-pass"
@@ -1267,3 +1314,14 @@ def test_the_comparator_rejects_a_repeated_id():
     u = {"query_id": ["q0"], "hit_ids": [["a", "b"]], "hit_scores": [[1.0, 1.0]]}
     with pytest.raises(AssertionError, match="repeats"):
         assert_same_results(t, u, abs_tol=1e-6)
+
+
+def test_the_comparator_holds_hit_tie_per_hit():
+    t = {"query_id": ["q0"], "hit_ids": [["a", "b"]], "hit_scores": [[1.0, 1.0]],
+         "hit_tie": [[5, 7]]}
+    swapped = {"query_id": ["q0"], "hit_ids": [["b", "a"]],
+               "hit_scores": [[1.0, 1.0]], "hit_tie": [[7, 5]]}
+    assert_same_results(t, swapped, abs_tol=1e-6)          # moved with its hit
+    wrong = {**t, "hit_tie": [[5, 8]]}
+    with pytest.raises(AssertionError, match="hit_tie"):
+        assert_same_results(t, wrong, abs_tol=1e-6)

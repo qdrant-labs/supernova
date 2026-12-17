@@ -234,6 +234,33 @@ def _kernel_ok(Q, C, tile_live, width, cn, qn) -> bool:
     return decline_reason(Q, C, tile_live, width, cn, qn) is None
 
 
+def norm_flags(metric: str, scale_in_packer: bool) -> tuple[bool, bool]:
+    """(divide by corpus norms, divide by query norms) for a rescore: cosine
+    always divides by the corpus norms, and by the query norms only when the
+    packer does not; dot divides by neither. Shared by the scan and the
+    setup phase's plan."""
+    if metric != "cosine":
+        return False, False
+    return True, not scale_in_packer
+
+
+def rescore_call(Q, C, cn, qn, dummy, qlist, toff, tcnt, bcum, nblk, out, pos,
+                 n_tiles: int, width: int, nprog: int):
+    """`(grid, args, kwargs)` of one `_tile_rescore` launch. Shared by
+    `rescore` and `nova_bf.precompile`, so the version compiled ahead of the
+    scan is exactly the one the scan asks for; tensor metadata only."""
+    n_rows = int(C.shape[0])
+    args = (Q, C, cn if cn is not None else dummy,
+            qn if qn is not None else dummy,
+            qlist, toff, tcnt, bcum, nblk, out, pos,
+            n_rows, int(Q.shape[1]), Q.stride(0), C.stride(0), out.stride(0),
+            n_tiles)
+    kwargs = dict(NT_P2=triton.next_power_of_2(n_tiles), TB=int(width), BQ=BQ, BK=BK,
+                  HAS_CN=cn is not None, HAS_QN=qn is not None, NPROG=nprog,
+                  num_warps=4, num_stages=2)
+    return (nprog,), args, kwargs
+
+
 def _nprog(dev) -> int:
     import torch
 
@@ -501,17 +528,10 @@ def rescore(Q, C, idx, tile_live, width: int, cn=None, qn=None):
     try:
         ctx = torch.cuda.device(dev) if dev.type == "cuda" else _null()
         with ctx:
-            _tile_rescore[(nprog,)](
-                Q, C, cn if cn is not None else dummy,
-                qn if qn is not None else dummy,
-                qlist, toff, tcnt, bcum, nblk, out, pos,
-                n_rows, int(Q.shape[1]), Q.stride(0), C.stride(0), out.stride(0),
-                n_tiles,
-                NT_P2=triton.next_power_of_2(n_tiles),
-                TB=int(width), BQ=BQ, BK=BK,
-                HAS_CN=cn is not None, HAS_QN=qn is not None, NPROG=nprog,
-                num_warps=4, num_stages=2,
-            )
+            grid, args, kwargs = rescore_call(Q, C, cn, qn, dummy, qlist, toff, tcnt,
+                                              bcum, nblk, out, pos, n_tiles, width,
+                                              nprog)
+            _tile_rescore[grid](*args, **kwargs)
     except Exception as exc:
         from nova_bf.twopass import is_oom
 

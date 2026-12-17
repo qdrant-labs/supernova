@@ -10,7 +10,8 @@ import logging
 import numpy as np
 import pyarrow as pa
 
-from nova_bf.config import BruteForceConfig, SearchSpec
+from nova_bf.config import (BruteForceConfig, SearchSpec, TWO_PASS_RESCORE_MODES,
+                             TWO_PASS_RESCORE_STAMPED)
 
 # Reserved output columns; everything else in a result row is carried payload.
 # `hit_tie` appears only on a SHARDED run's partials, and only when `merge`
@@ -33,8 +34,10 @@ FORCED_KEY = b"nova_bf.merge_forced"
 # thresholds.py). A partial written with it is only exact alongside every other
 # rank of the same run, so a merge missing a rank cannot be forced.
 EXCHANGE_KEY = b"nova_bf.threshold_exchange"
-# Present only on results scored with tiles-mode pass two ("tiles"), or a
-# merge of partials some of which were ("mixed"). See `provenance`.
+# Present only on results whose pass two may differ from one-pass scoring in
+# the last bits: the mode ("slice" or "tiles"), or "mixed" for a merge of
+# partials that disagree. A `slice-padded` result carries none. See
+# `provenance`.
 RESCORE_KEY = b"nova_bf.two_pass_rescore"
 NUM_JOBS_KEY = b"nova_bf.num_jobs"
 JOB_RANK_KEY = b"nova_bf.job_rank"
@@ -122,7 +125,7 @@ def _rescore_configured(cfg: BruteForceConfig) -> str:
     """The pass-two mode a compute run uses: `NOVA_BF_TWOPASS_RESCORE` if it
     names a mode (as `twopass.rescore_mode` reads it), else the config."""
     raw = os.environ.get("NOVA_BF_TWOPASS_RESCORE", "").strip().lower()
-    return raw if raw in ("slice", "tiles") else cfg.params.two_pass_rescore
+    return raw if raw in TWO_PASS_RESCORE_MODES else cfg.params.two_pass_rescore
 
 
 def config_identity(cfg: BruteForceConfig, spec: SearchSpec) -> str:
@@ -264,18 +267,20 @@ def provenance(
         value = (dtypes or {}).get(key)
         if value:
             meta[f"nova_bf.{key}"] = value
-    # Tiles mode changes FP32 summation order, so scores may differ slightly
-    # from cuBLAS. Record this only for eligible dense two-pass searches.
-    # Slice mode leaves metadata unchanged. Exclude from `config_identity`
-    # since both modes produce mergeable FP32 ground truth.
-    # Merges inherit the mode ("tiles", "mixed", or None) from their partials.
+    # `slice` and `tiles` change the FP32 summation order of the rescored
+    # scores (GEMM height, tile sums), so scores may differ slightly from
+    # one-pass cuBLAS. Record the mode only for eligible dense two-pass
+    # searches; `slice-padded` is byte-identical and leaves metadata
+    # unchanged. Excluded from `config_identity` since every mode produces
+    # mergeable FP32 ground truth. Merges inherit the stamp from their
+    # partials (the common mode, "mixed", or None).
     if reducing:
         if two_pass_rescore:
             meta[RESCORE_KEY.decode()] = two_pass_rescore
     elif (spec.vector_type == "dense" and spec.metric in ("cosine", "dot")
           and cfg.params.two_pass == "auto"
-          and _rescore_configured(cfg) == "tiles"):
-        meta[RESCORE_KEY.decode()] = "tiles"
+          and _rescore_configured(cfg) in TWO_PASS_RESCORE_STAMPED):
+        meta[RESCORE_KEY.decode()] = _rescore_configured(cfg)
     out = {k.encode(): v.encode() for k, v in meta.items()}
     # Which tie-break rule decided the exact ties in these rows. Stamped HERE,
     # rather than where the table is built, because there are two builders — a

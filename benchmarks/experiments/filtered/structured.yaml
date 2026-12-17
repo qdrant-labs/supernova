@@ -1,0 +1,83 @@
+# FineWeb-10B filtered, per-query STRUCTURED filters (language score, date range, dump) plus one
+# fixed structured filter for all queries at about half the rows. Exact top-1000 cosine.
+name: filtered_structured
+modality: filtered
+corpus:
+  path: ${READ}/
+  column: dense_embedding
+  recursive: true
+  region: us-east-1
+queries:
+  path: data/queries/queries.parquet          # staged by prep (the shared MS MARCO queries)
+  column: dense_embedding
+search: {k: 1000, metric: cosine}
+# FineWeb-100M: the first 101 files of the corpus in path order, 100,032,238 rows
+subset: {files: 101}
+# Shared I/O defaults
+io: {files_in_flight: 4, gets: 512, part_mib: 16, read_mode: native, range_scope: total,
+     window_per_reader: 1, read_ahead: auto}
+threads: 32
+copies:              # pinned and overlapped both ways, for every GPU baseline
+  h2d: pinned
+  h2d_overlap: true
+  d2h: pinned
+  d2h_overlap: true
+filter:
+  config: ../novabf/fineweb_filtered_k1000.yaml               # the filter definitions (the leg sets corpus.path)
+# structured_per_query: each query its own language_score / date / dump filter.
+# structured_fixed50: one fixed filter for the same queries (language_score >= 0.93 and 30 of the
+# 38 dumps; 50.7% of rows pass, 77 of 101 files live).
+# FAISS has no per-query filter, so it runs the fixed-filter search only.
+searches:
+  - {name: structured_per_query, systems: [novabf, cuvs_bitmap]}
+  - {name: structured_fixed50, systems: [novabf, cuvs_bitmap, cuvs_gather, faiss_gather]}
+# The bitmap lines skip dead queries and files (filter_skip queries) with no compaction
+# (filter_compact none); cuVS merges each file's results on the host, overlapped with the next
+# search, in a 1GiB RMM pool; FAISS uses its own default temp memory (1.5 GiB).
+systems:
+  novabf:
+    system: novabf
+    config: ../novabf/fineweb_filtered_k1000.yaml
+    per_search:
+      structured_per_query: {io: {files_in_flight: 4, gets: 512, part_mib: 16}}
+      structured_fixed50: {io: {files_in_flight: 8, gets: 512, part_mib: 16}}
+  cuvs_bitmap:                                                            # bitmap prefilter
+    system: cuvs
+    filter_mode: bitmap
+    filter_skip: queries
+    filter_compact: none
+    cuvs_merge: host
+    cuvs_rmm_pool: 1GiB
+    gpu_events: "on"
+    gpu_memory_guard: "on"
+    per_search:
+      # 8 in flight: the fastest setting that stays within the memory limit
+      structured_per_query: {io: {files_in_flight: 8, gets: 512, part_mib: 16}, filter_threads: 4}
+      structured_fixed50: {io: {files_in_flight: 8, gets: 512, part_mib: 16}, filter_threads: 2}
+  cuvs_gather:                                                            # passing rows only
+    system: cuvs
+    filter_mode: gather
+    cuvs_merge: host
+    cuvs_rmm_pool: 1GiB
+    gpu_events: "on"
+    gpu_memory_guard: "on"
+    per_search:
+      structured_fixed50: {io: {files_in_flight: 4, gets: 512, part_mib: 16}, filter_threads: 8}
+  faiss_gather:
+    system: faiss
+    filter_mode: gather
+    temp_mem: 1610612736          # 1.5 GiB: FAISS's own default (the cap on GPUs over 8 GiB)
+    gpu_events: "on"
+    gpu_memory_guard: "on"
+    per_search:
+      structured_fixed50: {io: {files_in_flight: 4, gets: 512, part_mib: 16}, filter_threads: 8}
+protocol: {rounds: 3}                         # the reported value is the median of 3 rotated rounds
+# checks: left at the default, mode light (light_ulps 128): unset, so
+# `--set checks.exact_scan=true` still turns on the exhaustive check
+prep:
+  # the shared queries (the float32 file of the public release), without the sparse column
+  # (source relative to the repo root)
+  stage:
+    - {key: FILTERED_QUERIES_SRC, path: data/queries/queries.parquet,
+       source: fineweb_redo_files/ms_marco_shared_queries_fp32.parquet, how: filtered_queries,
+       drop_columns: [sparse_embedding]}

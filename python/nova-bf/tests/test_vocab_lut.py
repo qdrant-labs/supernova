@@ -208,6 +208,9 @@ def test_the_lut_is_built_once_per_run_not_once_per_file(tmp_path, monkeypatch):
 
     monkeypatch.setattr(C, "_build_vocab_lut", build_spy)
     monkeypatch.setattr(C, "_remap_sparse_file", remap_spy)
+    # The Python remap is the one spied on: keep files off the native remap
+    # (which takes the same prebuilt table).
+    monkeypatch.setenv("NOVA_BF_NO_SPARSE_NATIVE_REMAP", "1")
 
     n_files = 6
     cdir, qpath = _sparse_corpus(tmp_path, n_files=n_files, per_file=60, seed=2)
@@ -228,6 +231,10 @@ def test_hoisting_the_lut_does_not_change_results(tmp_path, monkeypatch):
     from test_prune_search_paths import _sparse_corpus, _sparse_cfg
 
     cdir, qpath = _sparse_corpus(tmp_path, n_files=5, per_file=80, seed=6)
+    # The patched `_remap_sparse_file` below is the Python remap: keep every
+    # file on it, or the native remap would take them and the comparison
+    # would not exercise the per-call build.
+    monkeypatch.setenv("NOVA_BF_NO_SPARSE_NATIVE_REMAP", "1")
 
     def read(paths):
         return {n: pq.read_table(p).to_pydict() for n, p in paths.items()}
@@ -235,11 +242,48 @@ def test_hoisting_the_lut_does_not_change_results(tmp_path, monkeypatch):
     hoisted = read(run_compute(_sparse_cfg(cdir, qpath, tmp_path / "a", k=8)))
 
     real_remap = C._remap_sparse_file
-    monkeypatch.setattr(
-        C, "_remap_sparse_file",
-        lambda o, i, v, vocab, lut=None: real_remap(o, i, v, vocab, None))
+    calls = {"n": 0}
+
+    def per_call_build(o, i, v, vocab, lut=None):
+        calls["n"] += 1
+        return real_remap(o, i, v, vocab, None)
+    monkeypatch.setattr(C, "_remap_sparse_file", per_call_build)
     per_call = read(run_compute(_sparse_cfg(cdir, qpath, tmp_path / "b", k=8)))
+    assert calls["n"] > 0, "no file took the patched per-call remap"
 
     for name in hoisted:
         assert hoisted[name]["hit_ids"] == per_call[name]["hit_ids"], name
         assert hoisted[name]["hit_scores"] == per_call[name]["hit_scores"], name
+
+
+def test_the_native_remap_uses_the_one_prebuilt_lut(tmp_path, monkeypatch):
+    """The native remap takes the same run-wide table as the Python one:
+    every file is remapped natively, the table is built once, and the
+    results equal the Python remap's."""
+    pytest.importorskip("torch")
+    import pyarrow.parquet as pq
+    from nova_bf.compute import run_compute
+    from test_prune_search_paths import _sparse_corpus, _sparse_cfg
+
+    if C._native_remap_fn() is None:
+        pytest.skip("rust_fetch with the native remap is not installed")
+    builds = {"n": 0}
+    real_build = C._build_vocab_lut
+
+    def build_spy(vocab):
+        builds["n"] += 1
+        return real_build(vocab)
+
+    def read(paths):
+        return {n: pq.read_table(p).to_pydict() for n, p in paths.items()}
+
+    n_files = 5
+    cdir, qpath = _sparse_corpus(tmp_path, n_files=n_files, per_file=80, seed=6)
+    monkeypatch.setattr(C, "_build_vocab_lut", build_spy)
+    monkeypatch.delenv("NOVA_BF_NO_SPARSE_NATIVE_REMAP", raising=False)
+    native = read(run_compute(_sparse_cfg(cdir, qpath, tmp_path / "n", k=8)))
+    assert C._native_remap_usage() == {"files": n_files, "fallback": {}}
+    assert builds["n"] == 1, f"LUT built {builds['n']} times for {n_files} files"
+    monkeypatch.setenv("NOVA_BF_NO_SPARSE_NATIVE_REMAP", "1")
+    python = read(run_compute(_sparse_cfg(cdir, qpath, tmp_path / "p", k=8)))
+    assert native == python

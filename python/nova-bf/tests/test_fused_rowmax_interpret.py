@@ -45,7 +45,7 @@ import pytest
 
 _CHILD = os.environ.get("NOVA_BF_INTERPRET_CHILD") == "1"
 
-# The child currently runs 41 tests. A floor rather than an equality so
+# The child currently runs 47 tests. A floor rather than an equality so
 # adding a case does not fail the parent, but dropping most of them does.
 _MIN_CHILD_TESTS = 30
 
@@ -504,3 +504,31 @@ if _CHILD:
             f"{float(got[0])!r} != {exact!r}: the accumulator rounded to "
             f"float16 ({float(torch.tensor(exact).half())!r}), so the bound "
             f"must keep its 2**-11 * T output term on this path")
+
+    # --- the unfused row-max kernel, `_rowmax_scaled` ---------------------
+
+    @pytest.mark.parametrize("bad", [float("-inf"), float("inf"),
+                                     float("nan")])
+    @pytest.mark.parametrize("n_cols", [5, 3000])
+    def test_rowmax_scaled_makes_a_non_finite_gram_entry_live(bad, n_cols):
+        """The unfused path's half Gram holds +/-inf for an entry past 65504
+        (and NaN after inf * 0). Under cosine scaling a -inf entry need not be
+        the row's smallest, so the kernel must report `+inf` for that row
+        rather than the max over its finite entries. Rows without a bad entry
+        keep their exact scaled max, and padded lanes (`n_cols` not a power of
+        two, and above one `BLOCK` at 3000) still read as -inf: an
+        all-negative row must not come back as 0 or +inf.
+        """
+        g = torch.Generator().manual_seed(3)
+        G = -(torch.rand(4, n_cols, generator=g) + 0.5).half()
+        G[1, n_cols // 2] = bad
+        G = G.contiguous()
+        cs = (torch.rand(n_cols, generator=g) + 0.5).float().contiguous()
+        out = torch.empty(4, dtype=torch.float32)
+        grid, args, kwargs = twopass.rowmax_scaled_call(G, cs, out)
+        twopass._rowmax_scaled[grid](*args, **kwargs)
+        assert float(out[1]) == float("inf"), out
+        keep = torch.tensor([0, 2, 3])
+        ref = (G[keep].float() * cs).amax(dim=1)
+        assert torch.equal(out[keep], ref), (out, ref)
+        assert bool((out[keep] < 0).all())

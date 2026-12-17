@@ -1,10 +1,11 @@
 """The reader's reference releases must not change a single output byte.
 
-`reader()` carries three pure-lifetime optimisations: releasing the raw
-inputs after their last use (`table`, `masks`, `mask`), releasing the hand-off
-locals after `fq.put` (`arrs`, `batches`, `keeps`, ...), and narrowing the
-table to just the filter columns before `evaluate`, its peak phase. Together
-they are worth a large reduction in peak host RSS, and all three are only safe
+The reader carries four pure-lifetime optimisations: releasing the raw
+inputs after their last use (`table`, `masks`, `mask`), releasing the
+uncompacted vector references once the batches are built (`arrs`, `b`, ...),
+releasing the hand-off locals after `fq.put` (`batches`, `keeps`, ...), and
+narrowing the table to just the filter columns before `evaluate`, its peak
+phase. They cut peak host RSS, and all of them are only safe
 because Arrow buffers are refcounted: whatever is still referenced downstream
 keeps exactly the buffers it needs alive.
 
@@ -37,6 +38,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -52,28 +54,50 @@ pytest.importorskip("torch")
 import nova_bf
 
 # Reverse patches that undo each lifetime optimisation, applied to a COPY of
-# compute.py to build the "before" package. Each `(new, old)` pair must match
-# exactly once; a mismatch fails the test rather than silently reverting
-# nothing. Order matters only in that each must be independently unique.
+# compute.py to build the "before" package. Each entry is `(lines, old)`: the
+# consecutive source statements to find, and what replaces them. Statements
+# are matched with any leading indentation (so moving them into or out of a
+# nested block does not break the test) but otherwise exactly, and each must
+# match exactly once; a mismatch fails the test rather than silently reverting
+# nothing. `old` is re-indented to the indentation of the first matched line.
 REVERSE_PATCHES = [
     # 1. release the raw inputs after their last use
-    ("                table = masks = mask = None\n", ""),
-    # 2. release the hand-off locals after `fq.put`
-    ("                    arrs = batches = batch_orig_rows = raw_stats = None\n"
-     "                    keeps = leaf_arrays = ids = b = union = None\n", ""),
-    # 3. narrow the table to the filter columns before `evaluate`.
-    #    Only the narrowing is stripped. `n_rows_file = len(table)` STAYS: read
-    #    timing references it twice more, and removing it left those pointing at
-    #    an undefined name -- the stripped package then died with a NameError
-    #    whenever NOVA_BF_READ_TIMING happened to be set. It cannot be replaced
-    #    by `len(table)` either, since patch 1 sets `table` to None by then.
-    #    Keeping it is harmless: patch 4 restores `n_rows = len(table)`, so the
+    (["table = masks = mask = None"], ""),
+    # 2. release the raw and uncompacted vector references once the batches
+    #    are built, before the next download may start
+    (["arrs = b = mv_offsets = mv_flat = None",
+      "sp_offsets = sp_idx = sp_val = sp_norms = sp_gate = None"], ""),
+    # 3. release the hand-off locals after `fq.put`
+    (["arrs = batches = batch_orig_rows = raw_stats = None",
+      "keeps = leaf_arrays = ids = b = union = file_live = None"], ""),
+    # 4. narrow the table to the filter columns before `evaluate`.
+    #    Only the narrowing is stripped. `n_rows_file` STAYS: read timing and
+    #    the build stage reference it, and it cannot be replaced by
+    #    `len(table)` everywhere since patch 1 sets `table` to None. Keeping it
+    #    is harmless: patch 5 restores `n_rows = len(table)`, so the
     #    un-optimised path is reproduced either way.
-    ("                    if filter_cols:\n"
-     "                        table = table.select(filter_cols)\n", ""),
-    ("                n_rows = n_rows_file\n",
-     "                n_rows = len(table)\n"),
+    (["if filter_cols:",
+      "    table = table.select(filter_cols)"], ""),
+    (["n_rows = n_rows_file"], "n_rows = len(table)"),
 ]
+
+
+def _strip(text: str, lines: list[str], old: str) -> str:
+    """Replace the unique run of `lines` (any leading indentation, relative
+    indentation preserved) in `text` with `old` at the run's indentation."""
+    pattern = "".join(
+        r"^(?P<ind>[ \t]*)" + re.escape(ln) + r"[ \t]*\n" if i == 0
+        else r"(?P=ind)" + re.escape(ln) + r"[ \t]*\n"
+        for i, ln in enumerate(lines))
+    hits = list(re.finditer(pattern, text, flags=re.M))
+    assert len(hits) == 1, (
+        "optimisation not found exactly once in compute.py (found "
+        f"{len(hits)}) — it was rewritten or removed, so this test can no "
+        f"longer A/B it:\n{lines!r}")
+    m = hits[0]
+    repl = f"{m.group('ind')}{old}\n" if old else ""
+    return text[:m.start()] + repl + text[m.end():]
+
 
 SPARSE_TYPE = pa.struct([
     pa.field("indices", pa.list_(pa.uint32())),
@@ -235,12 +259,8 @@ def test_stripping_the_reference_releases_changes_no_output_byte(tmp_path, dense
     shutil.copytree(src, stripped)
     cp = stripped / "nova_bf" / "compute.py"
     text = cp.read_text()
-    for new_src, old_src in REVERSE_PATCHES:
-        assert text.count(new_src) == 1, (
-            "optimisation not found exactly once in compute.py — it was "
-            "reformatted or removed, so this test can no longer A/B it:\n"
-            f"{new_src!r}")
-        text = text.replace(new_src, old_src)
+    for lines, old_src in REVERSE_PATCHES:
+        text = _strip(text, lines, old_src)
     cp.write_text(text)
 
     root = tmp_path / "data"

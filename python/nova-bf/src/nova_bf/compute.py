@@ -24,6 +24,7 @@ SearchSpec.rows selects each search's queries from the shared query set.
 
 from __future__ import annotations
 
+import atexit
 import logging
 import operator
 import os
@@ -32,10 +33,11 @@ import time
 
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import cached_property
 from queue import Empty, Queue
+import threading
 from threading import Event, Lock, Semaphore, Thread
 
 import numpy as np
@@ -47,8 +49,10 @@ from nova_bf import manifest as run_manifest
 from nova_bf import mv_fp16
 from nova_bf import profiling
 from nova_bf import thresholds as _thresholds
-from nova_bf import topk_triton
+from nova_bf import pq_mask, text_bits_triton, topk_triton
 from nova_bf import twopass
+from nova_bf import file_skip
+from nova_bf import file_stats
 from nova_bf.config import BruteForceConfig, Filter, FilterCondition, SearchSpec
 from nova_bf.filters import (
     TextPart,
@@ -61,11 +65,15 @@ from nova_bf.filters import (
     prepare_text_queries,
 )
 from nova_bf.dates import convert_table_date_columns, normalize_date_fields
-from nova_bf.ids import make_point_id
+from nova_bf.ids import make_point_id, point_ids_array
 from nova_bf.io import (
     ParquetFile, Store, configure_rust_fetch, dense_to_2d, multivector_to_ragged, rust_fetch_dense_enabled,
-    rust_fetch_columns_enabled, rust_fetch_settings,
-    sparse_to_coo_parts,
+    rust_fetch_columns_enabled, rust_fetch_decode_stats, rust_fetch_fetch_stats,
+    rust_fetch_settings,
+    rust_fetch_sparse_enabled, rust_fetch_multivector_enabled, rust_fetch_overlap_enabled, rust_fetch_overlap_setting,
+    Background, FileDownloads,
+    READ_AHEAD_AUTO_MAX_COLUMN_BYTES, columns_compressed_bytes, native_landed,
+    sparse_to_coo_parts, check_finite,
 )
 from nova_bf.results import (
     build_result_table,
@@ -77,9 +85,11 @@ from nova_bf.results import (
     vector_dtype,
     warn_if_short,
 )
+from nova_bf.timing_hooks import NO_HOOKS
 from nova_bf.tiebreak import (
     MAX_ROWS_PER_WORKER,
     NEUTRAL_KEY,
+    SENTINEL_KEY,
     _is_oom,
     build_ordinals,
     id_order_scalar,
@@ -112,7 +122,7 @@ MAX_ROWS_PER_FILE = 100_000_000
 # Fraction of FREE CUDA memory a multivector batch's whole token matrix may
 # occupy for the batch to be transferred to the device ONCE and sliced as
 # zero-copy views (see _process_batch_group), instead of one H2D per slice.
-# Conservative: the per-slice score matrix P (bounded by the token budget),
+# Conservative: the per-slice score matrix P (bounded by multivector_budget_mib),
 # metric copies, and the running top-k state share the same pool.
 _MV_RESIDENT_FREE_FRACTION = 0.5
 
@@ -188,6 +198,23 @@ _DEVICE_FAULT_MARKERS = ("device-side assert", "illegal memory access",
 # arrive as: on torch >= 2.8 a failed cudaMalloc / pinned-host allocation
 # outside the caching allocator is a `torch.AcceleratorError` too.
 _ALLOC_FAILURE_MARKERS = ("out of memory", "alloc_failed")
+
+
+# Longest the end of a scan waits for a background threshold snapshot
+# (`thresholds.SnapshotPublisher`) still in flight.
+_THR_SNAPSHOT_DRAIN_S = 60.0
+# Rows per chunk when building threshold snapshots and own top-m lists.
+_THR_CHUNK_ROWS = 8192
+# Background snapshot failures in a row after which the rest of the run
+# publishes on the scan thread.
+_THR_ASYNC_MAX_FAILURES = 3
+
+
+def _snapshot_in_background(device) -> bool:
+    """Whether threshold snapshots are copied off the scan thread: on CUDA,
+    where the device-to-host copy would otherwise stall the scan. On CPU
+    there is no copy to hide, so the publish stays on the scan thread."""
+    return str(device).startswith("cuda")
 
 
 def _is_device_fault(exc: BaseException) -> bool:
@@ -273,6 +300,7 @@ def load_queries(
             
         # Queries are kept float32 for scoring/packing, regardless of storage dtype.
         embs.append(dense_to_2d(conv[qcfg.dense_column]).astype(np.float32, copy=False))
+        check_finite(embs[-1], f"queries file {f.key}", qcfg.dense_column)
         n = len(conv)
         if qcfg.id_column:
             ids += [str(x) for x in d[qcfg.id_column]]
@@ -607,7 +635,10 @@ def load_queries_sparse(
         d = _query_meta_pydict(table, cols, qcfg.sparse_column)
         # Date columns -> epoch µs for filter arrays only (payload keeps strings).
         conv = convert_table_date_columns(table, q_date_fmts)
-        row_offsets, idx, val = sparse_to_coo_parts(conv[qcfg.sparse_column])
+        row_offsets, idx, val = sparse_to_coo_parts(
+            conv[qcfg.sparse_column], source=f"queries file {f.key} (queries.sparse_column `{qcfg.sparse_column}`)")
+        check_finite(val, f"queries file {f.key}", f"{qcfg.sparse_column}.values",
+                     row_offsets=row_offsets)
         counts_parts.append(np.diff(row_offsets))
         indices_parts.append(idx)
         values_parts.append(val)
@@ -667,7 +698,7 @@ def load_queries_multivector(
     token vectors into one flat `(total_query_tokens, D)` matrix plus a
     length-`n_q+1` token-offset array (`doc_offsets` semantics, query side).
     Queries are few, so holding every query token on the GPU at once is cheap;
-    the query axis is tiled at SCORE time (`multivector_query_block`), not
+    the query axis is tiled at SCORE time (derived from `multivector_budget_mib`), not
     here. Returns `(flat_tokens, q_offsets, ids, payload, filter_vals)`."""
     cols = [qcfg.multivector_column]
     if qcfg.id_column:
@@ -693,6 +724,8 @@ def load_queries_multivector(
         # reading it straight from `table` removes any doubt); `conv` feeds only
         # the filter fields, which may be date-normalized.
         doc_offsets, flat = multivector_to_ragged(table[qcfg.multivector_column])
+        check_finite(flat, f"queries file {f.key}", qcfg.multivector_column,
+                     row_offsets=doc_offsets)
         if flat.shape[1] > 0:
             if dim and flat.shape[1] != dim:
                 raise ValueError(
@@ -788,6 +821,306 @@ def _remap_sparse_file(
     return np.concatenate(([0], np.cumsum(counts))).astype(np.int64), m_idx, m_val
 
 
+# Remap sparse files into the query vocabulary using the native extension,
+# falling back to _remap_sparse_file when unsupported. The native path
+# releases the GIL, writes directly into pooled buffers when available,
+# and checks for non-finite values, rows needing coalescing, and weight
+# ranges. Both paths produce identical arrays.
+#
+# NOVA_BF_NO_SPARSE_NATIVE_REMAP disables the native path for debugging.
+_NATIVE_REMAP_LOCK = threading.Lock()
+_NATIVE_REMAP_STATS: dict = {"files": 0, "fallback": {}}
+
+# Whether this scan has warned about missing native remap support.
+_NATIVE_REMAP_WARNED: list = []
+
+# Per-scan sparse entry counts before and after vocabulary remapping.
+_REMAP_NNZ: dict = {"files": 0, "nnz_in": 0, "nnz_kept": 0}
+
+# Cache rust_fetch import results once per scan to avoid repeated imports
+# and partially initialized modules across reader threads.
+_RUST_FETCH_MOD: list = []
+
+
+def _rust_fetch_module():
+    """The `rust_fetch` module, or None when it does not import; the import
+    is tried only on the first call after `_native_remap_reset`."""
+    with _NATIVE_REMAP_LOCK:
+        if not _RUST_FETCH_MOD:
+            try:
+                import rust_fetch
+            except Exception:  # noqa: BLE001 - the extension is optional
+                rust_fetch = None
+            _RUST_FETCH_MOD.append(rust_fetch)
+        return _RUST_FETCH_MOD[0]
+
+
+def _native_remap_reset() -> None:
+    """Per-scan reset. Called on the scan's own thread before any reader
+    starts, so the import decision below is made there, once."""
+    with _NATIVE_REMAP_LOCK:
+        _NATIVE_REMAP_STATS.update({"files": 0, "fallback": {}})
+        _REMAP_NNZ.update({"files": 0, "nnz_in": 0, "nnz_kept": 0})
+        _NATIVE_REMAP_WARNED.clear()
+        _RUST_FETCH_MOD.clear()
+    _rust_fetch_module()
+
+
+def _note_remap_nnz(key, nnz_in: int, nnz_kept: int) -> None:
+    """Record how many of one file's sparse entries the remap kept."""
+    with _NATIVE_REMAP_LOCK:
+        _REMAP_NNZ["files"] += 1
+        _REMAP_NNZ["nnz_in"] += nnz_in
+        _REMAP_NNZ["nnz_kept"] += nnz_kept
+    logger.info("sparse-remap file=%s nnz_in=%d nnz_kept=%d kept=%.4f",
+                key, nnz_in, nnz_kept, nnz_kept / nnz_in if nnz_in else 1.0)
+
+
+def _remap_nnz_usage() -> dict:
+    with _NATIVE_REMAP_LOCK:
+        out = dict(_REMAP_NNZ)
+    out["kept_fraction"] = (round(out["nnz_kept"] / out["nnz_in"], 6)
+                            if out["nnz_in"] else None)
+    return out
+
+
+def _native_remap_usage() -> dict:
+    with _NATIVE_REMAP_LOCK:
+        return {"files": _NATIVE_REMAP_STATS["files"],
+                "fallback": dict(_NATIVE_REMAP_STATS["fallback"])}
+
+
+def _native_remap_declined(reason: str) -> None:
+    with _NATIVE_REMAP_LOCK:
+        fb = _NATIVE_REMAP_STATS["fallback"]
+        fb[reason] = fb.get(reason, 0) + 1
+
+
+def _native_remap_fn():
+    """The extension's remap entry points `(count, remap)`, or None when the
+    extension is not installed or does not have both (the remap needs the
+    count to size its outputs)."""
+    rust_fetch = _rust_fetch_module()
+    if rust_fetch is None:
+        return None
+    count = getattr(rust_fetch, "remap_sparse_count", None)
+    remap = getattr(rust_fetch, "remap_sparse_into", None)
+    return None if count is None or remap is None else (count, remap)
+
+
+def _rust_fetch_importable() -> bool:
+    return _rust_fetch_module() is not None
+
+
+def _warn_stale_remap_extension() -> None:
+    """Warn once per run that the installed extension predates the native
+    remap. Worded so that benchmark log checks count it as a fallback."""
+    with _NATIVE_REMAP_LOCK:
+        if _NATIVE_REMAP_WARNED:
+            return
+        _NATIVE_REMAP_WARNED.append(True)
+    logger.warning(
+        "the installed rust_fetch extension has no remap_sparse_count / "
+        "remap_sparse_into (an older build than this nova-bf): sparse files "
+        "fell back to the slower Python remap for the rest of the run. Rebuild "
+        "it with `make bf`.")
+
+
+def _native_remap_reason(row_offsets, indices, values, vocab, lut) -> str | None:
+    """Why the native remap cannot take this file, or None."""
+    if os.environ.get("NOVA_BF_NO_SPARSE_NATIVE_REMAP"):
+        return "NOVA_BF_NO_SPARSE_NATIVE_REMAP"
+    if lut is None or len(vocab) == 0:
+        return "no lookup table"
+    if indices.dtype not in (np.dtype(np.uint32), np.dtype(np.int32)):
+        return f"token id type {indices.dtype}"
+    if values.dtype != np.dtype(np.float32):
+        return f"value type {values.dtype}"
+    if row_offsets.dtype != np.dtype(np.int64):
+        return f"offset type {row_offsets.dtype}"
+    if not (row_offsets.flags.c_contiguous and indices.flags.c_contiguous
+            and values.flags.c_contiguous):
+        return "arrays not contiguous"
+    if _native_remap_fn() is None:
+        if not _rust_fetch_importable():
+            return "no rust_fetch extension"
+        _warn_stale_remap_extension()
+        return "extension lacks the remap"
+    return None
+
+
+def _native_remap_refused(exc) -> None:
+    """Count an argument the extension refused, keyed without its numbers so
+    that one reason is one entry."""
+    _native_remap_declined(
+        "refused: " + "".join("N" if c.isdigit() else c for c in str(exc)))
+
+
+def _native_remap_count(indices, table) -> int | None:
+    """How many entries the native remap keeps for `indices` against the LUT
+    `table` (the size to give its outputs), or None when the extension refuses
+    them. The caller must check _native_remap_reason first."""
+    count_fn, _ = _native_remap_fn()
+    try:
+        return int(count_fn(indices.view(np.uint8), table))
+    except ValueError as exc:
+        _native_remap_refused(exc)
+        return None
+
+
+def _native_remap_into(row_offsets, indices, values, table, out_offsets, out_idx,
+                       out_val, nnz_kept):
+    """Run the native remap into caller-provided outputs: `out_offsets` int64
+    of rows + 1, `out_idx` / `out_val` of at least `nnz_kept` entries (from
+    _native_remap_count) of the table's dtype / float32. Their memory may be
+    anywhere (a pool buffer, a caller's packed block).
+
+    Returns `(nnz, finite, range)` when the rows came out sorted and unique,
+    else None: the extension refused the arguments or the rows need
+    coalescing (both counted as fallbacks), and the outputs then hold
+    unspecified data. `range` as in _remap_sparse_native."""
+    _, fn = _native_remap_fn()
+    try:
+        nnz, sorted_unique, finite, vmin, vmax = fn(
+            row_offsets, indices.view(np.uint8), values.view(np.uint8), table,
+            out_offsets, out_idx.view(np.uint8), out_val.view(np.uint8),
+            indices.dtype == np.dtype(np.int32))
+    except ValueError as exc:
+        _native_remap_refused(exc)
+        return None
+    if not sorted_unique:
+        _native_remap_declined("rows need coalescing")
+        return None
+    if nnz != nnz_kept:
+        raise RuntimeError(f"native sparse remap kept {nnz} entries, counted {nnz_kept}")
+    return nnz, bool(finite), (None if nnz == 0 else (float(max(vmax, -vmin)), float(vmin)))
+
+
+def _remap_sparse_native(row_offsets, indices, values, vocab, lut, pool=None):
+    """Remap a decoded sparse file using the native extension.
+
+    Returns (result, pool_declined). If the pool declined a buffer request,
+    the caller must not retry it.
+
+    result is None if native remapping is unsupported or rows require
+    coalescing, in which case the caller falls back to _remap_sparse_file.
+    Otherwise, it contains:
+        offsets, indices, values  remapped CSR arrays
+        finite                   whether all input values are finite
+        range                    minimum and maximum retained weights
+        buffer, pool_offsets     buffer metadata, if pooled
+
+    The caller must check _native_remap_reason first.
+    """
+    from nova_bf import sparse_host_pool
+
+    table = _lut_table_for(lut, vocab)
+    n_rows = len(row_offsets) - 1
+    # Count the entries the remap keeps first, so the outputs (a pool buffer
+    # or arrays of their own) hold exactly those rather than the whole file.
+    nnz_kept = _native_remap_count(indices, table)
+    if nnz_kept is None:
+        return None, False
+    new_offsets = np.empty(n_rows + 1, dtype=np.int64)
+    held = sparse_host_pool.reserve(pool, n_rows, nnz_kept, table.dtype, values.dtype)
+    pool_declined = pool is not None and held is None
+    if held is not None:
+        buf, pool_offsets, out_idx, out_val = held
+    else:
+        buf = pool_offsets = None
+        out_idx = np.empty(nnz_kept, dtype=table.dtype)
+        out_val = np.empty(nnz_kept, dtype=np.float32)
+    try:
+        r = _native_remap_into(row_offsets, indices, values, table, new_offsets,
+                               out_idx, out_val, nnz_kept)
+        if r is None:
+            if buf is not None:
+                buf.release()
+            return None, pool_declined
+        nnz, finite, rng = r
+        out = {"offsets": new_offsets, "indices": out_idx, "values": out_val,
+               "finite": finite, "buffer": buf, "pool_offsets": pool_offsets,
+               "range": rng}
+        if buf is not None:
+            np.copyto(pool_offsets, new_offsets, casting="unsafe")
+    except BaseException:
+        if buf is not None and not buf.released:
+            buf.release()
+        raise
+    # A file with a non-finite value is an error the caller raises, so only
+    # a finite file counts as remapped (and, in the pool, as pooled).
+    if finite:
+        if buf is not None:
+            sparse_host_pool.note_direct(n_rows, nnz, table.dtype, values.dtype)
+        with _NATIVE_REMAP_LOCK:
+            _NATIVE_REMAP_STATS["files"] += 1
+    return out, pool_declined
+
+
+class _PinnedStagingRing:
+    """Use two reusable pinned host buffers per array type for asynchronous
+    GPU transfers. Wait for each buffer's previous copy before reusing it.
+
+    Buffers grow as needed and are reused across slices. Arrays exceeding
+    MAX_ELEMS use pageable memory instead to limit pinned memory usage.
+    NOVA_BF_NO_SPARSE_PINNED disables pinned staging."""
+
+    # Per array: 16M elements = 64 MiB at 4 bytes, 128 MiB at 8.
+    MAX_ELEMS = 16 << 20
+
+    def __init__(self):
+        import threading
+
+        self._slots = [dict(), dict()]
+        self._events = [None, None]
+        self._next = 0
+        self._lock = threading.Lock()
+
+    def fits(self, arrays: dict) -> bool:
+        return all(int(np.asarray(a).size) <= self.MAX_ELEMS for a in arrays.values())
+
+    def upload(self, arrays: dict, device: str) -> dict:
+        """Copy host numpy arrays to `device` through one pinned slot; returns
+        the device tensors. The copies, and the event that guards the slot,
+        are ordered on `device`'s current stream."""
+        import torch
+
+        with self._lock, torch.cuda.device(torch.device(device)):
+            i = self._next
+            self._next = 1 - i
+            ev = self._events[i]
+            if ev is not None:
+                ev.synchronize()      # that slot's copy (two slices ago) is done
+            slot = self._slots[i]
+            out = {}
+            for name, arr in arrays.items():
+                src = torch.from_numpy(np.ascontiguousarray(arr))
+                buf = slot.get(name)
+                if buf is None or buf.dtype != src.dtype or buf.numel() < src.numel():
+                    cap = max(1, int(src.numel() * 1.25))
+                    buf = torch.empty(cap, dtype=src.dtype, pin_memory=True)
+                    slot[name] = buf
+                stage = buf[: src.numel()]
+                stage.copy_(src)
+                out[name] = stage.to(device, non_blocking=True)
+            ev = torch.cuda.Event()
+            ev.record()
+            self._events[i] = ev
+            return out
+
+
+_SPARSE_STAGING: _PinnedStagingRing | None = None
+
+
+def _sparse_staging(device: str) -> _PinnedStagingRing | None:
+    global _SPARSE_STAGING
+    if not str(device).startswith("cuda") or os.environ.get("NOVA_BF_NO_SPARSE_PINNED"):
+        return None
+    if _SPARSE_STAGING is None:
+        _SPARSE_STAGING = _PinnedStagingRing()
+    return _SPARSE_STAGING
+
+
 def _sparse_batch_to_csr(
     row_offsets: np.ndarray, indices: np.ndarray, values: np.ndarray,
     r0: int, r1: int, vocab: np.ndarray, device: str,
@@ -809,6 +1142,12 @@ def _sparse_batch_to_csr(
         )
     crow = (row_offsets[r0 : r1 + 1] - lo).astype(idx_dtype, copy=False)
     indices = indices.astype(idx_dtype, copy=False)
+    staging = _sparse_staging(device)
+    parts = {"crow": crow, "col": indices[lo:hi], "val": values[lo:hi]}
+    if staging is not None and staging.fits(parts):
+        d = staging.upload(parts, device)
+        return torch.sparse_csr_tensor(d["crow"], d["col"], d["val"],
+                                       size=(r1 - r0, len(vocab)), check_invariants=False)
     Cb = torch.sparse_csr_tensor(
         torch.from_numpy(crow),
         torch.from_numpy(indices[lo:hi]),
@@ -879,7 +1218,20 @@ def fuse_cnorm() -> bool:
     return v.strip().lower() not in ("0", "false", "no", "off")
 
 def _scores(Q, C, metric: str, q_norms=None, scale_in_packer: bool = False,
-            cnorm_in_packer: bool = False):
+            cnorm_in_packer: bool = False, c_norms=None):
+    """Score queries `Q` against corpus rows `C` (larger = nearer).
+
+    `c_norms`, cosine only: the corpus row L2 norms of this same `C`, already
+    clamped at `1e-12` (a `DenseBatchSlice.col_norms()`), on C's device. A
+    caller that owns a slice passes its cached norms so every consumer of a
+    slice divides by the one corpus norm. When absent, the norms are computed
+    here from `C`, with the same result.
+    """
+    if c_norms is not None and tuple(c_norms.shape) != (int(C.shape[0]),):
+        raise ValueError(
+            f"c_norms must have shape ({int(C.shape[0])},), one norm per "
+            f"corpus row; got {tuple(c_norms.shape)}"
+        )
     if metric == "cosine":
         # Normalize after GEMM to avoid rounding from pre-normalizing C and to
         # match DenseBatchSlice's shared-Gram path.
@@ -894,7 +1246,9 @@ def _scores(Q, C, metric: str, q_norms=None, scale_in_packer: bool = False,
                 )
             return Q @ C.T
         
-        raw = (Q @ C.T).div_(C.norm(dim=1).clamp_min(1e-12)[None, :])
+        if c_norms is None:
+            c_norms = C.norm(dim=1).clamp_min(1e-12)
+        raw = (Q @ C.T).div_(c_norms[None, :])
         if scale_in_packer:
             # The packer already scaled the scores, so no need to
             # scale here
@@ -934,33 +1288,73 @@ def _sparse_file_norms(row_offsets: np.ndarray, indices: np.ndarray, values: np.
     return np.sqrt(sumsq).astype(np.float32)
 
 
+# Rows gathered per step by `compact_rows_in_place`, as bytes of the per-thread
+# scratch block they pass through.
+_COMPACT_BLOCK_BYTES = 16 << 20
+_COMPACT_SCRATCH = threading.local()
+
+
+def compact_rows_in_place(arr: np.ndarray, rows: np.ndarray) -> np.ndarray:
+    """Move rows `rows` (strictly increasing) of the 2-D array `arr` to its
+    front, in order, and return that prefix `arr[:len(rows)]`.
+
+    Row j moves to position j <= rows[j], so walking forward never overwrites
+    a row still to be moved. Rows go through a small reused scratch block (a
+    block's sources may overlap its own destination), so nothing the size of
+    the file is allocated. The rows before the first dropped one stay where
+    they are."""
+    n = len(rows)
+    if n == 0:
+        return arr[:0]
+    # The gather below clamps instead of raising, so check the range here
+    # (rows are increasing: the last one is the largest).
+    if rows[0] < 0 or rows[-1] >= arr.shape[0]:
+        raise IndexError(f"compaction rows span [{int(rows[0])}, {int(rows[-1])}] "
+                         f"but the array has {arr.shape[0]} rows")
+    moved = rows != np.arange(n, dtype=rows.dtype)
+    start = int(np.argmax(moved))
+    if not moved[start]:
+        return arr[:n]  # every kept row is already in place
+    row_bytes = max(1, arr.shape[1] * arr.dtype.itemsize)
+    step = max(1, _COMPACT_BLOCK_BYTES // row_bytes)
+    scratch = getattr(_COMPACT_SCRATCH, "buf", None)
+    if scratch is None or scratch.nbytes < min(step, n) * row_bytes:
+        scratch = _COMPACT_SCRATCH.buf = np.empty(min(step, n) * row_bytes, np.uint8)
+    for i0 in range(start, n, step):
+        i1 = min(n, i0 + step)
+        tmp = scratch[: (i1 - i0) * row_bytes].view(arr.dtype).reshape(i1 - i0, arr.shape[1])
+        # mode="clip": no bounds pass over `out` (the rows are in range).
+        np.take(arr, rows[i0:i1], axis=0, out=tmp, mode="clip")
+        arr[i0:i1] = tmp
+    return arr[:n]
+
+
 class DenseCorpusBatch:
-    """Decoded dense corpus vectors for one file: `(n_rows, dim)`. Exposes the
-    same `.n_rows`/`.nbytes`/`.compact`/`.transfer` surface as
-    `SparseCorpusBatch` so `run_compute`'s per-file loop never branches on
-    vector_type.
+    """Decoded dense vectors for one file, shaped (n_rows, dim).
 
-    `share_gram` is set by `_process_batch_group` once it knows how many
-    DISTINCT metrics will score this batch, and is
-    handed to every slice `transfer` produces — carried on the batch rather
-    than passed as a `transfer` argument so the `transfer(r0, r1, device)`
-    surface stays identical across vector_types. See `DenseBatchSlice`."""
+    Shares the SparseCorpusBatch interface so the scan loop does not need
+    to distinguish vector types.
 
-    _RING_SIZE = 2
+    buffer: Optional pooled host buffer. GPU copies are tracked to prevent
+    reuse before transfers complete. The scan owns and releases the buffer.
 
-    def __init__(self, arr: np.ndarray):
+    share_gram: Set by _process_batch_group based on the number of distinct
+    scoring metrics and passed to each DenseBatchSlice, keeping the transfer
+    interface consistent across vector types.
+    """
+
+    def __init__(self, arr: np.ndarray, buffer=None):
         self.arr = arr
+        self.buffer = buffer
         self.share_gram = False
         # Configured by `_process_batch_group` only when a CUDA batch has enough
         # slices to overlap transfer with scoring. Keeping this on the batch
         # preserves `transfer(r0, r1, device)` as the single observable seam.
         self._transfer_mode = 0
-        self._pinned_rows = 0
-        self._ring = None
-        self._ring_ready = None
-        self._ring_i = 0
         self._copy_stream = None
         self._prefetched = {}
+        # Set once `compact` has moved rows within the array.
+        self._stale = False
 
     @property
     def exact_fp16(self) -> bool:
@@ -980,33 +1374,88 @@ class DenseCorpusBatch:
     def nbytes(self) -> int:
         return int(self.arr.nbytes)
 
+    @property
+    def pinned(self) -> bool:
+        """Whether the rows sit in page-locked memory (a pinned pool buffer)."""
+        return self.buffer is not None and self.buffer.pinned
+
     def compact(self, keep: np.ndarray) -> tuple["DenseCorpusBatch", np.ndarray]:
         """`keep` is a per-row mask; returns the compacted batch plus each
         surviving row's TRUE file-row number (`orig_rows`) — both
         `make_point_id` and an `id_column` lookup are keyed on that true row,
         not on position in the compacted array.
 
-        Dtype-preserving (a fancy-index gather keeps it): the host array stays
-        in the parquet's stored width all the way to `transfer`."""
-        orig_rows = np.nonzero(keep)[0]
-        return DenseCorpusBatch(self.arr[orig_rows]), orig_rows
+        In place: the kept rows move to the front of this batch's own array
+        (`compact_rows_in_place`), in file order, and the compacted batch is
+        a view of that prefix in the same buffer. This batch's rows are then
+        stale, and it refuses to transfer any. Dtype-preserving: the host
+        array stays in the parquet's stored width all the way to `transfer`."""
+        orig_rows = np.flatnonzero(keep)
+        arr = compact_rows_in_place(self.arr, orig_rows)
+        self._stale = True
+        return DenseCorpusBatch(arr, self.buffer), orig_rows
 
-    def configure_transfer(self, rows: int, mode: int) -> None:
-        """Configure fixed-size pinned staging for this batch's slice loop.
+    def compact_copy(self, keep: np.ndarray, pool=None) -> tuple["DenseCorpusBatch", np.ndarray]:
+        """Compact selected rows without modifying the original batch.
 
-        `rows` is the resolved batch step, rather than the first slice's row
-        count. Filtered files have different surviving-row counts; allocating
-        from those counts would create an unbounded set of pinned-cache size
-        classes across a run.
+        If all rows are kept, the new batch shares the original rows and buffer.
+        Otherwise, gather the selected rows into a pooled buffer when available,
+        or a standalone array. Pooled buffers are released by the scan, and
+        CUDA events prevent reuse until both batches' transfers complete.
         """
-        self._pinned_rows = rows
+        from nova_bf.host_pool import HostPoolError
+
+        orig_rows = np.flatnonzero(keep)
+        if len(orig_rows) == self.n_rows:
+            return DenseCorpusBatch(self.arr, self.buffer), orig_rows
+        shape = (len(orig_rows), *self.arr.shape[1:])
+        if pool is not None and len(orig_rows):
+            try:
+                buf = pool.acquire(int(np.prod(shape)) * self.arr.dtype.itemsize)
+            except HostPoolError as exc:
+                logger.debug("dense host pool: compacted rows copied to pageable "
+                             "memory: %s", exc)
+            else:
+                try:
+                    out = buf.array(shape, self.arr.dtype)
+                    np.take(self.arr, orig_rows, axis=0, out=out)
+                except BaseException:
+                    buf.release()
+                    raise
+                return DenseCorpusBatch(out, buf), orig_rows
+        return DenseCorpusBatch(np.ascontiguousarray(self.arr[orig_rows])), orig_rows
+
+    def rows_shared_with(self, other) -> bool:
+        """Whether this batch holds exactly `other`'s rows in the same memory
+        (itself, or `compact_copy` keeping every row), so the two can score
+        the same device slices."""
+        return isinstance(other, DenseCorpusBatch) and (
+            other is self or (self.arr is other.arr and not self._stale))
+
+    def detached(self) -> "DenseCorpusBatch":
+        """This batch's rows copied out of its pool buffer into memory of its
+        own, for a batch kept beyond its file (the coalesce buffer)."""
+        return DenseCorpusBatch(np.array(self.arr, copy=True))
+
+    def configure_transfer(self, mode: int) -> None:
+        """Enable copy-stream transfers (`prefetch`) for this batch's slice loop."""
         self._transfer_mode = mode
 
+    def _host(self, r0: int, r1: int):
+        """Rows r0:r1 as a CPU tensor over the batch's own memory."""
+        import torch
+
+        if self.buffer is not None and self.buffer.released:
+            raise RuntimeError("dense batch read after its host buffer was released")
+        if self._stale:
+            raise RuntimeError("dense batch read after it was compacted in place")
+        return torch.from_numpy(self.arr[r0:r1])
+
     def transfer(self, r0: int, r1: int, device: str) -> "DenseBatchSlice":
-        """Transfer one dense row slice and present it to scoring as float32. 
-        
+        """Transfer one dense row slice and present it to scoring as float32.
+
         The H2D copy preserves the stored dtype; widening happens on the device
-        so narrow corpus storage reduces transfer bandwidth without changing scoring. 
+        so narrow corpus storage reduces transfer bandwidth without changing scoring.
         """
         import torch
 
@@ -1015,11 +1464,22 @@ class DenseCorpusBatch:
         if prepared is not None:
             Cb, ready = prepared
         elif self._transfer_mode:
-            Cb, ready = self._transfer_pinned(r0, r1, device)
+            Cb, ready = self._copy(self.prepare_prefetch(r0, r1, device))
         else:
-            Cb = torch.from_numpy(self.arr[r0:r1]).to(device, non_blocking=True)
+            host = self._host(r0, r1)
+            Cb = host.to(device, non_blocking=True)
+            if self.buffer is not None and Cb.is_cuda:
+                # From page-locked memory this copy is asynchronous: the
+                # buffer is reused only after it has run.
+                done = torch.cuda.Event()
+                done.record(torch.cuda.current_stream(Cb.device))
+                self.buffer.record_read(done)
             if Cb.dtype is not torch.float32:
                 Cb = Cb.to(torch.float32)
+            elif self.buffer is not None and Cb.data_ptr() == host.data_ptr():
+                # On the CPU `.to` returns the pool's own memory; score from
+                # a copy so nothing can see the buffer after its reuse.
+                Cb = Cb.clone()
         assert Cb.dtype is torch.float32, (
             f"dense slices must reach the scoring path as float32, got {Cb.dtype}"
         )
@@ -1028,56 +1488,33 @@ class DenseCorpusBatch:
         )
 
     def prefetch(self, r0: int, r1: int, device: str) -> None:
-        """Start a pinned copy; `transfer` later publishes its device slice.
+        """Enqueue one slice's copy on the copy stream; `transfer` later
+        publishes its device slice.
 
         Keeping publication in `transfer` preserves the instrumentation seam:
         a transfer observer sees the slice immediately before scoring even
         though its data movement started one slice earlier.
-
-        The two halves can run on different threads (see `_run_dense_prefetch`).
-        `prepare_prefetch` runs on the GPU-feeding thread. `stage_prefetch` runs
-        on the feeding thread or on the staging helper.
         """
-        self.stage_prefetch(self.prepare_prefetch(r0, r1, device))
+        self._prefetched[(r0, r1)] = self._copy(self.prepare_prefetch(r0, r1, device))
 
     def prepare_prefetch(self, r0: int, r1: int, device: str) -> "_DensePrefetchPlan":
-        """Allocate one slice's device memory on the CALLING thread.
-
-        Called on the GPU-feeding thread, before the previous slice is scored,
-        so device allocations happen in the same order as inline staging.
-        An out-of-memory error then raises here, before that slice's
-        temporaries exist, instead of on the helper at an arbitrary point
-        during scoring. The fp32 widen target is allocated here too.
+        """Allocate one slice's device memory on the calling (GPU-feeding)
+        thread, before the previous slice is scored, so an out-of-memory
+        error raises here, before that slice's temporaries exist. The fp32
+        widen target is allocated here too.
 
         Also resolves an unindexed `cuda` device to this thread's current
-        device. The helper thread does not share this thread's device context.
+        device.
         """
         import torch
 
         key = (r0, r1)
         if key in self._prefetched:
             raise RuntimeError(f"dense slice {key} was prefetched twice")
-        rows = r1 - r0
-        if rows > self._pinned_rows:
-            raise RuntimeError(
-                f"dense transfer slice has {rows} rows, above its configured "
-                f"pinned staging capacity {self._pinned_rows}"
-            )
         dev = torch.device(device)
         if dev.type == "cuda" and dev.index is None:
             dev = torch.device("cuda", torch.cuda.current_device())
         with torch.cuda.device(dev):
-            if self._ring is None:
-                dtype = torch.from_numpy(self.arr[:1]).dtype
-                self._ring = [
-                    torch.empty(
-                        (self._pinned_rows, self.arr.shape[1]),
-                        dtype=dtype,
-                        pin_memory=True,
-                    )
-                    for _ in range(self._RING_SIZE)
-                ]
-                self._ring_ready = [None] * self._RING_SIZE
             if self._copy_stream is None:
                 # Per device, not per batch: see `_device_streams`.
                 self._copy_stream = _dense_copy_stream(dev)
@@ -1085,61 +1522,36 @@ class DenseCorpusBatch:
             # Only the copy stream uses `dst`. `out` is handed to compute,
             # which records its stream on it in `wait_on`.
             with torch.cuda.stream(self._copy_stream):
-                shape = (rows, self.arr.shape[1])
-                dst = torch.empty(shape, dtype=self._ring[0].dtype, device=dev)
+                shape = (r1 - r0, self.arr.shape[1])
+                dtype = torch.from_numpy(self.arr[:0]).dtype
+                dst = torch.empty(shape, dtype=dtype, device=dev)
                 out = (
                     dst if dst.dtype is torch.float32
                     else torch.empty(shape, dtype=torch.float32, device=dev)
                 )
         return _DensePrefetchPlan(r0, r1, dev, dst, out)
 
-    def stage_prefetch(self, plan: "_DensePrefetchPlan") -> None:
-        """Fill a prepared slice: host copy into the ring, then enqueue the H2D.
-
-        Allocates no device memory. Safe on the staging helper thread because
-        the caller never has two stagings in flight. It waits for each one
-        before the matching `transfer` and before submitting the next. So the
-        ring cursor, `_ring_ready` and the transfer counters have one writer at
-        a time, and the future's completion orders those writes before the
-        feeding thread reads them. `_prefetched` is the exception: this thread
-        inserts key i+1 while the feeding thread may pop key i. Those are
-        different keys, and single dict operations are atomic under the GIL.
-        """
-        self._prefetched[(plan.r0, plan.r1)] = self._stage(plan)
-
-    def _transfer_pinned(self, r0: int, r1: int, device: str):
-        """Stage one slice through the fixed two-slot pinned-memory ring."""
-        return self._stage(self.prepare_prefetch(r0, r1, device))
-
-    def _stage(self, plan: "_DensePrefetchPlan"):
+    def _copy(self, plan: "_DensePrefetchPlan"):
+        """Enqueue a prepared slice's H2D copy (straight from the batch's
+        memory) and its widen on the copy stream; returns the float32 slice
+        and the event that marks both done."""
         import torch
 
-        # Helper threads start on the default device.
         with torch.cuda.device(plan.device):
-            rows = plan.r1 - plan.r0
-            slot = self._ring_i % self._RING_SIZE
-            self._ring_i += 1
-            
-            # Wait for the slot's previous DMA before reusing its buffer.
-            previous = self._ring_ready[slot]
-            if previous is not None:
-                previous.synchronize()
-            host = self._ring[slot][:rows]
-            host.copy_(torch.from_numpy(self.arr[plan.r0:plan.r1]))
-
+            host = self._host(plan.r0, plan.r1)
             with torch.cuda.stream(self._copy_stream):
                 plan.dst.copy_(host, non_blocking=True)
-                
                 # Widen after H2D on the same stream to avoid races.
                 if plan.out is not plan.dst:
                     plan.out.copy_(plan.dst)
                 ready = torch.cuda.Event()
                 ready.record(self._copy_stream)
-            self._ring_ready[slot] = ready
-        _DENSE_TRANSFER_STATS["pinned_slices"] += 1
+            if self.buffer is not None:
+                self.buffer.record_read(ready)
+        if self.pinned:
+            _DENSE_TRANSFER_STATS["pinned_slices"] += 1
         _DENSE_TRANSFER_STATS["copy_stream_slices"] += 1
         Cb = plan.out
-        
         # Release plan references; the allocator tracks dst's stream use.
         plan.dst = plan.out = None
         return Cb, ready
@@ -1180,6 +1592,12 @@ class DenseBatchSlice:
     cache. A batch scored by a SINGLE metric keeps the unshared `_scores` path
     untouched, so the common case pays neither the extra matrix nor any change
     in output.
+
+    The Gram is a lazy cache read only by `score`, i.e. by members scored in
+    one pass. A two-pass plan (`_twopass_prepare`) scores its narrowed rows
+    with `_scores` directly and never builds or reads it, so the two coexist:
+    dot and cosine derived here are bit-identical to `_scores` (same GEMM,
+    then the same divides in the same order).
     """
 
     Cb: object  # torch.Tensor, (n_rows, dim)
@@ -1191,13 +1609,21 @@ class DenseBatchSlice:
     # `Cb`; absent on the pageable path.
     ready: object = None
     _raw: object = None       # lazy Q @ Cbᵀ — only ever built when share_gram
-    _c_norms: object = None   # lazy per-row L2 norms (cosine)
-    _c_norms_raw: object = None  # lazy per-row L2 norms, UNCLAMPED (the guards)
-    _c_sq: object = None      # lazy per-row squared L2 norms (euclidean)
+    # Lazy per-row corpus quantities, independent of the queries and so shared
+    # by every view of this slice (`for_group`): "c" L2 norms (cosine),
+    # "raw" the same UNCLAMPED (the guards), "sq" squared norms (euclidean).
+    _corpus: dict = field(default_factory=dict)
 
     @property
     def n_rows(self) -> int:
         return self.Cb.shape[0]
+
+    def for_group(self, share_gram: bool) -> "DenseBatchSlice":
+        """This slice as another batch group scores it: the same device rows
+        and corpus norms, with that group's own shared-Gram flag and its own
+        Gram cache (the Gram depends on the group's queries)."""
+        return DenseBatchSlice(self.Cb, share_gram, exact_fp16=self.exact_fp16,
+                               ready=self.ready, _corpus=self._corpus)
 
     def wait_on(self, stream) -> None:
         """Make `stream` wait for this slice and own its device allocation."""
@@ -1212,25 +1638,33 @@ class DenseBatchSlice:
 
         Shared by cosine scoring and the two-pass column scaling.
         """
-        if self._c_norms is None:
-            self._c_norms = self.col_norms_raw().clamp_min(1e-12)
-        return self._c_norms
+        got = self._corpus.get("c")
+        if got is None:
+            got = self._corpus["c"] = self.col_norms_raw().clamp_min(1e-12)
+        return got
 
     def col_norms_raw(self):
         """Return corpus L2 norms before the normalization clamp.
 
         Two-pass guards use these so the clamp cannot hide near-zero rows.
         """
-        if self._c_norms_raw is None:
-            self._c_norms_raw = self.Cb.norm(dim=1)
-        return self._c_norms_raw
+        got = self._corpus.get("raw")
+        if got is None:
+            got = self._corpus["raw"] = self.Cb.norm(dim=1)
+        return got
 
     def score(self, Q, metric: str, q_norms=None, scale_in_packer: bool = False,
               cnorm_in_packer: bool = False):
         if not self.share_gram:
+            # Cosine divides by this slice's cached corpus norms, the same
+            # ones the two-pass and the packer use. With `cnorm_in_packer`
+            # the packer divides instead, so none are passed.
+            c_norms = (self.col_norms()
+                       if metric == "cosine" and not cnorm_in_packer else None)
             return _scores(Q, self.Cb, metric, q_norms,
                            scale_in_packer=scale_in_packer,
-                           cnorm_in_packer=cnorm_in_packer)
+                           cnorm_in_packer=cnorm_in_packer,
+                           c_norms=c_norms)
 
         if cnorm_in_packer:
             raise ValueError("cnorm_in_packer is not supported on the "
@@ -1247,30 +1681,62 @@ class DenseBatchSlice:
         if metric == "cosine":
             # clamp matches F.normalize's eps, so a zero corpus row scores
             # 0 rather than NaN — identical convention to `_scores`.
-            self.col_norms()
+            c_norms = self.col_norms()
             # `raw` is shared with dot/euclidean scoring, so normalize out of place first,
             # then in place on the resulting copy.
             #
             # Cosine divides by corpus norms per column and query norms per row. The
             # column-wise divide affects candidate ordering and must happen before
             # selection; the row-wise divide can be fused into the packer.
-            out = raw.div(self._c_norms[None, :])
+            out = raw.div(c_norms[None, :])
             return out if scale_in_packer else out.div_(q_norms[:, None])
         # euclidean: negate the distance so larger = nearer (topk picks
         # nearest), matching `_scores`. Accumulated into ONE new tensor
         # (`raw.mul(-2)` then two broadcast adds in place) rather than the
         # naive `q_sq + c_sq - 2*raw`, which would hold two temporaries of the
         # full (n_q, rows) size at once.
-        if self._c_sq is None:
-            self._c_sq = self.Cb.pow(2).sum(1)
+        c_sq = self._corpus.get("sq")
+        if c_sq is None:
+            c_sq = self._corpus["sq"] = self.Cb.pow(2).sum(1)
         # `run_compute` supplies `q_norms` for euclidean specs precisely so this
         # is a reuse rather than a recompute; the fallback keeps `score()`
         # callable standalone (tests, any future direct caller).
         q_sq = q_norms.pow(2) if q_norms is not None else Q.pow(2).sum(1)
         d2 = raw.mul(-2.0)
-        d2 += self._c_sq[None, :]
+        d2 += c_sq[None, :]
         d2 += q_sq[:, None]
         return d2.clamp_min_(0).sqrt_().neg_()
+
+
+def _sparse_value_range(values: np.ndarray) -> tuple[float, float] | None:
+    """Return (max absolute weight, min weight), or None for an empty file.
+
+    Computed once per file in the reader thread to avoid per-slice reductions
+    in the scan thread.
+    """
+    if values.size == 0:
+        return None
+    vmax, vmin = values.max(), values.min()
+    return float(np.maximum(vmax, -vmin)), float(vmin)
+
+
+# Smallest normal float32: below it the block-skip margins do not hold.
+_MIN_NORMAL_F32 = float(np.finfo(np.float32).tiny)
+
+
+def _usable_value_range(rng) -> bool:
+    """Whether the file-wide weight range can replace per-slice reductions.
+
+    Finite, strictly positive, normal weights allow every slice to use
+    the file-wide range. Otherwise, compute each slice's range separately.
+
+    The file-wide maximum makes the overflow guard more conservative:
+    near the FP32 limit, it may reject slices that would otherwise pass.
+    """
+    if rng is None:
+        return False
+    vmax, vmin = rng
+    return vmax == vmax and vmax != float("inf") and vmin >= _MIN_NORMAL_F32
 
 
 class SparseCorpusBatch:
@@ -1305,6 +1771,31 @@ class SparseCorpusBatch:
         # through `.compact()`/`_concat_sparse_batches` like `vocab`.
         self.zero_gate_ok = zero_gate_ok
         self.q_cache = q_cache
+        # Optional file-wide weight range (max |weight|, min weight),
+        # reused by transfer() to avoid per-slice reductions.
+        self.value_range: tuple[float, float] | None = None
+
+        # Optional pooled buffer and packed row offsets. Indices and values
+        # are views of the buffer; row_offsets remains reader-owned.
+        self.buffer = None
+        self.pool_offsets: np.ndarray | None = None
+
+        # GPU transfer stream (None: no transfers; False: multiple streams).
+        self._read_stream = None
+
+    def attach_buffer(self, buffer, pool_offsets: np.ndarray) -> None:
+        self.buffer, self.pool_offsets = buffer, pool_offsets
+
+    def detached(self) -> "SparseCorpusBatch":
+        """This batch with arrays of its own, for a batch kept beyond its
+        file's pool buffer."""
+        out = SparseCorpusBatch(
+            self.row_offsets, np.array(self.indices, copy=True),
+            np.array(self.values, copy=True), self.norms, self.vocab,
+            self.need_row_norms, self.zero_gate_ok, self.q_cache,
+        )
+        out.value_range = self.value_range
+        return out
 
     @property
     def n_rows(self) -> int:
@@ -1321,23 +1812,88 @@ class SparseCorpusBatch:
         row_offsets, indices, values, norms, orig_rows = _compact_sparse_rows(
             self.row_offsets, self.indices, self.values, self.norms, keep
         )
-        return (
-            SparseCorpusBatch(
-                row_offsets, indices, values, norms, self.vocab, self.need_row_norms,
-                self.zero_gate_ok, self.q_cache,
-            ),
-            orig_rows,
+        if self.buffer is not None:
+            # The compacted batch must not see the pool buffer, which goes
+            # back to the pool independently of it.
+            if np.may_share_memory(indices, self.indices):
+                indices = np.array(indices, copy=True)
+            if np.may_share_memory(values, self.values):
+                values = np.array(values, copy=True)
+        out = SparseCorpusBatch(
+            row_offsets, indices, values, norms, self.vocab, self.need_row_norms,
+            self.zero_gate_ok, self.q_cache,
         )
+        out.value_range = self.value_range      # still bounds the kept rows
+        return out, orig_rows
+
+    def _pooled_csr(self, r0: int, r1: int, device: str):
+        """Transfer a CSR row slice directly from its pooled host buffer to
+        device, rebasing row offsets on the device without extra host copies.
+
+        CUDA events prevent buffer reuse until all transfers complete.
+        """
+        import torch
+
+        if self.buffer.released:
+            raise RuntimeError("sparse batch read after its host buffer was released")
+        lo, hi = int(self.row_offsets[r0]), int(self.row_offsets[r1])
+        crow = torch.from_numpy(self.pool_offsets[r0 : r1 + 1]).to(device, non_blocking=True)
+        col = torch.from_numpy(self.indices[lo:hi]).to(device, non_blocking=True)
+        val = torch.from_numpy(self.values[lo:hi]).to(device, non_blocking=True)
+        if crow.is_cuda:
+            # From page-locked memory these copies are asynchronous (a pool
+            # kept pageable by NOVA_BF_NO_SPARSE_PINNED copies synchronously);
+            # the event covers them either way.
+            stream = torch.cuda.current_stream(crow.device)
+            done = torch.cuda.Event()
+            done.record(stream)
+            if self._read_stream == stream:
+                # Same stream as every earlier slice: the latest event
+                # covers them all.
+                self.buffer.record_latest_read(done)
+            elif self._read_stream is None:
+                self.buffer.record_read(done)
+                self._read_stream = stream
+            else:
+                self.buffer.record_read(done)
+                self._read_stream = False     # mixed streams: keep every event
+            crow = crow.sub_(lo) if lo else crow
+        else:
+            # On the CPU `.to` returns the pool's own memory: score from
+            # copies, so nothing can see the buffer after its reuse.
+            crow, col, val = crow - lo, col.clone(), val.clone()
+        return torch.sparse_csr_tensor(crow, col, val, size=(r1 - r0, len(self.vocab)),
+                                       check_invariants=False)
 
     def transfer(self, r0: int, r1: int, device: str) -> "SparseBatchSlice":
         import torch
 
-        Cb = _sparse_batch_to_csr(self.row_offsets, self.indices, self.values, r0, r1, self.vocab, device)
+        from nova_bf import sparse_host_pool
+
+        if self.buffer is not None:
+            Cb = self._pooled_csr(r0, r1, device)
+        else:
+            Cb = _sparse_batch_to_csr(self.row_offsets, self.indices, self.values, r0, r1, self.vocab, device)
+        sparse_host_pool.note_slice(self.buffer is not None)
         row_norms = (
             torch.from_numpy(self.norms[r0:r1]).to(device, non_blocking=True)
             if self.need_row_norms else None
         )
-        return SparseBatchSlice(Cb, row_norms, self.zero_gate_ok, self.q_cache)
+        # Host-side weight range for the posting-list kernel (its overflow
+        # check and the dense hot-token path's positivity requirement), so
+        # neither needs a device reduction and sync. NaN propagates. Skipped
+        # when the run never uses the kernel.
+        vmax = vmin = None
+        if self.q_cache is None or self.q_cache.kernel != "cusparse":
+            lo, hi = int(self.row_offsets[r0]), int(self.row_offsets[r1])
+            if hi > lo and _usable_value_range(self.value_range):
+                vmax, vmin = self.value_range
+            elif hi > lo:
+                v = self.values[lo:hi]
+                vmax, vmin = v.max(), v.min()
+                vmax, vmin = float(np.maximum(vmax, -vmin)), float(vmin)
+        return SparseBatchSlice(Cb, row_norms, self.zero_gate_ok, self.q_cache,
+                                value_absmax=vmax, value_min=vmin)
 
 
 # The zero-score no-overlap gate (`raw == 0` in `SparseBatchSlice.score`) is
@@ -1356,40 +1912,34 @@ _SPARSE_SWAP_MAX_DENSE_BYTES = int(
 )
 
 
-# How many times a prune THRESHOLD was actually applied, for the manifest.
+# How many times a prune THRESHOLD was actually applied, for the manifest:
+# once per (slice, search) -- each member of a batch group counts on its own,
+# so two searches over 14 slices give 28. A threshold that is still the
+# all-sentinel warm-up value counts too: "applied" means passed to the packer,
+# not that it removed anything.
 # `NOVA_BF_NO_PRUNE` records what was permitted; this records what happened.
 # Unlike the two Triton kernels, prune cannot decline at runtime -- but it can
 # be permitted and never applied (no search reaches the pre-top-K path), and the
 # switch alone could not tell those apart.
 _PRUNE_APPLIED = {"count": 0}
+# Where the GPU-feeding loop waits, in seconds since the process started: on
+# the GPU (`sync_wait`: backpressure and end-of-batch drains). Read per file
+# by the `per-file-extra` line.
+_FEED_WAITS = {"sync_wait": 0.0}
+
+
+def feed_wait_counters() -> dict:
+    """A copy of `_FEED_WAITS`, for per-file logging."""
+    return dict(_FEED_WAITS)
+
+
+# Dense H2D: the resolved mode (`NOVA_BF_PINNED`), slices copied from
+# page-locked memory, and slices copied on the copy stream (`prefetch`).
 _DENSE_TRANSFER_STATS = {
     "mode": 2,
     "pinned_slices": 0,
     "copy_stream_slices": 0,
-    "prefetch_inline": False,
 }
-
-
-def _dense_prefetch_inline() -> bool:
-    """Whether mode-2 staging runs inline on the GPU-feeding thread.
-
-    Off by default: the next slice's host copy into pinned memory runs on one
-    helper thread so it overlaps the current slice's GPU work (see
-    `_run_dense_prefetch`). `NOVA_BF_PREFETCH_INLINE=1` (or true/yes/on)
-    restores the previous inline staging. Results are identical either way;
-    only scheduling changes.
-    """
-    raw = os.environ.get("NOVA_BF_PREFETCH_INLINE")
-    if raw is None:
-        return False
-    v = raw.strip().lower()
-    if v in ("", "0", "false", "no", "off"):
-        return False
-    if v in ("1", "true", "yes", "on"):
-        return True
-    raise ValueError(
-        f"NOVA_BF_PREFETCH_INLINE must be a boolean (1/0, true/false), got {raw!r}"
-    )
 
 
 def _dense_transfer_mode() -> int:
@@ -1423,15 +1973,14 @@ def _reset_prune_instrumentation() -> None:
         "mode": _dense_transfer_mode(),
         "pinned_slices": 0,
         "copy_stream_slices": 0,
-        "prefetch_inline": _dense_prefetch_inline(),
     })
-    # A helper left by a caller outside `run_compute` must not carry into this run.
-    _close_dense_staging()
     _close_resident_pools()
 
 
 # Track how many query/slice rows survive pruning, overall and per search.
 # `live` stays on-device and is read back once per file; `rows` is host-known.
+# A group compacted by the file-level skip contributes its scored (live)
+# query rows only, so `rows` is the compacted count, not the full height.
 _LIVE_STATS: dict[int, dict] = {}
 
 
@@ -1473,6 +2022,7 @@ _SPARSE_BRANCHES = {
     "scored_fallback": 0,     # too big to fit whole; CSR transpose path (sparse_chunk: false)
     "gate_zero": 0,           # cheap `raw == 0` no-overlap gate
     "gate_structural": 0,     # signed/stored-zero data: indicator spmm
+    "scored_posting": 0,      # posting-list Triton kernel (scores + structural gate in one pass)
 }
 
 
@@ -1539,13 +2089,25 @@ def _zero_gate_file_ok(values: np.ndarray, q_nonneg: bool, q_min_pos: float) -> 
     smallest possible cross-product stays comfortably normal (see
     `_ZERO_GATE_MIN_PRODUCT`). Strictness matters twice over: a negative
     value allows cancellation zeros (real candidates), and a STORED-ZERO
-    entry is a structural overlap (it occupies a posting in an inverted
-    index — Qdrant would surface the doc at score 0.0) that contributes 0 to
-    the dot, so `raw == 0` would wrongly gate it — both fall back to the
-    structural indicator path. `values` are the file's raw pre-coalesce
-    entries — coalescing only ever SUMS same-sign values, so raw strict
-    positivity implies scored positivity, and the raw min is a lower bound
-    on the scored min (conservative)."""
+    entry is a structural overlap that contributes 0 to the dot, so
+    `raw == 0` would wrongly gate it — both fall back to the structural
+    indicator path. `values` are the file's raw pre-coalesce entries —
+    coalescing only ever SUMS same-sign values, so raw strict positivity
+    implies scored positivity, and the raw min is a lower bound on the
+    scored min (conservative).
+
+    Zero-score documents (a known, deliberately unhandled difference from
+    Qdrant): a document that shares a token with the query is a candidate even
+    when its score comes out exactly 0.0 (a stored 0.0 weight, signed weights
+    cancelling, or an underflowed product), so it can fill the bottom of a
+    query's top-k at score 0.0. A query token whose weight is 0.0 does not
+    count as an overlap, though, because the query is densified. Qdrant drops
+    every exactly-0.0 candidate in unfiltered sparse search but keeps them under
+    any filter, so neither rule matches it everywhere. This only shows up when
+    a query has fewer than k positive-scoring documents AND a document's only
+    overlap scores 0.0, which real non-negative SPLADE-style data essentially
+    never produces (it needs stored zeros, e.g. from zero padding or weights
+    rounded to 0 by low-precision storage), so it is left as is."""
     if not q_nonneg:
         return False
     if len(values) == 0:
@@ -1701,6 +2263,12 @@ class _SparseQueryCache:
         self.batch_size = batch_size
         # Default to the production chunked sparse path; callers can explicitly opt out.
         self.sparse_chunk = sparse_chunk
+        # `params.sparse_kernel`: "auto" uses the posting-list kernel wherever it
+        # can run (CUDA + Triton), "posting" requires it, "cusparse" never uses it.
+        # The class default is "cusparse" so code that builds slices directly
+        # (tests, harnesses) keeps the established path; `run_compute` applies
+        # the config's choice (default "auto").
+        self.kernel = "cusparse"
 
     def _csr(self, Q, vals_from_pattern):
         """Build CSR from `Q`'s nonzero pattern in row blocks.
@@ -1795,7 +2363,26 @@ class SparseBatchSlice:
     row_norms: object  # torch.Tensor | None
     zero_gate_ok: bool = False  # may `raw == 0` stand in for the structural gate?
     q_cache: object = None  # run-wide _SparseQueryCache; lazy local if None
+    # Host-computed max |weight| and min weight of this slice (None: unknown;
+    # the posting-list kernel then reduces on the device or skips the hot path)
+    value_absmax: float | None = None
+    value_min: float | None = None
     _masked_raw: object = None  # lazy dot-scale masked (n_q, n_rows) — see docstring
+    # Block-max skipping (prototype, `params.sparse_block_skip`): a packed
+    # threshold key per raw query row, set by `_process_batch_group` only
+    # when `_sparse_skip_readers` proves every reader of this slice's raw
+    # matrix is an unscaled dot search: the per-raw-row MINIMUM of the
+    # readers' effective thresholds (own state raised to any exchanged
+    # cross-worker threshold, `_thr`; see `_skip_threshold`). With it, `_masked_raw` may hold
+    # -inf (or, elided, nothing) for cells proven below every reader's
+    # threshold, so it is NOT a general raw matrix any more.
+    skip_thr: object = None
+    # The slice's `sparse_block_skip.SkipMask` when skipping ran. If it is
+    # `elided`, dead cells of `_masked_raw` are UNWRITTEN until
+    # `skip_mask.materialize()`; a reader may read the raw without
+    # materializing only through a mask-aware top-k (every skip reader checks).
+    skip_mask: object = None
+    _raw_served: bool = False
 
     @property
     def n_rows(self) -> int:
@@ -1822,7 +2409,63 @@ class SparseBatchSlice:
                  for sub in _iter_csr_row_chunks(self.Cb, per, ones)]
         return torch.cat(parts, dim=1)
 
+    def _posting_raw(self, Q, cache):
+        """Return dot-product scores with excluded entries masked to -inf.
+        Fall back to cuSPARSE if the posting-list kernel is unavailable or
+        fails. Raise instead if the posting-list kernel is explicitly required."""
+        if cache.kernel == "cusparse":
+            return None
+        from nova_bf import sparse_posting_triton
+        from nova_bf.twopass import is_oom
+
+        oom = False
+        try:
+            q_csr = cache.values(Q)
+            why = sparse_posting_triton.decline_reason(q_csr, self.Cb, self.value_absmax)
+            if why is not None:
+                if cache.kernel == "posting":
+                    raise RuntimeError(
+                        f"params.sparse_kernel='posting' but the posting-list "
+                        f"kernel cannot run: {why}")
+                return None
+            if self.skip_thr is None:
+                raw = sparse_posting_triton.scores(q_csr, self.Cb, cmin=self.value_min)
+            else:
+                raw, self.skip_mask = sparse_posting_triton.scores(
+                    q_csr, self.Cb, cmin=self.value_min, skip_thr=self.skip_thr,
+                    return_skip=True)
+            sparse_posting_triton.note_kernel_slice()
+            return raw
+        except Exception as exc:
+            if cache.kernel == "posting":
+                raise
+            if is_oom(exc):
+                # Not a kernel fault: this slice goes to the cuSPARSE path
+                # (its densified operand is chunked under a byte budget); the
+                # cache is emptied below, once the failed attempt's tensors
+                # (held by this traceback) are released.
+                oom = True
+            else:
+                # Off for the rest of the run (idempotent: `scores` has
+                # already disabled it for a mismatch, a failed check or a
+                # failed launch; this also covers any other failure).
+                sparse_posting_triton.kernel_disable(f"{type(exc).__name__}: {exc}")
+                sparse_posting_triton.note_decline("kernel failure")
+        if oom:
+            import torch
+
+            sparse_posting_triton.note_oom()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        return None
+
     def score(self, Q, metric: str, q_norms=None, scale_in_packer: bool = False):
+        if self._masked_raw is None:
+            cache = self.q_cache = self.q_cache or _SparseQueryCache()
+            raw = self._posting_raw(Q, cache)
+            if raw is not None:
+                _SPARSE_BRANCHES["scored_posting"] += 1
+                self._masked_raw = raw
         if self._masked_raw is None:
             _SPARSE_BRANCHES["gate_zero" if self.zero_gate_ok
                              else "gate_structural"] += 1
@@ -1841,6 +2484,10 @@ class SparseBatchSlice:
                 raw = _sparse_scores(Q, self.Cb, cache)
                 no_overlap = (raw == 0) if self.zero_gate_ok else self._structural_no_overlap(Q)
             self._masked_raw = raw.masked_fill_(no_overlap, float("-inf"))
+        if self.skip_mask is not None and (self._raw_served or metric != "dot"):
+            # Defensive: only the first dot read may see unwritten dead cells.
+            self.skip_mask.materialize()
+        self._raw_served = True
         if metric == "dot":
             return self._masked_raw
 
@@ -1861,6 +2508,11 @@ def _concat_dense_batches(batches: list[DenseCorpusBatch]) -> DenseCorpusBatch:
     """
     global _MIXED_DENSE_DTYPE_LOGGED
 
+    if len(batches) == 1:
+        # Nothing to join: reuse the file's array instead of copying it on
+        # the host (with its pool buffer, so copies from it are recorded
+        # there). One dtype means no widening either.
+        return DenseCorpusBatch(np.ascontiguousarray(batches[0].arr), batches[0].buffer)
     dtypes = [b.arr.dtype for b in batches]
     common = np.result_type(*dtypes) if dtypes else np.dtype(np.float32)
     if len(set(dtypes)) > 1:
@@ -1893,6 +2545,19 @@ def _concat_sparse_batches(batches: list[SparseCorpusBatch]) -> SparseCorpusBatc
     offset). `vocab`/`need_row_norms` are fixed run-wide (see
     `SparseCorpusBatch`'s own docstring), so the first batch's copy is
     authoritative for all of them."""
+    if len(batches) == 1:
+        # Nothing to join: reuse the file's arrays instead of copying them.
+        b = batches[0]
+        out = SparseCorpusBatch(
+            b.row_offsets.astype(np.int64, copy=False), np.ascontiguousarray(b.indices),
+            np.ascontiguousarray(b.values),
+            None if b.norms is None else np.ascontiguousarray(b.norms),
+            b.vocab, b.need_row_norms, bool(b.zero_gate_ok), b.q_cache,
+        )
+        out.value_range = b.value_range
+        if b.buffer is not None:
+            out.attach_buffer(b.buffer, b.pool_offsets)
+        return out
     indices = np.concatenate([b.indices for b in batches])
     values = np.concatenate([b.values for b in batches])
     norms = np.concatenate([b.norms for b in batches]) if batches[0].norms is not None else None
@@ -1902,12 +2567,18 @@ def _concat_sparse_batches(batches: list[SparseCorpusBatch]) -> SparseCorpusBatc
         offsets_parts.append(b.row_offsets[1:] + running_nnz)
         running_nnz += int(b.row_offsets[-1])
     row_offsets = np.concatenate(offsets_parts).astype(np.int64)
-    return SparseCorpusBatch(
+    out = SparseCorpusBatch(
         row_offsets, indices, values, norms, batches[0].vocab, batches[0].need_row_norms,
         # A coalesced group may mix files: the cheap gate needs EVERY part
         # to qualify; the indicator holder is run-wide, any part's copy works.
         all(b.zero_gate_ok for b in batches), batches[0].q_cache,
     )
+    # The joined range bounds every part; parts with no values add nothing,
+    # and a part with values but no range leaves the join without one.
+    ranges = [b.value_range for b in batches if len(b.values)]
+    if ranges and all(r is not None for r in ranges):
+        out.value_range = (max(r[0] for r in ranges), min(r[1] for r in ranges))
+    return out
 
 
 @dataclass
@@ -2170,8 +2841,10 @@ class MultiVectorBatchSlice:
                 logger.warning(
                     "multivector: a %s similarity tile overflows the fused "
                     "reducer's int32 pointer arithmetic; using the torch "
-                    "reference for this query block. Lower "
-                    "params.multivector_token_budget to keep the fast path.",
+                    "reference for this query block. Lowering "
+                    "params.multivector_budget_mib shrinks query tiles and "
+                    "slices; a single document over the budget always takes "
+                    "this path.",
                     tuple(P.shape),
                 )
                 col_doc = torch.repeat_interleave(
@@ -2222,6 +2895,11 @@ def _concat_multivector_batches(batches: list["MultiVectorCorpusBatch"]) -> "Mul
     # This mirrors `load_queries_multivector`'s own `nonempty` guard on the query
     # side. If EVERY part is empty the group has no tokens at all, so the width is
     # irrelevant (`MultiVectorBatchSlice.score` short-circuits on 0 tokens).
+    if len(batches) == 1:
+        # Nothing to join: reuse the file's arrays instead of copying them.
+        b = batches[0]
+        return MultiVectorCorpusBatch(b.doc_offsets.astype(np.int64, copy=False),
+                                      np.ascontiguousarray(b.flat_tokens))
     flat_parts = [b.flat_tokens for b in batches if b.flat_tokens.shape[0] > 0]
     flat = np.concatenate(flat_parts, axis=0) if flat_parts else batches[0].flat_tokens
     offsets_parts = [batches[0].doc_offsets]
@@ -2245,6 +2923,17 @@ def _subset_for(cache: dict, ordinals, sel_cols):
     sub = ordinals[sel_cols]
     cache[id(sel_cols)] = (sel_cols, sub)
     return sub
+
+
+def _seed_ascending_rank(cache: dict, ordinals) -> None:
+    """Enter the rank of strictly ascending `ordinals` in a `_rank_for` cache.
+
+    The rank of strictly ascending ordinals is 0, 1, 2, ..., so this is the
+    vector `rank_of` would return, made without its device sort."""
+    import torch
+
+    cache[id(ordinals)] = (ordinals, torch.arange(
+        ordinals.numel(), dtype=torch.int32, device=ordinals.device))
 
 
 def _rank_for(cache: dict, ordinals):
@@ -2409,51 +3098,140 @@ def _trim_mask(keys, ext_key):
     return (keys < ext_key.unsqueeze(1)) & ~odd
 
 
-def _sample_mean_doc_tokens(store: Store, mine: list, column: str) -> float:
-    """Mean tokens-per-doc from this worker's FIRST corpus file (a metadata-
-    cheap, single-file read) — used only to derive multivector tile sizes from
-    `multivector_token_budget`. Returns 1.0 if the worker has no files or the
-    sample is empty (a safe floor: it just makes the derived doc-tile larger)."""
-    if not mine:
-        return 1.0
+# Footers read to estimate the mean document length (the first files of this
+# worker's slice). The estimate only sets a default batch size, so a sample is
+# enough, and it keeps the footer reads bounded on corpora with many files.
+_MV_TOKEN_SAMPLE_FILES = 64
+
+
+def _footer_value_count(md, column: str) -> int | None:
+    """Total leaf values of `column` in one parquet footer, or None when the
+    column does not have exactly one leaf (not a list-of-vectors column)."""
+    if md.num_row_groups == 0:
+        return 0
+    prefix = column + "."
+    rg0 = md.row_group(0)
+    leaves = [i for i in range(md.num_columns)
+              if rg0.column(i).path_in_schema == column
+              or rg0.column(i).path_in_schema.startswith(prefix)]
+    if len(leaves) != 1:
+        return None
+    i = leaves[0]
+    total = 0
+    for g in range(md.num_row_groups):
+        n = md.row_group(g).column(i).num_values
+        if n is None or n < 0:
+            return None
+        total += int(n)
+    return total
+
+
+def _counted_mean_doc_tokens(store: Store, mine: list, column: str) -> float:
+    """Mean tokens per document counted from the first file's decoded column:
+    the fallback when the footers cannot give the count."""
     table = store.read_columns(mine[0][1].read_path, [column])
     doc_offsets, _ = multivector_to_ragged(table[column])
     n = len(doc_offsets) - 1
     total = int(doc_offsets[-1])
-    return total / n if n > 0 and total > 0 else 1.0
+    return max(1.0, total / n) if n > 0 else 1.0
+
+
+def _sample_mean_doc_tokens(store: Store, mine: list, column: str, dim: int) -> float:
+    """Mean tokens per document of this worker's corpus, used only to derive
+    the multivector tile shape from `multivector_budget_mib`.
+
+    Read from the parquet footers, not the vectors: a `list<list<float>>`
+    column's leaf value count is (tokens x `dim`) plus one placeholder value
+    per empty or null document, so value count / `dim` / rows is the mean
+    tokens per document, at most a little high. A high estimate only makes
+    the derived document batch smaller; the token budget is always enforced
+    from the real offsets at scoring time, so results do not depend on it.
+
+    Falls back to decoding the first file's column when a footer has no
+    usable value count. Never returns less than 1.0 for no files, no tokens or
+    a corpus of mostly empty documents (a safe floor: it just makes the derived
+    doc-tile larger)."""
+    if not mine:
+        return 1.0
+    if dim > 0:
+        paths = [f.read_path for _, f in mine[:_MV_TOKEN_SAMPLE_FILES]]
+        with ThreadPoolExecutor(max_workers=min(len(paths), 16)) as ex:
+            metas = list(ex.map(store.read_metadata, paths))
+        values = rows = 0
+        usable = True
+        for md in metas:
+            n = _footer_value_count(md, column)
+            if n is None:
+                usable = False
+                break
+            values += n
+            rows += md.num_rows
+        if usable:
+            # placeholders make a corpus of empty documents look like a
+            # fraction of a token each; such a corpus gets the floor
+            return max(1.0, values / dim / rows) if rows > 0 else 1.0
+    logger.warning(
+        "multivector: the corpus footers give no value count for column %r; "
+        "counting tokens from the first file's vectors instead", column)
+    return _counted_mean_doc_tokens(store, mine, column)
+
+
+# The fused MaxSim reducer's int32 limit and tile padding, mirrored from
+# `multivector_kernels` (`_INT32_MAX` and `offsets_fit_int32`'s
+# `block_query`/`block_document` defaults). That module imports Triton, so it
+# cannot be imported here for CPU-only installs; a test pins the two copies
+# together.
+_MV_INT32_MAX = (1 << 31) - 1
+_MV_KERNEL_BLOCK_QUERY = 8
+_MV_KERNEL_BLOCK_DOCUMENT = 128
+_MV_FP32_BYTES = 4
+
+
+def _multivector_budget_elements(budget_mib: float) -> int:
+    """`params.multivector_budget_mib` -> element budget for one fp32 score
+    block `(block_query_tokens x slice_doc_tokens)`.
+
+    `int(mib * 2**20 / 4)`, floored at 1 (a sub-element budget still has to
+    make progress) and capped at the fused reducer's int32 limit: the default
+    8192 MiB is exactly 2**31 elements, one past `_INT32_MAX`. The cap alone
+    does not keep a full tile inside the kernel's guard — the guard also
+    counts tile padding — which `_mv_max_doc_tokens` handles per slice."""
+    elements = int(budget_mib * (1 << 20) / _MV_FP32_BYTES)
+    return max(1, min(elements, _MV_INT32_MAX))
+
+
+def _mv_max_doc_tokens(budget_elements: int, max_query_tokens: int) -> int:
+    """Limit document tokens per slice to fit the memory budget and int32
+    indexing limits, including kernel padding. Use the same limit across
+    kernels to keep work partitioning consistent. Oversized documents
+    are scored alone."""
+
+    q = max(1, max_query_tokens)
+    by_budget = budget_elements // q
+    by_int32 = (_MV_INT32_MAX - _MV_KERNEL_BLOCK_DOCUMENT) // (q + _MV_KERNEL_BLOCK_QUERY + 1)
+    return max(1, min(by_budget, by_int32))
 
 
 def _resolve_multivector_tiles(
-    budget: int, mean_q_tokens: float, mean_doc_tokens: float,
-    configured_bs: int | None, configured_qb: int | None,
-) -> tuple[int | None, int | None]:
-    """Derive `(multivector_batch_size, multivector_query_block)` from a target
-    peak element count for the per-slice score matrix `P = (block_query_tokens
-    × slice_doc_tokens)`. Split geometrically — aim each axis near
-    `sqrt(budget)` elements — then convert tokens back to items via the two
-    means. An explicitly-configured knob is passed through untouched; only a
-    `None` knob is filled in. Every derived value is floored at 1 (a
-    zero/negative tile would empty the batch loop)."""
+    budget_elements: int, mean_q_tokens: float, mean_doc_tokens: float,
+) -> tuple[int, int]:
+    
+    """Choose document and query tile sizes by splitting the score budget
+    evenly across both token dimensions. Use average token counts to estimate
+    item limits, then enforce actual token counts during scoring."""
     import math
 
-    axis = math.sqrt(max(1, budget))
-    bs = configured_bs if configured_bs is not None else max(1, int(axis / max(1e-9, mean_doc_tokens)))
-    qb = configured_qb if configured_qb is not None else max(1, int(axis / max(1e-9, mean_q_tokens)))
-    return bs, qb
+    axis = math.sqrt(max(1, budget_elements))
+    docs = max(1, int(axis / max(1e-9, mean_doc_tokens)))
+    queries = max(1, int(axis / max(1e-9, mean_q_tokens)))
+    return docs, queries
 
 
 def _resolve_vt_batch_size(configured: int | None, k_floor: int, vt: str,
                            device=None) -> int | None:
-    """Preserve the configured batch size, even when below the largest k
-    for this vector type. All searches share a batch grid, so increasing it
-    could exceed another search's memory budget. Warn about extra top-K
-    merge rounds instead.
-
-    Also warn when batches exceed Triton's MAX_BLOCK, forcing slower
-    portable selection (~4x). Suppress warnings when the kernel is
-    unavailable or k_floor > MAX_BLOCK; use INFO for unbounded batches.
-    Multivector uses a separate token-based batch budget.
-    """
+    """Keep the configured batch size to respect all searches' memory budgets.
+    Warn if small batches require extra top-k merges or large batches require
+    slower selection. Multivector token budgets are enforced separately."""
     on_cuda = device is None or getattr(device, "type", str(device)) == "cuda"
     if (vt in ("dense", "sparse") and on_cuda and k_floor <= topk_triton.MAX_BLOCK
             and topk_triton.kernel_may_apply()):
@@ -2475,6 +3253,15 @@ def _resolve_vt_batch_size(configured: int | None, k_floor: int, vt: str,
                 vt, topk_triton.MAX_BLOCK, vt, topk_triton.MAX_BLOCK,
             )
     if configured is None or configured >= k_floor:
+        return configured
+    if vt == "multivector":
+        logger.info(
+            "multivector: %d documents per slice (derived from "
+            "params.multivector_budget_mib) is below k=%d, so each search's "
+            "top-K fills over several slices' merges; expected for MaxSim, "
+            "results are unaffected.",
+            configured, k_floor,
+        )
         return configured
     logger.warning(
         "params.%s_batch_size=%d is below k=%d, the largest among searches "
@@ -2770,20 +3557,44 @@ def _combo_mask_device(cm: "TextPart", true_rows, device):
 
     Returns (n_queries, n_rows) boolean tensor, or None if no rows match.
     """
+    got = _combo_packed_device(cm, true_rows, device)
+    if got is None:
+        return None
+    R, combo_of_query, bit_offset, n = got
+    return _expand_unpack(R, combo_of_query, bit_offset, n)
+
+
+def _combo_bits_device(cm: "TextPart", true_rows, device):
+    """`_combo_mask_device` as packed bits (`pq_mask.CellBits`), or None if no
+    rows match. Built by the text bits kernel (`nova_bf.text_bits_triton`)
+    where it can run; otherwise the shared combinations are aligned to bit 0
+    (one small shift over the distinct combinations), then gathered per
+    query. Both give the same bytes."""
+    if text_bits_triton.kernel_ok(device):
+        got = _combo_bits_kernel(cm, true_rows, device)
+        if got is not _KERNEL_DECLINED:
+            return got
+    got = _combo_packed_device(cm, true_rows, device)
+    if got is None:
+        return None
+    R, combo_of_query, bit_offset, n = got
+    R0 = pq_mask.shift_to_zero(R, bit_offset, n)
+    return pq_mask.CellBits(R0.index_select(0, combo_of_query), n)
+
+
+def _combo_packed_device(cm: "TextPart", true_rows, device):
+    """The shared part of `_combo_mask_device`: `(R, combo_of_query,
+    bit_offset, n)`, where row `combo_of_query[q]` of the packed `R` holds
+    query q's bits `bit_offset .. bit_offset + n`, or None if no rows match
+    (decided from host-side data, without a device sync)."""
     import torch
 
-    n_p, nb = cm.parts.shape
-    if cm.n_queries == 0 or nb == 0:
+    n = _combo_rows_live(cm, true_rows)
+    if n is None:
         return None
-    # Skip slices with no matching rows, using the host-side union to avoid GPU sync.
-    host_union = cm.union_packed()
+    n_p, nb = cm.parts.shape
     if isinstance(true_rows, slice):
         r0, r1 = true_rows.start, true_rows.stop
-        n = r1 - r0
-        if n <= 0:
-            return None
-        if not _packed_slice_any(host_union[None, :], r0, n):
-            return None
         b0, b1 = r0 >> 3, (r1 + 7) >> 3
         w = _resident_entry(cm, device).width
         k0, k1 = b0 // w, (b1 - 1) // w
@@ -2802,13 +3613,8 @@ def _combo_mask_device(cm: "TextPart", true_rows, device):
                                     device=part.device)
                 R[:, lo - b0:hi - b0] = cm.combine_torch(part)
         filters_mod._count("device_builds")
-        return _expand_unpack(R, cm.device_index(R.device)[3], r0 & 7, n)
+        return R, cm.device_index(R.device)[3], r0 & 7, n
     sel = (np.uint8(1) << (7 - (true_rows & 7)).astype(np.uint8))
-    if not (host_union[true_rows >> 3] & sel).any():
-        return None
-    n = len(true_rows)
-    if n == 0:
-        return None     # nothing selected: same as the packed path
     # Gather each selected row's byte from every part on the device, keep only
     # the row's own bit, then repack to bits so the combine runs at bit width.
     # Done in chunks of rows (multiples of 8, so each chunk packs into whole
@@ -2829,7 +3635,220 @@ def _combo_mask_device(cm: "TextPart", true_rows, device):
     R = cm.combine_torch(P)
     filters_mod._count("device_builds")
     del P
-    return _expand_unpack(R, cm.device_index(R.device)[3], 0, n)
+    return R, cm.device_index(R.device)[3], 0, n
+
+
+def _combo_rows_live(cm: "TextPart", true_rows):
+    """The number of selected rows `n`, or None when no query can allow any of
+    them, decided from host-side data (the row union) without a device sync."""
+    n_p, nb = cm.parts.shape
+    if cm.n_queries == 0 or nb == 0:
+        return None
+    host_union = cm.union_packed()
+    if isinstance(true_rows, slice):
+        r0, r1 = true_rows.start, true_rows.stop
+        n = r1 - r0
+        if n <= 0:
+            return None
+        if not _packed_slice_any(host_union[None, :], r0, n):
+            return None
+        return n
+    sel = (np.uint8(1) << (7 - (true_rows & 7)).astype(np.uint8))
+    if not (host_union[true_rows >> 3] & sel).any():
+        return None
+    n = len(true_rows)
+    if n == 0:
+        return None     # nothing selected: same as the packed path
+    return n
+
+
+# `_combo_bits_kernel` could not build this slice; take the torch chain.
+_KERNEL_DECLINED = object()
+
+
+def _text_bits_launch(fn, *a, **kw):
+    """One text bits kernel launch: the number of launches made, or None when
+    it failed (the kernels are then switched off for the process and the
+    caller takes the torch chain). Out-of-memory errors propagate.
+
+    Only errors raised by the launch call itself are caught: compilation,
+    argument binding, and launch errors the driver reports synchronously.
+    A fault while the kernel runs on the device is reported asynchronously,
+    at a later synchronizing call outside this guard, and is not caught."""
+    try:
+        return fn(*a, **kw)
+    except Exception as exc:
+        from nova_bf.tiebreak import _is_oom
+
+        if _is_oom(exc):
+            raise
+        text_bits_triton.disable(exc)
+        text_bits_triton.decline("failed")
+        return None
+
+
+class _TextBitsHost:
+    """A text mask's launch lists for the text bits kernels, fixed for the
+    whole file (`_text_bits_host`).
+
+    `host` packs, as int32, the part liveness flags (`n_parts`), the
+    queries to launch (`n_live`), and the parts a row-list gather copies
+    (`n_used`), so they reach the device in one upload. `dead` lists the
+    queries left out (sorted int64, read-only)."""
+
+    __slots__ = ("host", "n_parts", "n_live", "n_used", "dead")
+
+    def __init__(self, host, n_parts, n_live, n_used, dead):
+        self.host = host
+        self.n_parts = n_parts
+        self.n_live = n_live
+        self.n_used = n_used
+        self.dead = dead
+
+
+def _text_bits_host(cm: "TextPart") -> _TextBitsHost:
+    """The kernels' launch lists for `cm`, built once per mask from host data.
+
+    A part with no set bit anywhere in the file is dead in every slice, and
+    so is a combination that needs one (in its AND list, or as its OR
+    group's only parts): its queries' bytes are zero everywhere and they are
+    not launched. Everything else is launched for every slice, whether or
+    not it has a bit there; the kernels then just produce zero bits, which
+    costs device time but no per-slice host work. The scan's build thread
+    calls this ahead of time, so the consumer thread finds it cached."""
+    got = cm._kernel_host
+    if got is None:
+        tb = text_bits_triton
+        live = cm.part_any()
+        c_live = tb.combo_liveness(live, cm.or_idx, cm.combo_group, cm.and_idx)
+        q_live = c_live[cm.combo_of_query]
+        qlist = np.flatnonzero(q_live)
+        used = (tb.used_parts(live, cm.or_idx, cm.combo_group, cm.and_idx, c_live)
+                if len(qlist) else np.zeros(0, dtype=np.int64))
+        dead = np.flatnonzero(~q_live)
+        dead.flags.writeable = False
+        host = np.concatenate([live.astype(np.int32), qlist.astype(np.int32),
+                               used.astype(np.int32)])
+        got = cm._kernel_host = _TextBitsHost(host, len(live), len(qlist), len(used), dead)
+    return got
+
+
+def _text_bits_device(cm: "TextPart", hs: _TextBitsHost, dev):
+    """`(plive, qlist, used)` int32 tensors on `dev`: `hs` uploaded once per
+    device and kept with the mask's other device index tensors (dropped by
+    `TextPart.release_device`). The copy is queued without waiting for the
+    device; `hs.host` stays alive in the mask's cache meanwhile."""
+    import torch
+
+    key = (str(dev), "text_bits")
+    up = cm._dev.get(key)
+    if up is None:
+        up = cm._dev[key] = torch.from_numpy(hs.host).to(dev, non_blocking=True)
+    o1 = hs.n_parts
+    o2 = o1 + hs.n_live
+    return up[:o1], up[o1:o2], up[o2:o2 + hs.n_used]
+
+
+def _combo_bits_kernel(cm: "TextPart", true_rows, device):
+    """Build per-query text masks using Triton, matching PyTorch output
+    including padding bits.
+
+    Contiguous slices need one combine launch per resident window. Indexed
+    slices gather and pack selected bits before combining them. Which parts and queries are launched is decided once per
+    file (`_text_bits_host`), so per slice the host only uploads the row list.
+    `dead` lists the queries known from file-level data to match no rows.
+
+    Returns `CellBits`, None if no rows match, or `_KERNEL_DECLINED`
+    when the slice requires fallback to PyTorch.
+    """
+    import torch
+
+    tb = text_bits_triton
+    is_slice = isinstance(true_rows, slice)
+    n = _combo_rows_live(cm, true_rows)
+    if n is None:
+        return None
+    n_p, nb = cm.parts.shape
+    w_out = (n + 7) >> 3
+    if not tb.grid_fits(w_out):
+        tb.decline("grid")
+        return _KERNEL_DECLINED
+    if 8 * nb > tb.MAX_RUNTIME_INT or cm.n_queries > tb.MAX_RUNTIME_INT:
+        tb.decline("size")
+        return _KERNEL_DECLINED
+    hs = _text_bits_host(cm)
+    n_q, n_live, dead = cm.n_queries, hs.n_live, hs.dead
+
+    ent = _resident_entry(cm, device)
+    W = ent.width
+    dev = ent.buf.device
+    or_t, group_t, and_t, cq_t = cm.device_index(dev)
+    plive_t, qlist_t, used_t = _text_bits_device(cm, hs, dev)
+    zero_fill = n_live < n_q
+    launches = 0
+
+    if is_slice:
+        r0, r1 = true_rows.start, true_rows.stop
+        b0, b1 = r0 >> 3, (r1 + 7) >> 3
+        # Window k holds source byte columns [k W, (k + 1) W); output byte j
+        # reads source bytes b0 + j and b0 + j + 1.
+        plan = [(k, max(0, k * W - b0 - 1), min(w_out, (k + 1) * W - b0))
+                for k in range(b0 // W, (b1 - 1) // W + 1)]
+        accum = len(plan) > 1
+        out = (torch.zeros if accum or zero_fill else torch.empty)(
+            (n_q, w_out), dtype=torch.uint8, device=dev)
+        if n_live:
+            for k, j_lo, j_hi in plan:
+                win = _resident_window(cm, device, k)
+                got = _text_bits_launch(
+                    tb.launch_combine, win, k * W, k * W + int(win.shape[1]),
+                    and_t, or_t, group_t, cq_t, plive_t, qlist_t, n_live, out, w_out,
+                    b0, b1, r0 & 7, j_lo, j_hi, accum=accum)
+                if got is None:
+                    return _KERNEL_DECLINED
+                launches += got
+    else:
+        rows_np = np.asarray(true_rows)
+        rows_t = (torch.from_numpy(rows_np.astype(np.int32)).to(dev, non_blocking=True)
+                  if n_live else None)
+        out = (torch.zeros if zero_fill else torch.empty)(
+            (n_q, w_out), dtype=torch.uint8, device=dev)
+        # The packed gather table holds a row per part (only the referenced
+        # ones are written or read), so it is built in chunks of output bytes
+        # that keep it within the byte budget.
+        chunk = max(1, _COMBINE_CHUNK_ROWS_BYTES // max(1, n_p))
+        for j0 in range(0, w_out if n_live else 0, chunk):
+            j1 = min(w_out, j0 + chunk)
+            i0, i1 = 8 * j0, min(n, 8 * j1)
+            if W >= nb:
+                wplan = [(0, j0, j1)]
+            else:
+                # Only the output bytes holding a row of window k need its launch.
+                ks = (rows_np[i0:i1] >> 3) // W
+                wplan = []
+                for k in np.unique(ks).tolist():
+                    pos = np.flatnonzero(ks == k) + i0
+                    wplan.append((k, int(pos[0]) >> 3, (int(pos[-1]) >> 3) + 1))
+            accum = len(wplan) > 1
+            P = (torch.zeros if accum else torch.empty)(
+                (n_p, j1 - j0), dtype=torch.uint8, device=dev)
+            for k, j_lo, j_hi in wplan:
+                win = _resident_window(cm, device, k)
+                got = _text_bits_launch(
+                    tb.launch_gather, win, k * W, k * W + int(win.shape[1]), used_t,
+                    hs.n_used, rows_t, n, P, j0, j_lo, j_hi, accum=accum)
+                if got is None:
+                    return _KERNEL_DECLINED
+                launches += got
+            got = _text_bits_launch(
+                tb.launch_combine, P, j0, j1, and_t, or_t, group_t, cq_t, plive_t,
+                qlist_t, n_live, out, w_out, 0, w_out, 0, j0, j1, accum=False)
+            if got is None:
+                return _KERNEL_DECLINED
+            launches += got
+    filters_mod._count("device_builds")
+    tb.note_slice(launches, n_q, len(dead), n_q - n_live)
+    return pq_mask.CellBits(out, n, dead=dead)
 
 
 # Byte budget of one row chunk of the compacted gather (n_parts x rows bytes).
@@ -2944,6 +3963,7 @@ def _reset_twopass_hints() -> None:
 
     _TP_LIVE_HINT.clear()
     _ROW_SCALE.clear()
+    _SHARE_GRAM_LOGGED.clear()
     # Warn-once state is per run, not per process.
     _TP_TF32_WARNED = False
     _TILES_FALLBACK_WARNED = False
@@ -3196,7 +4216,30 @@ def _row_scale_for(q_norms):
     return rs
 
 
-def _twopass_groups(batch, score_groups, spec_Q, spec_q_norms,
+def _share_gram_refusal(share_gram: bool, tp_groups: dict, score_groups: dict) -> str | None:
+    """With a shared Gram, two-pass runs only if EVERY score group qualifies:
+    one-pass groups already need the full Gram, so pruning the others would
+    add work without avoiding that computation. Returns the groups that do
+    not qualify (the reason two-pass is off), or None."""
+    if share_gram and tp_groups and set(tp_groups) != set(score_groups):
+        return ", ".join(
+            f"{mt}{' (scaled)' if sc else ''}"
+            for mt, sc in sorted(set(score_groups) - set(tp_groups)))
+    return None
+
+
+def _score_groups(member_idxs, specs, spec_cos_scale) -> dict:
+    """Which members READ each score matrix, keyed by (metric, whether the
+    query-norm divide is left to the packer)."""
+    score_groups: dict[tuple, list[int]] = {}
+    for m in member_idxs:
+        score_groups.setdefault(
+            (specs[m].metric, spec_cos_scale[m] is not None), []
+        ).append(m)
+    return score_groups
+
+
+def _twopass_groups(batch, score_groups, specs, spec_Q, spec_q_norms,
                     spec_qsel, device, prune, two_pass=True):
     """Which score matrices this batch group may score in two passes.
 
@@ -3205,19 +4248,33 @@ def _twopass_groups(batch, score_groups, spec_Q, spec_q_norms,
     skips rows of the matrix itself, so a single member that cannot have its
     liveness decided would silently lose candidates.
     """
+    if not isinstance(batch, DenseCorpusBatch):
+        return {}
+    return _twopass_group_plan(score_groups, specs, spec_Q, spec_q_norms, spec_qsel,
+                               device, prune, two_pass=two_pass)
+
+
+def _twopass_group_plan(score_groups, specs, spec_Q, spec_q_norms, spec_qsel, device,
+                        prune, two_pass=True):
+    """`_twopass_groups` for a dense batch group: needs only run-wide state,
+    so the setup phase (`_precompile_plan`) asks the same question before the
+    scan.
+
+    A score group whose members ALL have a filter (fixed or per-query) scores
+    one-pass unless `twopass.filtered_allowed()` (see there for why). A group
+    with any unfiltered member is not excluded by that rule, though a shared
+    Gram can still turn its two-pass off (`_share_gram_refusal`)."""
     import torch
 
-    if not (two_pass and twopass.enabled() and prune
-            and isinstance(batch, DenseCorpusBatch)):
+    if not (two_pass and twopass.enabled() and prune):
         return {}
     # CUDA only unless debugging
     on_cuda = str(device).startswith("cuda")
     if not (on_cuda or os.environ.get("NOVA_BF_TWOPASS_ON_CPU")):
         return {}
-    # The shared-Gram derivation caches one raw `Q @ Cbᵀ` across metrics; the
-    # two-pass narrows the query axis, so the two cannot share a matrix.
-    if getattr(batch, "share_gram", False):
-        return {}
+    # Allow share_gram batches: two-pass searches compute exact scores directly
+    # without using the shared Gram matrix. Both paths produce identical scores.
+    # Searches that remain one-pass continue sharing the Gram as before.
     # TF32 changes CUDA exact-path arithmetic and is not covered by the bound.
     if on_cuda and torch.backends.cuda.matmul.allow_tf32:
         global _TP_TF32_WARNED
@@ -3234,10 +4291,16 @@ def _twopass_groups(batch, score_groups, spec_Q, spec_q_norms,
         metric, scale_in_packer = score_key
         if metric not in ("cosine", "dot"):
             continue
+        if (all(not _is_unfiltered(specs[m].filter) for m in members)
+                and not twopass.filtered_allowed()):
+            twopass.note_filtered_skip()
+            continue
         Q = spec_Q[members[0]]
         if not (hasattr(Q, "shape") and Q.ndim == 2 and Q.dtype is torch.float32):
             continue
-        if Q.shape[0] < twopass.MIN_QUERY_ROWS:
+        if twopass.padded_mode() and not twopass.padded_admits(Q.shape[0]):
+            # `slice-padded` keeps its query floor; see
+            # `twopass.PADDED_MIN_QUERY_ROWS`.
             continue
         # Every member of a group must read the SAME query matrix — the
         # score cache already assumes it, but the two-pass would produce
@@ -3314,6 +4377,19 @@ def _tp_out_dtype():
 
 _TP_UNSET = object()
 _TP_OUT_DTYPE = _TP_UNSET
+
+
+def _tp_hint_key(g) -> tuple:
+    """The `_TP_LIVE_HINT` entry of a two-pass group. A group compacted by
+    the file-level skip keeps its own entry, so its live fractions (taken
+    over its live queries) do not bias the full group's."""
+    return g.get("hint_key", g["key"])
+
+
+def _tp_hint_rows(g, n_full: int) -> int:
+    """The query rows a two-pass group's live fraction is taken over: the
+    rows its members select (padding rows of a compacted group excluded)."""
+    return int(g.get("hint_rows", n_full))
 
 
 def _tp_cert_key(g, sl, device) -> tuple:
@@ -3458,6 +4534,31 @@ def _dense_copy_stream(device):
     return _device_streams(_indexed_cuda(device))[1]
 
 
+_SNAPSHOT_STREAMS: dict = {}
+
+
+def _thr_snapshot_stream(device):
+    """The stream threshold-exchange snapshots copy to the host on (see
+    `thresholds.SnapshotPublisher`), distinct from the pass-one and H2D
+    streams for the same reason as `_device_streams`; `None` off CUDA."""
+    if not str(device).startswith("cuda"):
+        return None
+    import torch
+
+    dev = _indexed_cuda(device)
+    got = _SNAPSHOT_STREAMS.get(dev.index)
+    if got is None:
+        taken = {getattr(s_, "cuda_stream", None) for s_ in _device_streams(dev)}
+        got = torch.cuda.Stream(device=dev)
+        for _ in range(64):
+            handle = getattr(got, "cuda_stream", None)
+            if handle is None or handle not in taken:
+                break
+            got = torch.cuda.Stream(device=dev)
+        _SNAPSHOT_STREAMS[dev.index] = got
+    return got
+
+
 def _twopass_launch(tp_groups, sl, device, step):
     """Phase A: speculatively launch pass one without making decisions.
 
@@ -3476,7 +4577,7 @@ def _twopass_launch(tp_groups, sl, device, step):
     st = twopass._STATS
     out = {}
     for score_key, g in tp_groups.items():
-        hint = _TP_LIVE_HINT.get(g["key"])
+        hint = _TP_LIVE_HINT.get(_tp_hint_key(g))
         if hint is None and force:
             hint = 0.0
         if hint is None or hint > thresh:
@@ -3584,8 +4685,9 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
                      audit_members=None, launched=None):
     """Build two-pass plans, falling back to full scoring when needed.
 
-    Use approximate bounds to select live rows, verify the padded GEMM
-    height, and compute exact scores only for surviving rows.
+    Use approximate bounds to select live rows and compute exact scores only
+    for surviving rows: at exactly the live height, or in `slice-padded` mode
+    at a padded height verified bit-for-bit against the full-height GEMM.
 
     `launched` contains speculative pass ones from phase A. All decisions
     use current state, as in unpipelined execution; eligible launches
@@ -3600,14 +4702,26 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
     # Tiles mode decides liveness per (query, tile) and hints a TILE-pair
     # fraction, so it has its own engage cutoff (see `twopass.threshold`).
     tiles = twopass.tiles_mode()
+    padded = twopass.padded_mode()
     thresh = twopass.threshold()
     force = twopass.force_engage()
 
+    def _pass_two_height(n_live, n_full):
+        # The first height tried for the slice pass two: the live height, or
+        # in `slice-padded` mode the smallest candidate padded height.
+        return twopass.pad_height(n_live, n_full) if padded else n_live
+
     for score_key, g in tp_groups.items():
+        if not twopass.enabled():
+            # An earlier group's live audit just disabled the two-pass: its
+            # bound was violated on this device, so no plan built on it (or
+            # on a pass one still to come) may be used. Score the slice in
+            # one pass.
+            return _tp_abandon(notes)
         # Left in `launched` once consumed (consumption is idempotent), so an
         # exception anywhere below still has the caller release it.
         pre = launched.get(score_key) if launched else None
-        hint = _TP_LIVE_HINT.get(g["key"])
+        hint = _TP_LIVE_HINT.get(_tp_hint_key(g))
         if hint is None and force:
             # Verification runs engage before the hint exists; see
             # twopass.force_engage(). Strictly more work, never fewer guards.
@@ -3681,7 +4795,7 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
                     # a group-specific guard would otherwise discard a healthy
                     # sibling's plan -- including the pass-two scores already
                     # computed -- and re-score it full height on every slice.
-                    return {}
+                    return _tp_abandon(notes)
                 continue
             # A verdict either way -- PASS or refusal -- proves certification
             # can judge this configuration, so the streak starts over.
@@ -3694,7 +4808,7 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
                     "the same results, without the speedup.", why,
                 )
                 twopass.disable(why)
-                return {}
+                return _tp_abandon(notes)
             logger.info(
                 "two-pass: the error bound is certified for %s at d=%d, "
                 "%d queries x %d columns — no row of this slice exceeded its "
@@ -3843,7 +4957,7 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
                 twopass._STATS["slices_plain"] += 1
                 if ran_pass_one:
                     twopass._STATS["slices_discarded"] += 1
-                return {}
+                return _tp_abandon(notes)
 
         # Fetch all host-side counts in one D2H transfer; build live indices
         # afterward without another synchronization.
@@ -3854,7 +4968,8 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
         if use_tiles:
             n_pairs_full = int(tile_live.numel())
             if not pass_one_oom:
-                _TP_LIVE_HINT[g["key"]] = n_pairs / max(1, n_pairs_full)
+                _TP_LIVE_HINT[_tp_hint_key(g)] = n_pairs / max(
+                    1, n_pairs_full // max(1, n_full) * _tp_hint_rows(g, n_full))
             if n_pairs > twopass.TILE_CROSSOVER * n_pairs_full:
                 # Slice-mode GEMM is cheaper beyond the tile crossover.
                 twopass._STATS["tiles_crossover_bails"] += 1
@@ -3870,13 +4985,13 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
             if not pass_one_oom:
                 # The row-level decision stood in for the tile one (OOM);
                 # the hint stays a fraction, now an over-estimate.
-                _TP_LIVE_HINT[g["key"]] = n_live / max(1, n_full)
+                _TP_LIVE_HINT[_tp_hint_key(g)] = n_live / max(1, _tp_hint_rows(g, n_full))
         else:
             if not pass_one_oom:
-                _TP_LIVE_HINT[g["key"]] = n_live / max(1, n_full)
+                _TP_LIVE_HINT[_tp_hint_key(g)] = n_live / max(1, _tp_hint_rows(g, n_full))
 
         if not use_tiles:
-            M = twopass.pad_height(n_live, n_full)
+            M = _pass_two_height(n_live, n_full)
             if M >= n_full:
                 # No useful query-row reduction remains.
                 twopass._STATS["slices_plain"] += 1
@@ -3920,7 +5035,7 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
             # The tile re-score declined (CUDA without the kernel) or failed:
             # this slice takes the slice-mode pass two below, with the same
             # (exactly as safe) row-level live set.
-            M = twopass.pad_height(n_live, n_full)
+            M = _pass_two_height(n_live, n_full)
             if M >= n_full:
                 twopass._STATS["slices_plain"] += 1
                 if ran_pass_one:
@@ -3928,55 +5043,56 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
                 continue
         del tile_up, tile_live
 
-        # Verify, once per distinct shape, that an M-row GEMM agrees
-        # bit-for-bit with the full-height one.
-        unchecked = False
-        for cand in twopass.pad_candidates(n_live, n_full):
-            if cand >= n_full:
+        if padded:
+            # Verify, once per distinct shape, that an M-row GEMM agrees
+            # bit-for-bit with the full-height one.
+            unchecked = False
+            for cand in twopass.pad_candidates(n_live, n_full):
+                if cand >= n_full:
+                    M = n_full
+                    break
+                verdict = twopass._verify_shape(Q, sl.Cb, cand)
+                if verdict is twopass.UNVERIFIED:
+                    unchecked = True
+                    continue
+                if verdict:
+                    M = cand
+                    break
+            else:
+                # Unreachable: `pad_candidates` always ends with `n_full` and the
+                # loop breaks on `cand >= n_full`, so the `for` cannot run to
+                # exhaustion. Kept as the same value the loop would have set, so
+                # that a future change to the ladder cannot leave `M` undefined.
                 M = n_full
-                break
-            verdict = twopass._verify_shape(Q, sl.Cb, cand)
-            if verdict is twopass.UNVERIFIED:
-                unchecked = True
-                continue
-            if verdict:
-                M = cand
-                break
-        else:
-            # Unreachable: `pad_candidates` always ends with `n_full` and the
-            # loop breaks on `cand >= n_full`, so the `for` cannot run to
-            # exhaustion. Kept as the same value the loop would have set, so
-            # that a future change to the ladder cannot leave `M` undefined.
-            M = n_full
-        if M >= n_full:
-            twopass._STATS["slices_plain"] += 1
-            twopass._STATS["slices_discarded"] += 1
-            if unchecked:
-                if twopass.warn_unchecked_once():
-                    logger.warning(
-                        "two-pass: could not complete the bit-identity check "
-                        "for a %d-row slice (out of memory); skipping the "
-                        "two-pass for that slice and any later one that hits "
-                        "the same thing. See verifications_incomplete for "
-                        "the count.", n_full,
-                    )
-                if twopass.note_unchecked_slice():
-                    twopass.disable(
-                        f"the padded-height bit-identity check could not be "
-                        f"COMPLETED (out of memory) for "
-                        f"{twopass.MAX_UNCHECKED_SLICES} consecutive slices; "
-                        f"this is no longer plausibly transient. No height "
-                        f"was found to disagree — none could be measured."
-                    )
-                return {}
-            # Every candidate height was checked and disagreed. Disable the 2 pass approach
-            twopass.disable(
-                f"no padded GEMM height in {twopass.pad_candidates(n_live, n_full)} "
-                f"is bit-identical to the full {n_full}-row one on this device"
-            )
-            return {}
+            if M >= n_full:
+                twopass._STATS["slices_plain"] += 1
+                twopass._STATS["slices_discarded"] += 1
+                if unchecked:
+                    if twopass.warn_unchecked_once():
+                        logger.warning(
+                            "two-pass: could not complete the bit-identity check "
+                            "for a %d-row slice (out of memory); skipping the "
+                            "two-pass for that slice and any later one that hits "
+                            "the same thing. See verifications_incomplete for "
+                            "the count.", n_full,
+                        )
+                    if twopass.note_unchecked_slice():
+                        twopass.disable(
+                            f"the padded-height bit-identity check could not be "
+                            f"COMPLETED (out of memory) for "
+                            f"{twopass.MAX_UNCHECKED_SLICES} consecutive slices; "
+                            f"this is no longer plausibly transient. No height "
+                            f"was found to disagree — none could be measured."
+                        )
+                    return _tp_abandon(notes)
+                # Every candidate height was checked and disagreed. Disable the 2 pass approach
+                twopass.disable(
+                    f"no padded GEMM height in {twopass.pad_candidates(n_live, n_full)} "
+                    f"is bit-identical to the full {n_full}-row one on this device"
+                )
+                return _tp_abandon(notes)
 
-        twopass.note_checked_slice()
+            twopass.note_checked_slice()
 
         # Pad by repeating the last live row; padded rows are never consumed.
         idx_pad = idx if M == n_live else torch.cat(
@@ -3988,6 +5104,8 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
             Qs, sl.Cb, metric,
             None if qn is None else qn.index_select(0, idx_pad),
             scale_in_packer=g["scale_in_packer"],
+            # The slice's cached norms, as one-pass `score()` passes them.
+            c_norms=sl.col_norms() if metric == "cosine" else None,
         )
         del Qs, idx_pad
 
@@ -4008,6 +5126,9 @@ def _twopass_prepare(tp_groups, sl, spec_thr, spec_qsel, device,
         plans[score_key] = _TwoPassPlan(scores, span, dst, height, n_live, n_full)
         notes.append((n_live, n_full, M, None))
 
+    if not twopass.enabled():
+        # The LAST group's live audit disabled it (see the loop head).
+        return _tp_abandon(notes)
     # Count only two-pass plans whose results are actually returned.
     for note in notes:
         _tp_note(*note)
@@ -4094,6 +5215,19 @@ def _tp_live_index(live, n_live: int, n_full: int):
     return idx
 
 
+def _tp_abandon(notes) -> dict:
+    """`_twopass_prepare` gives up on the whole slice (a refusal or disable in
+    a LATER score group) after earlier groups already ran pass one and built
+    plans. Those plans are dropped unbooked, so book each as a plain slice
+    whose pass one was discarded -- keeping the manifest's counter identity
+    (fused + unfused == twopass + discarded) -- and return no plans."""
+    st = twopass._STATS
+    st["slices_plain"] += len(notes)
+    st["slices_discarded"] += len(notes)
+    notes.clear()
+    return {}
+
+
 def _tp_note(n_live: int, n_full: int, M: int, tile=None) -> None:
     st = twopass._STATS
     st["slices_twopass"] += 1
@@ -4127,8 +5261,8 @@ def _tile_mask(n_tiles: int, n_full: int, device):
 
 
 def _tiles_reference_allowed(device) -> bool:
-    """Allow the torch reference on CPU; on GPU, slice mode is at least
-    as efficient and uses verified GEMM padding."""
+    """Allow the torch reference on CPU; on GPU, the slice pass two runs the
+    same live-row GEMM without the masking, so it is at least as efficient."""
     return not str(device).startswith("cuda")
 
 
@@ -4168,16 +5302,14 @@ def _tp_rescore_tiles(g, sl, metric, idx, tile_live, tile_w):
 
     global _TILES_FALLBACK_WARNED, _TILES_DECLINE_WARNED
     st = twopass._STATS
-    cn = qn = None
-    if metric == "cosine":
-        cn = sl.col_norms()
-        if not g["scale_in_packer"]:
-            qn = g["q_norms"]
+    has_cn, has_qn = tile_rescore.norm_flags(metric, g["scale_in_packer"])
+    cn = sl.col_norms() if has_cn else None
+    qn = g["q_norms"] if has_qn else None
     why = tile_rescore.decline_reason(g["Q"], sl.Cb, tile_live, tile_w, cn, qn)
     if why is not None:
         if not _tiles_reference_allowed(sl.Cb.device):
-            # On a GPU the torch reference is the slice GEMM without slice
-            # mode's verified padding -- never better than the slice path.
+            # On a GPU the torch reference is the slice pass two's GEMM plus
+            # masking -- never better than the slice path.
             st["tiles_kernel_declined"] += 1
             st["tiles_kernel_decline_reason"] = why
             if not _TILES_DECLINE_WARNED:
@@ -4249,109 +5381,219 @@ def _tp_scatter_part(part_key, part_enc, live, dst, height: int):
     return full_key, full_enc, full_live
 
 
-# One run-scoped staging helper for `_run_dense_prefetch`. It is created on
-# first use and joined by `_close_dense_staging`, which `run_compute` calls in
-# its `finally` and again at run start. A thread per file would rebuild its
-# OpenMP team for every file.
-_DENSE_STAGING: dict = {"pool": None}
-_DENSE_STAGING_LOCK = Lock()
+# The last scan's dense host pool, for the run record (`DenseHostPool.usage`).
+_DENSE_POOL_USAGE: dict = {}
+
+# The process's idle dense host pool and what it was made for (pinned,
+# device, poison), kept between scans so a later scan (the timed pass after a
+# warmup, the next search) reuses its buffers instead of building and tearing
+# down page-locked memory inside its own wall time. A scan takes it out of
+# this slot while it runs and puts it back only when it ends normally with the
+# pool quiescent (`DenseHostPool.quiesce`); any other exit closes it.
+_IDLE_DENSE_POOL: list = []  # [] or [(key, pool)]
+_IDLE_DENSE_POOL_LOCK = threading.Lock()
 
 
-def _dense_staging_pool() -> ThreadPoolExecutor:
-    with _DENSE_STAGING_LOCK:
-        pool = _DENSE_STAGING["pool"]
-        if pool is None:
-            pool = _DENSE_STAGING["pool"] = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="nova-bf-stage"
-            )
-        return pool
+def close_dense_host_pool() -> None:
+    """Close the process's idle dense host pool, if any (unregisters and
+    unmaps its buffers). Runs at exit; tests call it between tests."""
+    with _IDLE_DENSE_POOL_LOCK:
+        held = _IDLE_DENSE_POOL[:]
+        _IDLE_DENSE_POOL.clear()
+    for _, pool in held:
+        # Quiescent: no copy reads any of its buffers, so no device sync.
+        pool.close()
 
 
-def _close_dense_staging() -> None:
-    """Join the staging helper, if any. Idempotent. The next use makes a new one."""
-    with _DENSE_STAGING_LOCK:
-        pool, _DENSE_STAGING["pool"] = _DENSE_STAGING["pool"], None
-    if pool is not None:
-        pool.shutdown(wait=True)
+atexit.register(close_dense_host_pool)
+
+
+def _forget_dense_host_pool_in_child() -> None:
+    # A forked child must neither reuse nor close the parent's buffers (its
+    # slots also refuse to unregister outside the process that registered
+    # them); the lock may have been held by a thread that does not exist here.
+    # Limitation: a pool a scan holds at fork time is not tracked here (forking
+    # mid-scan is unsupported); its slots' pid guard still blocks unregistering.
+    global _IDLE_DENSE_POOL_LOCK
+    _IDLE_DENSE_POOL_LOCK = threading.Lock()
+    _IDLE_DENSE_POOL.clear()
+    _DENSE_POOL_USAGE.clear()
+
+
+os.register_at_fork(after_in_child=_forget_dense_host_pool_in_child)
+
+
+def _finish_dense_host_pool(pool, key, ok: bool, device) -> None:
+    """End a scan's use of its dense host pool and record its usage
+    (`_DENSE_POOL_USAGE`, with `kept_for_next_scan`): keep it for the next
+    scan when the scan ended normally and the pool is quiescent, else close
+    it after a device sync so no copy still reads a buffer. Any exception on
+    the way closes it the same way and propagates."""
+    kept = False
+    usage = pool.usage()
+    try:
+        if ok and pool.quiesce():
+            # After quiesce, so `regrow_pending` counts every free buffer the
+            # end of `run_compute` will regrow (`_prepare_idle_dense_host_pool`).
+            usage = pool.usage()
+            with _IDLE_DENSE_POOL_LOCK:
+                displaced = _IDLE_DENSE_POOL[:]
+                _IDLE_DENSE_POOL[:] = [(key, pool)]
+            kept = True
+            for _, other in displaced:
+                other.close()
+    except BaseException:
+        if not kept:
+            pool.close(sync=_device_sync(device))
+        raise
+    finally:
+        usage["kept_for_next_scan"] = kept
+        _DENSE_POOL_USAGE.update(usage)
+    if not kept:
+        pool.close(sync=_device_sync(device))
+
+
+def _prepare_idle_dense_host_pool() -> None:
+    """Regrow the idle pool's undersized buffers for the next scan
+    (`DenseHostPool.prepare_next_scan`). Called at the very end of
+    `run_compute`, after the timing hooks' `done` and the outputs, so the
+    work lands outside every timed section. The pool is out of the idle slot
+    meanwhile; any failure closes it."""
+    with _IDLE_DENSE_POOL_LOCK:
+        held = _IDLE_DENSE_POOL[:]
+        _IDLE_DENSE_POOL.clear()
+    for key, pool in held:
+        try:
+            if pool.regrow_pending():
+                pool.prepare_next_scan()
+        except Exception as exc:  # noqa: BLE001 - the run's outputs are already written
+            logger.warning("dense host pool: could not ready it for the next scan (%r); "
+                           "closing it", exc)
+            pool.close()
+            continue
+        except BaseException:
+            pool.close()
+            raise
+        with _IDLE_DENSE_POOL_LOCK:
+            if _IDLE_DENSE_POOL:
+                displaced = pool
+            else:
+                _IDLE_DENSE_POOL.append((key, pool))
+                displaced = None
+        if displaced is not None:
+            displaced.close()
+
+
+def _dense_pool_count(io_workers: int) -> int:
+    """Buffers in the scan's dense host pool: one per file that can hold
+    decoded dense vectors at once, i.e. the `2 * io_workers` window of files
+    in flight (`_ScanReads`) plus the file being scored, which has left the
+    window. A reader then never waits for a buffer that only a later file
+    could free."""
+    return 2 * io_workers + 1
+
+
+def _dense_host_pool(io_workers: int, device, dense_native: bool):
+    """The scan's dense host pool and its reuse key `(pool, key)`, or
+    `(None, None)` when no dense file is decoded natively (only the native
+    reader decodes into it). Page-locked on CUDA with overlapped transfers
+    (`NOVA_BF_PINNED=2`, the default), so slices copy to the GPU straight from
+    it. The process's idle pool is reused when it was made for the same
+    pinned mode, device and poison setting, and takes this scan's buffer
+    count (`DenseHostPool.begin_scan`); otherwise it is closed and a new one
+    made. Hand the pool back with `_finish_dense_host_pool`."""
+    from nova_bf.host_pool import DenseHostPool, poison_enabled
+
+    _DENSE_POOL_USAGE.clear()
+    if not dense_native:
+        return None, None
+    pinned = str(device).startswith("cuda") and _dense_transfer_mode() == 2
+    key = (pinned, str(device), poison_enabled())
+    count = _dense_pool_count(io_workers)
+    with _IDLE_DENSE_POOL_LOCK:
+        held = _IDLE_DENSE_POOL[:]
+        _IDLE_DENSE_POOL.clear()
+    for old_key, pool in held:
+        if old_key == key and not pool.closed:
+            try:
+                pool.begin_scan(count)
+            except BaseException:
+                pool.close()
+                raise
+            logger.info("dense host pool: reusing %d buffers (%.2f GiB) from an earlier scan",
+                        pool.usage()["buffers"], pool.nbytes() / 2**30)
+            return pool, key
+        pool.close()
+    cudart = None
+    if pinned:
+        import torch
+
+        torch.cuda.init()
+        cudart = torch.cuda.cudart()
+    return DenseHostPool(count, cudart=cudart), key
+
+
+def _sparse_host_pool_usage() -> dict:
+    from nova_bf import sparse_host_pool
+
+    return sparse_host_pool.usage()
+
+
+def _device_sync(device):
+    """A callable that waits for all work on `device`; None off CUDA."""
+    if not str(device).startswith("cuda"):
+        return None
+    import torch
+
+    return lambda: torch.cuda.synchronize(torch.device(device))
 
 
 def _run_dense_prefetch(batch, ranges, device, process_slice) -> None:
-    """Prefetch dense slices one ahead without blocking GPU computation.
+    """Score dense slices with each next slice's H2D copy enqueued one ahead.
 
-    Device allocation stays on the main thread to preserve OOM ordering.
-    A helper thread copies into pinned memory and enqueues H2D, overlapping
-    staging with the current slice's GPU work.
+    The copy goes straight from the batch's host memory (a page-locked pool
+    buffer on a pinned run) to the device on the copy stream, while the
+    compute stream scores the current slice; consumers wait on the slice's
+    ready event. Device allocation stays on this thread, in slice order, so
+    an out-of-memory error raises before the previous slice's temporaries
+    exist. The device backlog is two scored slices plus one prefetched.
 
-    Only one staging task runs at a time. Ring reuse waits for DMA completion,
-    and consumers wait on the prefetched slice's ready event. The device
-    backlog remains two scored slices plus one prefetched slice.
-
-    Helper exceptions propagate through `result()`, and cleanup waits for
-    outstanding staging. `NOVA_BF_PREFETCH_INLINE=1` restores inline staging.
-
-    Profiling uses `bf_prefetch` for main-thread work and
-    `bf_prefetch_stage` for helper-thread staging.
+    Profiling marks `bf_prefetch` around the enqueue and `bf_ring_slice`
+    around publish-and-score.
     """
     import torch
 
     compute_stream = torch.cuda.current_stream(torch.device(device))
     inflight_compute: deque = deque()
-    helper = None if _dense_prefetch_inline() else _dense_staging_pool()
-    pending = None
-
-    def stage(plan) -> None:
-        with profiling.slice_mark("bf_prefetch_stage"):
-            batch.stage_prefetch(plan)
-
-    try:
-        # Nothing is queued yet for slice 0 to overlap with, so stage it inline.
-        with profiling.slice_mark("bf_prefetch"):
-            batch.prefetch(*ranges[0], device)
-        for index, (r0, r1) in enumerate(ranges):
-            if pending is not None:
-                # Slice `index` was staged during the previous slice. Wait for
-                # it before transferring it or preparing the next staging.
-                with profiling.slice_mark("bf_prefetch"):
-                    future, pending = pending, None
-                    future.result()
-            # Enqueue i+1 before compute for i. Its H2D runs on the batch's copy
-            # stream while the compute stream consumes the current device tensor.
-            if index + 1 < len(ranges):
-                with profiling.slice_mark("bf_prefetch"):
-                    if helper is None:
-                        batch.prefetch(*ranges[index + 1], device)
-                    else:
-                        plan = batch.prepare_prefetch(*ranges[index + 1], device)
-                        pending = helper.submit(stage, plan)
-                        del plan
-            with profiling.slice_mark("bf_ring_slice"):
-                # Publish through the same seam as the pageable path immediately
-                # before scoring. GPU tests and profiling hooks observe this call.
-                sl = batch.transfer(r0, r1, device)
-                sl.wait_on(compute_stream)
-                process_slice(r0, r1, sl)
-            # DMA completion allows host-buffer reuse, not device-buffer reuse.
-            # Limit in-flight compute to two slices plus one prefetched slice.
-            done = torch.cuda.Event()
-            done.record(compute_stream)
-            inflight_compute.append(done)
-            if len(inflight_compute) > 1:
-                with profiling.slice_mark("bf_backpressure"):
-                    inflight_compute.popleft().synchronize()
-        # Do not carry a remaining slice's backlog into each subsequent batch.
-        for done in inflight_compute:
+    with profiling.slice_mark("bf_prefetch"):
+        batch.prefetch(*ranges[0], device)
+    for index, (r0, r1) in enumerate(ranges):
+        # Enqueue i+1 before compute for i. Its H2D runs on the copy stream
+        # while the compute stream consumes the current device tensor.
+        if index + 1 < len(ranges):
+            with profiling.slice_mark("bf_prefetch"):
+                batch.prefetch(*ranges[index + 1], device)
+        with profiling.slice_mark("bf_ring_slice"):
+            # Publish through the same seam as the pageable path immediately
+            # before scoring. GPU tests and profiling hooks observe this call.
+            sl = batch.transfer(r0, r1, device)
+            sl.wait_on(compute_stream)
+            process_slice(r0, r1, sl)
+        # Limit in-flight compute to two slices plus one prefetched slice.
+        done = torch.cuda.Event()
+        done.record(compute_stream)
+        inflight_compute.append(done)
+        if len(inflight_compute) > 1:
             with profiling.slice_mark("bf_backpressure"):
-                done.synchronize()
-    finally:
-        # Reached with `pending` set only when this thread is already raising.
-        # Wait so the staging cannot touch the batch after return. Its own
-        # error is only logged, so it never replaces the exception in flight.
-        # Catch `Exception` only: a second KeyboardInterrupt here must escape.
-        if pending is not None:
-            try:
-                pending.result()
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("dense staging failed during unwind: %r", exc)
+                t_w = time.perf_counter()
+                inflight_compute.popleft().synchronize()
+                _FEED_WAITS["sync_wait"] += time.perf_counter() - t_w
+    # Do not carry a remaining slice's backlog into each subsequent batch.
+    for done in inflight_compute:
+        with profiling.slice_mark("bf_backpressure"):
+            t_w = time.perf_counter()
+            done.synchronize()
+            _FEED_WAITS["sync_wait"] += time.perf_counter() - t_w
 
 
 def _run_dense_pipelined(batch, ranges, device, launch, process_slice) -> None:
@@ -4391,12 +5633,111 @@ def _run_dense_pipelined(batch, ranges, device, launch, process_slice) -> None:
             _tp_discard_all_quietly(nxt[1])
 
 
+
+@dataclass
+class _DeferredGroup:
+    """Deferred dense batch group with slice ranges, pass-one lookahead
+    settings, and callbacks for scoring slices and flushing pending top-k results.
+    """
+
+    batch: object
+    ranges: list
+    pipeline: bool
+    launch_pass_one: object
+    process_slice: object
+    flush: object
+    t0: float
+
+
+class _GroupLaunches(dict):
+    """Pass-one launches for one slice across multiple groups, keyed by
+    (group index, score key) for cleanup on failure.
+
+    views holds each group's slice; parts holds its launches (None if none).
+    """
+
+    def __init__(self, views, parts):
+        super().__init__()
+        self.views = views
+        self.parts = parts
+        for i, part in enumerate(parts):
+            for key, rec in (part or {}).items():
+                self[(i, key)] = rec
+
+
+def _drive_dense_groups(groups: list, device) -> float:
+    """Score dense batch groups that share corpus rows.
+
+    Each slice is transferred, widened, and normalized once. All groups
+    score views of the same device slice using their own scoring logic,
+    slice ranges, and pipelining settings, preserving standalone results.
+
+    Returns wall time since the earliest group was set up.
+    """
+    import torch
+
+    lead = groups[0]
+    ranges = lead.ranges
+    if any(g.ranges != ranges for g in groups[1:]):
+        raise ValueError("dense batch groups scored together need the same slices")
+    batch = lead.batch
+    pipeline = any(g.pipeline for g in groups)
+
+    def views(sl):
+        return [sl] + [sl.for_group(bool(getattr(g.batch, "share_gram", False)))
+                       for g in groups[1:]]
+
+    def launch(sl):
+        vs = views(sl)
+        parts = [g.launch_pass_one(v) if g.pipeline else None
+                 for g, v in zip(groups, vs)]
+        return _GroupLaunches(vs, parts)
+
+    def process(r0, r1, sl, launched=None):
+        if launched is None:
+            vs, parts = views(sl), [None] * len(groups)
+        else:
+            vs, parts = launched.views, launched.parts
+            launched.clear()     # each group now owns (and releases) its own
+        try:
+            for g, v, part in zip(groups, vs, parts):
+                if g.pipeline:
+                    g.process_slice(r0, r1, v, part)
+                else:
+                    g.process_slice(r0, r1, v)
+        finally:
+            # A group left unscored by an earlier group's failure still
+            # releases its launches; a scored group already has.
+            for part in parts:
+                _tp_discard_all_quietly(part)
+
+    prefetch = (_dense_transfer_mode() == 2 and str(device).startswith("cuda")
+                and len(ranges) > 1)
+    if prefetch:
+        batch.configure_transfer(_dense_transfer_mode())
+        if pipeline:
+            _run_dense_prefetch_pipelined(batch, ranges, device, launch, process)
+        else:
+            _run_dense_prefetch(batch, ranges, device, process)
+    elif pipeline:
+        _run_dense_pipelined(batch, ranges, device, launch, process)
+    else:
+        for r0, r1 in ranges:
+            with profiling.slice_mark("bf_slice"):
+                with profiling.slice_mark("bf_transfer"):
+                    sl = batch.transfer(r0, r1, device)
+                process(r0, r1, sl)
+    for g in groups:
+        g.flush()
+    return time.perf_counter() - min(g.t0 for g in groups)
+
 def _run_dense_prefetch_pipelined(batch, ranges, device, launch,
                                   process_slice) -> None:
     """Prefetch slices and launch pass one a slice ahead.
 
-    Launch pass one for N+1 before processing N, while staging N+2.
-    Phase B remains sequential, ensuring each slice sees updated thresholds.
+    Launch pass one for N+1 before processing N, while N+2's copy is
+    enqueued. Phase B remains sequential, ensuring each slice sees updated
+    thresholds.
 
     Preserves prefetch synchronization and allocation ordering. Up to four
     corpus slices may reside on the device: two scored, one with pass one
@@ -4407,38 +5748,20 @@ def _run_dense_prefetch_pipelined(batch, ranges, device, launch,
 
     compute_stream = torch.cuda.current_stream(torch.device(device))
     inflight_compute: deque = deque()
-    helper = None if _dense_prefetch_inline() else _dense_staging_pool()
-    pending = None
     cur = nxt = None
 
-    def stage(plan) -> None:
-        with profiling.slice_mark("bf_prefetch_stage"):
-            batch.stage_prefetch(plan)
-
     def submit(index: int) -> None:
-        nonlocal pending
         with profiling.slice_mark("bf_prefetch"):
-            if helper is None:
-                batch.prefetch(*ranges[index], device)
-            else:
-                plan = batch.prepare_prefetch(*ranges[index], device)
-                pending = helper.submit(stage, plan)
-                del plan
+            batch.prefetch(*ranges[index], device)
 
     def publish(index: int):
-        nonlocal pending
-        if pending is not None:
-            with profiling.slice_mark("bf_prefetch"):
-                future, pending = pending, None
-                future.result()
         with profiling.slice_mark("bf_ring_publish"):
             sl = batch.transfer(*ranges[index], device)
             sl.wait_on(compute_stream)
         return sl, launch(sl)
 
     try:
-        with profiling.slice_mark("bf_prefetch"):
-            batch.prefetch(*ranges[0], device)
+        submit(0)
         cur = publish(0)
         if len(ranges) > 1:
             submit(1)
@@ -4456,22 +5779,20 @@ def _run_dense_prefetch_pipelined(batch, ranges, device, launch,
             inflight_compute.append(done)
             if len(inflight_compute) > 1:
                 with profiling.slice_mark("bf_backpressure"):
+                    t_w = time.perf_counter()
                     inflight_compute.popleft().synchronize()
+                    _FEED_WAITS["sync_wait"] += time.perf_counter() - t_w
             cur, nxt = nxt, None
         for done in inflight_compute:
             with profiling.slice_mark("bf_backpressure"):
+                t_w = time.perf_counter()
                 done.synchronize()
+                _FEED_WAITS["sync_wait"] += time.perf_counter() - t_w
     finally:
-        # Only on an exception: release launches nothing will consume, then
-        # wait for an outstanding staging, exactly as `_run_dense_prefetch`.
+        # Only on an exception: release launches nothing will consume.
         for item in (cur, nxt):
             if item is not None:
                 _tp_discard_all_quietly(item[1])
-        if pending is not None:
-            try:
-                pending.result()
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("dense staging failed during unwind: %r", exc)
 
 
 def _mv_full_threshold(Q, thr_packed, qsel):
@@ -4563,54 +5884,65 @@ def _mv_pruned_scores(sl, Q, metric, mv_state, thr_packed, qsel, tally=None):
 
     _MV_PRUNE["calls"] += 1
 
-    # Pass one must use the same normalized representation as cosine scoring.
-    c_flat = (
-        torch.nn.functional.normalize(sl.flat, dim=1)
-        if metric == "cosine" else sl.flat
-    )
-    q_flat = Q.flat_normalized if metric == "cosine" else Q.flat
-
-    thr_all = _mv_full_threshold(Q, thr_packed, qsel)
-    if thr_all is None:
-        _MV_PRUNE["declined"] += 1
-        return None
-
+    # `NOVA_BF_PRUNE_TIMING` times the WHOLE prune path for this call: the
+    # cosine normalisation, the threshold build, the scoring (including the
+    # lazy certification and query fp16 copy on first use) and the counting,
+    # declined calls included -- everything the prune adds over unpruned
+    # scoring. Only the audit's exact re-score is left out: it is a
+    # verification knob, not a cost of pruning. The syncs make device work
+    # land inside the interval, which is why this is opt-in.
     timing = bool(os.environ.get("NOVA_BF_PRUNE_TIMING"))
-    dev = c_flat.device
+    dev = sl.flat.device
     if timing and dev.type == "cuda":
         torch.cuda.synchronize(dev)
     t0 = time.perf_counter() if timing else 0.0
+    try:
+        # Pass one must use the same normalized representation as cosine scoring.
+        c_flat = (
+            torch.nn.functional.normalize(sl.flat, dim=1)
+            if metric == "cosine" else sl.flat
+        )
+        q_flat = Q.flat_normalized if metric == "cosine" else Q.flat
 
-    res = mv_state.score(q_flat, c_flat, Q.offsets, sl.doc_offsets, thr_all)
+        thr_all = _mv_full_threshold(Q, thr_packed, qsel)
+        if thr_all is None:
+            _MV_PRUNE["declined"] += 1
+            return None
 
-    if timing:
-        if dev.type == "cuda":
-            torch.cuda.synchronize(dev)
-        _MV_PRUNE["sec"] += time.perf_counter() - t0
+        res = mv_state.score(q_flat, c_flat, Q.offsets, sl.doc_offsets, thr_all)
+        if res is None:
+            _MV_PRUNE["declined"] += 1
+            return None
 
-    if res is None:
-        _MV_PRUNE["declined"] += 1
-        return None
+        scores, dead, upper = res
 
-    scores, dead, upper = res
+        # Count only rows this member owns, in BOTH counts: `pairs` covers
+        # owned rows only, so `pruned` must too. Unowned (-inf) and NaN
+        # thresholds can never mark a pair dead, but a +inf one marks its whole
+        # row dead, and counting that row in `pruned` but not `pairs` would
+        # push `pruned_fraction` past 1.
+        owned = torch.isfinite(thr_all)
+        n_pruned, n_owned = torch.stack(
+            [(dead & owned[:, None]).sum(dtype=torch.int64),
+             owned.sum(dtype=torch.int64)]
+        ).tolist()
+        n_pruned, n_owned = int(n_pruned), int(n_owned)
+        n_pairs = n_owned * int(dead.shape[1])
 
-    # Count only rows this member owns.
-    owned = torch.isfinite(thr_all)
-    n_pruned, n_owned = torch.stack(
-        [dead.sum(dtype=torch.int64), owned.sum(dtype=torch.int64)]
-    ).tolist()
-    n_pruned, n_owned = int(n_pruned), int(n_owned)
-    n_pairs = n_owned * int(dead.shape[1])
+        _MV_PRUNE["pairs"] += n_pairs
+        _MV_PRUNE["pruned"] += n_pruned
 
-    _MV_PRUNE["pairs"] += n_pairs
-    _MV_PRUNE["pruned"] += n_pruned
-
-    # Aggregate across members when the caller provides a slice-level tally.
-    if tally is None:
-        mv_state.note_pruned(n_pruned, n_pairs)
-    else:
-        tally[0] += n_pruned
-        tally[1] += n_pairs
+        # Aggregate across members when the caller provides a slice-level tally.
+        if tally is None:
+            mv_state.note_pruned(n_pruned, n_pairs)
+        else:
+            tally[0] += n_pruned
+            tally[1] += n_pairs
+    finally:
+        if timing:
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            _MV_PRUNE["sec"] += time.perf_counter() - t0
 
     # `upper` is produced only for audit-selected slices.
     if upper is not None:
@@ -4648,9 +5980,16 @@ def _mv_audit_slice(sl, Q, metric, dead, thr_all, upper, scores) -> None:
     finally:
         del exact
 
-# Process-wide tally of what the prune did. NOTHING READS THIS in production —
-# it exists for tests and for benchmark harnesses, which reset it themselves
+# Process-wide tally of what the prune did. `run_compute` resets it at the start
+# of every run; the end-of-run summary log (`_log_mv_prune_summary`) and the
+# manifest's `kernels.multivector_prune` block (`_mv_prune_usage`) both read
+# it, as do tests and benchmark harnesses.
 _MV_PRUNE = {"pairs": 0, "pruned": 0, "calls": 0, "declined": 0, "sec": 0.0}
+
+
+def mv_prune_counters() -> dict:
+    """A copy of the multivector prune's run counters, for per-file logging."""
+    return dict(_MV_PRUNE)
 
 
 def _log_mv_prune_summary() -> None:
@@ -4668,7 +6007,8 @@ def _log_mv_prune_summary() -> None:
     if g["closed"]:
         total = g["closed"] + g["open"]
         logger.info(
-            "mv-prune gate: off for %d of %d slices (%.1f%%), engaged %d "
+            "mv-prune gate: off for %d of %d (slice, search) passes (%.1f%%), "
+            "engaged %d "
             "time(s), disengaged %d — lower "
             "params.multivector_min_prune_rate if the achieved rate was "
             "profitable",
@@ -4703,6 +6043,112 @@ def _log_mv_prune_summary() -> None:
     if a["false_prune"] or a["bound_violations"] or a["score_mismatch"]:
         logger.error("mv-prune AUDIT FAILED: %s", a["disabled"])
 
+
+def _mv_prune_usage(policy: str, mv_prune, inherited_disable=None) -> dict:
+    """The multivector prune's run statistics, for `kernels.multivector_prune`.
+    """
+    calls, declined = _MV_PRUNE["calls"], _MV_PRUNE["declined"]
+    pairs, pruned = _MV_PRUNE["pairs"], _MV_PRUNE["pruned"]
+    failed = mv_prune._failed if mv_prune is not None else {}
+    timing = bool(os.environ.get("NOVA_BF_PRUNE_TIMING"))
+    # The audit can only grade a prune that exists (policy `fp16`).
+    rate = mv_fp16.audit_rate() if mv_prune is not None else 0
+    usage = {
+        "policy": policy,
+        "permitted": policy == "fp16" and not os.environ.get("NOVA_BF_NO_PRUNE"),
+        # Slice-member passes that actually pruned (gate open, not declined).
+        "launches": calls - declined,
+        # Certification refusals by (dim, device); `None` when none refused.
+        # A refusal because TF32 matmuls are enabled is reported here too.
+        # Other declines (e.g. no fused kernel off CUDA) are only in `declined`.
+        "uncertified": (
+            "; ".join(f"dim={d} on {dev}: {r}" for (d, dev), r in failed.items())
+            or None
+        ),
+        # A failed audit disables the prune for the rest of the PROCESS. This
+        # run's own failure and one inherited from an earlier run in the same
+        # process are reported apart: an inherited one leaves this run's audit
+        # counters at zero while every call declines, and reading it as this
+        # run's failure would blame data the audit never graded.
+        "disabled_by_audit": mv_fp16.audit_stats()["disabled"],
+        "disabled_by_earlier_audit": inherited_disable,
+        "calls": calls,
+        "declined": declined,
+        # (owned query, document) pairs the pass scored, and those it pruned.
+        "pairs": pairs,
+        "pruned": pruned,
+        "pruned_fraction": round(pruned / pairs, 6) if pairs else None,
+        "gate": mv_fp16.gate_stats(),
+        "timing_syncs": timing,
+    }
+    if timing:
+        usage["seconds"] = round(_MV_PRUNE["sec"], 3)
+    usage["audit"] = (
+        {"enabled": True, "rate": rate, **mv_fp16.audit_stats()}
+        if rate else {"enabled": False}
+    )
+    return usage
+
+# (vector_type, metrics, two-pass score keys) combinations already logged this
+# run; see `_note_share_gram`.
+_SHARE_GRAM_LOGGED: set = set()
+
+
+def _tp_all_engage(tp_groups) -> bool:
+    """Decide whether shared-Gram searches should use two-pass scoring.
+
+    Each group must qualify individually, and their combined work must
+    meet the threshold. Two-pass scores each group's live rows separately,
+    while one-pass shares a single GEMM across all groups.
+    """
+    thresh = twopass.threshold()
+    force = twopass.force_engage()
+    total = 0.0
+    for g in tp_groups.values():
+        hint = _TP_LIVE_HINT.get(_tp_hint_key(g))
+        if hint is None and force:
+            hint = 0.0
+        if hint is None or hint > thresh:
+            return False
+        total += hint
+    return total <= thresh
+
+
+def _note_share_gram(specs, member_idxs, tp_groups, gram_refusal=None) -> None:
+    """Record and log how multi-metric dense searches are scored.
+
+    One-pass searches share a Gram matrix, while eligible two-pass groups
+    prune and score independently. Both produce near-identical results.
+    Record the approach in the manifest's twopass counters.
+    """
+    st = twopass._STATS
+    st["groups_shared_gram"] += 1
+    if tp_groups:
+        st["groups_shared_gram_twopass"] += 1
+    if gram_refusal:
+        st["groups_shared_gram_kept"] += 1
+    vts = tuple(sorted({str(getattr(specs[m], "vector_type", "")) for m in member_idxs}))
+    metrics = tuple(sorted({specs[m].metric for m in member_idxs}))
+    tp_keys = tuple(sorted(tp_groups))
+    sig = (vts, metrics, tp_keys, gram_refusal)
+    if sig in _SHARE_GRAM_LOGGED:
+        return
+    _SHARE_GRAM_LOGGED.add(sig)
+    logger.info(
+        "dense %s: metrics %s share one raw Gram for one-pass scoring; "
+        "two-pass pruning %s.",
+        "/".join(vts) or "vectors", list(metrics),
+        ("ELIGIBLE for score group(s) " + ", ".join(
+            f"{mt}{' (scaled)' if sc else ''}" for mt, sc in tp_keys)
+         + " (each with its own pass one; it never reads the shared Gram)")
+        if tp_keys else (
+            f"kept off: {gram_refusal} must be scored from the full shared "
+            f"Gram on every slice, and the other groups derive from it for one "
+            f"divide, so pruning them would only add work"
+            if gram_refusal else "not eligible for any of them"),
+    )
+
+
 def _process_batch_group(
     batch, member_idxs: list[int], specs: list[SearchSpec], spec_Q, spec_q_norms,
     spec_top_key, spec_top_enc, spec_thr,
@@ -4711,13 +6157,16 @@ def _process_batch_group(
     encoded_row_ids: np.ndarray | None = None,
     ordinal_base: int = 0,
     ordinal_row_ids: np.ndarray | None = None,
-    multivector_token_budget: int | None = None,
+    multivector_budget_elements: int | None = None,
     multivector_double_buffer: bool = False,
     two_pass: bool = True,
     mv_prune=None,
     spec_thr_ext: list | None = None,
     slice_filters=None,
-) -> float:
+    pq_mode: str | None = None,
+    group_config: "_GroupConfig | None" = None,
+    defer: bool = False,
+):
     """Process one vector-type batch, sharing work across search members.
 
     Slices are transferred/scored once where possible and folded into each
@@ -4726,27 +6175,43 @@ def _process_batch_group(
     Member row/column selection comes from one of two sources:
     `slice_filters(rows, true_rows, n_cols)` builds a `_SliceFilters` per slice
     before scoring (the filtered path, `_process_shared_batch`), whose `select`
-    is used; otherwise the plain `select(m, rows, true_rows, cache)` callable.
+    is used; otherwise the plain `select(m, rows, true_rows, cache)` callable,
+    which returns no per-query cell masks. `pq_mode` is the run's per-query
+    mask path (`pq_mask.mode`), required with `slice_filters`.
+
+    `group_config` is set for a group compacted by the file-level skip
+    (`_compact_group`): the shared-Gram decision and the two-pass groups are
+    then those of the full group, so a compacted call only takes paths the
+    full group takes (and the setup phase planned).
+
+    `defer` (dense batches only): set the group up but score nothing, and
+    return a `_DeferredGroup` whose slices `_drive_dense_groups` feeds, so
+    two groups over the same corpus rows score each device slice in turn
+    (None when the batch has no rows).
     """
     if (select is None) == (slice_filters is None):
         raise ValueError("pass exactly one of `select` and `slice_filters`")
+    if slice_filters is not None and pq_mode not in pq_mask.MODES:
+        raise ValueError(f"`slice_filters` needs a per-query mask path, got {pq_mode!r}")
     import torch
 
     n_rows = batch.n_rows
     if n_rows == 0:
-        return 0.0
+        return None if defer else 0.0
+    if defer and not isinstance(batch, DenseCorpusBatch):
+        raise ValueError("only a dense batch group can be deferred")
     t0 = time.perf_counter()
     # Capped at the file's rows: a file smaller than the batch is then ONE
     # full-width slice (same ranges either way), so it still qualifies for
     # two-pass, exactly as it did under whole-file slices.
     step = min(batch_size, n_rows) if batch_size else n_rows
     max_doc_tokens = None
-    if isinstance(batch, MultiVectorCorpusBatch) and multivector_token_budget is not None:
+    if isinstance(batch, MultiVectorCorpusBatch) and multivector_budget_elements is not None:
         # Size document slices against the largest query-token block.
         max_query_tokens = max(
             1, max(spec_Q[m].max_block_tokens for m in member_idxs)
         )
-        max_doc_tokens = max(1, multivector_token_budget // max_query_tokens)
+        max_doc_tokens = _mv_max_doc_tokens(multivector_budget_elements, max_query_tokens)
     if isinstance(batch, MultiVectorCorpusBatch):
         ranges = _ragged_batch_ranges(batch.doc_offsets, step, max_doc_tokens)
     else:
@@ -4757,16 +6222,16 @@ def _process_batch_group(
         (specs[m].metric, spec_cos_scale[m] is not None) for m in member_idxs
     )
 
-    # Multiple dense metrics share one raw Gram matrix.
+    # Multiple dense metrics share one raw Gram matrix for their ONE-pass
+    # scoring. This does not refuse the two-pass: an eligible score group
+    # prunes with its own pass one and never reads the shared Gram (see
+    # `_twopass_groups`, `_note_share_gram`).
     if isinstance(batch, DenseCorpusBatch):
-        batch.share_gram = len({specs[m].metric for m in member_idxs}) > 1
+        batch.share_gram = (len({specs[m].metric for m in member_idxs}) > 1
+                            if group_config is None else group_config.share_gram)
 
     # Which members READ each score matrix.
-    score_groups: dict[tuple, list[int]] = {}
-    for m in member_idxs:
-        score_groups.setdefault(
-            (specs[m].metric, spec_cos_scale[m] is not None), []
-        ).append(m)
+    score_groups = _score_groups(member_idxs, specs, spec_cos_scale)
 
     # Per-query filters mask excluded scores to -inf. Fused corpus normalization
     # can turn these into NaN for non-finite norms, so affected groups fall back
@@ -4775,6 +6240,14 @@ def _process_batch_group(
         (specs[m].metric, spec_cos_scale[m] is not None)
         for m in member_idxs if _is_per_query(specs[m].filter)
     }
+    # Determine whether corpus norms are guaranteed finite without checking them.
+    # FP16 inputs are checked at read time and their squared sums cannot overflow
+    # in FP32. This allows the filled path to fuse the norm divide while preserving
+    # masked scores as -inf. The packed path masks after division and needs no
+    # check. The plain select path always checks each slice.
+    cn_batch_finite = (
+        pq_mode is not None and isinstance(batch, DenseCorpusBatch)
+        and batch.arr.dtype == np.float16)
 
     # Buffer slice top-Ks so they can be merged in larger batches.
     pending: dict[int, list[tuple]] = {m: [] for m in member_idxs}
@@ -4786,13 +6259,33 @@ def _process_batch_group(
 
     # Determine which shared dense score matrices can use two-pass scoring.
     tp_groups = _twopass_groups(
-        batch, score_groups, spec_Q, spec_q_norms, spec_qsel, device, prune,
+        batch, score_groups, specs, spec_Q, spec_q_norms, spec_qsel, device, prune,
         two_pass=two_pass,
     )
+    # Use two-pass with a shared Gram only if every score group qualifies.
+    # Otherwise, one-pass groups already require the full Gram, so pruning
+    # the others would add work without avoiding that computation.
+    share_gram = bool(getattr(batch, "share_gram", False))
+    if group_config is None:
+        gram_refusal = _share_gram_refusal(share_gram, tp_groups, score_groups)
+        if gram_refusal is not None:
+            tp_groups = {}
+    else:
+        gram_refusal = group_config.gram_refusal
+        tp_groups = {k: g for k, g in tp_groups.items() if k in group_config.tp_keys}
+        group_config.mark_hints(tp_groups, spec_qsel)
+
+    # Block-max sub-block skipping in the sparse posting kernel.
+    skip_readers = _sparse_skip_readers(batch, member_idxs, specs, spec_qsel,
+                                        spec_cos_scale, prune, spec_Q, spec_thr)
+    skip_set = frozenset(skip_readers or ())
+    from nova_bf import sparse_block_skip as _sbs
 
     twopass._STATS["groups_seen"] += 1
     if not tp_groups:
         twopass._STATS["groups_refused"] += 1
+    if share_gram:
+        _note_share_gram(specs, member_idxs, tp_groups, gram_refusal)
     
     # Probe one ordinary slice to seed two-pass profitability.
     tp_probe = [bool(tp_groups)]
@@ -4851,7 +6344,7 @@ def _process_batch_group(
 
     def launch_pass_one(sl):
         """Phase A of a pipelined slice (see `_twopass_launch`)."""
-        if not tp_groups:
+        if not tp_groups or (share_gram and not _tp_all_engage(tp_groups)):
             return None
         with profiling.slice_mark("bf_pass_one_launch"):
             return _twopass_launch(tp_groups, sl, device, step)
@@ -4873,6 +6366,8 @@ def _process_batch_group(
                 rows = torch.arange(a, a + n_sl, dtype=torch.int64, device=device)
             else:
                 rows = torch.from_numpy(true_rows).to(device, non_blocking=True)
+        # `rows` is a counter from some start exactly when `true_rows` is a slice.
+        rows_ascending = isinstance(true_rows, slice)
 
         if encoded_row_ids is None:
             encoded_rows = gidx * MAX_ROWS_PER_FILE + rows
@@ -4892,16 +6387,53 @@ def _process_batch_group(
         # inform them; it builds masks only on request.
         sf = (None if slice_filters is None
               else slice_filters(rows, true_rows, sl.n_rows))
+        # Mask path for this slice, matching `slice_filters`.
+        # Packed permanently falls back to nosync if masked top-K fails.
+        # None if no per-query masks are used.
+        pq_slice = pq_mask.effective(pq_mode) if sf is not None else None
+
+        if skip_readers and isinstance(sl, SparseBatchSlice):
+            # Skip against the EFFECTIVE thresholds `_thr(m)`: the own state's
+            # raised to any cross-worker (exchanged) one, the same bound the
+            # top-k prune below uses. A stale threshold is safe (both only
+            # rise). A cell dies only if its proven upper bound is strictly
+            # below max(own, external): below its own state it could never
+            # enter this rank's top-k; below the external key it is below
+            # the applied threshold the partial records (`spec_thr_ext` only
+            # rises), so it cannot be a global winner and the merge's
+            # exchange check covers it. Partials may therefore hold fewer
+            # sub-threshold entries than with skipping off (untrimmed
+            # partials, and rows `_trim_mask` keeps whole for NaN/+inf);
+            # the merged output is unchanged. Build tables only once some
+            # reader has folded k rows or holds an external threshold
+            # (before that every threshold is still the sentinel).
+            has_ext = (spec_thr_ext is not None
+                       and any(spec_thr_ext[m] is not None for m in skip_readers))
+            if has_ext or any(_sbs.rows_seen(m) >= specs[m].k for m in skip_readers):
+                sl.skip_thr = _skip_threshold(
+                    skip_readers, _ThrView(_thr), spec_qsel,
+                    int(spec_Q[skip_readers[0]].shape[0]), device)
+            else:
+                _sbs.decline("state cannot be full yet")
 
         score_cache: dict[tuple, object] = {}
         # keyed by whatever the plain `select` memoizes on; unused with `sf`
         cache: dict[object, object] | None = {} if sf is None else None
         rank_cache: dict[int, tuple] = {}
+        if rows_ascending and ordinal_row_ids is None:
+            # ordinals = a constant + consecutive rows: strictly ascending
+            _seed_ascending_rank(rank_cache, ordinals)
         subset_cache: dict[int, tuple] = {}
 
         tp_plan = {}
         # Two-pass runs only on full-width slices to avoid verifying tail shapes.
-        if tp_groups and sl.n_rows == step:
+        if (tp_groups and sl.n_rows == step and share_gram
+                and not _tp_all_engage(tp_groups)):
+            # Shared Gram, all or nothing per slice: a group going plain
+            # builds the full Gram, from which the others derive for one
+            # divide, so no group two-passes this slice (and it is probed).
+            twopass._STATS["slices_plain"] += len(tp_groups)
+        elif tp_groups and sl.n_rows == step:
             unfiltered = {m for m in range(len(specs))
                           if _is_unfiltered(specs[m].filter)}
             with profiling.slice_mark("bf_twopass_decide"):
@@ -4914,17 +6446,36 @@ def _process_batch_group(
         # Launches no decision used: groups an early return skipped, or a
         # two-pass disabled since they were issued. Booked, then released.
         _tp_discard_all(launched)
-        probe = tp_probe[0] and not tp_plan
+        # Probe the groups this slice scored in ONE pass (per group: a group
+        # whose sibling engaged must still have its hint re-measured, or it
+        # stays frozen in one pass for the rest of the run).
+        probe = tp_probe[0] and len(tp_plan) < len(tp_groups)
         probe_live: dict[tuple, list] = {}
         # One prune-rate measurement per SLICE, summed over its members.
         mv_tally = [0, 0]
         # Whether every corpus norm of this slice is finite; read once, and
         # only when a masked group would otherwise take the fused cnorm path.
         cn_finite: list = [None]
+        # Per filter mask object: whether any query has an allowed cell.
+        has_cell: dict = {}
+
+        def _has_cell(cm) -> bool:
+            """Whether any cell of this filter mask is allowed; false for a
+            member folded as all `-inf` (see `_process_shared_batch`). Reads
+            a device value, so it is asked only on probe slices."""
+            got = has_cell.get(id(cm))
+            if got is None or got[0] is not cm:
+                if isinstance(cm, pq_mask.CellBits):
+                    v = bool(cm.unpack().any())
+                else:
+                    v = not bool(cm.mask.all())
+                got = has_cell[id(cm)] = (cm, v)
+            return got[1]
 
         def _cn_finite() -> bool:
             if cn_finite[0] is None:
-                cn_finite[0] = bool(torch.isfinite(sl.col_norms()).all())
+                cn_finite[0] = (cn_batch_finite
+                                or bool(torch.isfinite(sl.col_norms()).all()))
             return cn_finite[0]
 
         for m in member_idxs:
@@ -4956,7 +6507,9 @@ def _process_batch_group(
                 # masked cells: divide BEFORE masking when a norm is
                 # non-finite, so an excluded cell stays -inf (not NaN). The
                 # unfused path gives the same bits for every finite column.
-                and (score_key not in masked_score_keys or _cn_finite())
+                # The packed path needs no check, see `cn_batch_finite`.
+                and (score_key not in masked_score_keys or pq_slice == "packed"
+                     or _cn_finite())
             )
             scores = None
             if plan is None:
@@ -4994,7 +6547,27 @@ def _process_batch_group(
             if sel_rows is None:
                 continue
             
+            # An unfiltered skip reader whose `rows` subset covers the whole
+            # raw matrix reads it unselected (same rows), so the mask-aware
+            # top-k below stays available. A filtered reader keeps its
+            # selector: the cell-mask conversion below keys on it.
             qsel = spec_qsel[m]
+            if (m in skip_set and qsel is not None and _is_unfiltered(s.filter)
+                    and _whole_selection(qsel, int(spec_Q[m].shape[0]))):
+                qsel = None
+            # Every skip reader reads the one raw matrix, so every one honours
+            # the skip mask: only the mask-aware Triton top-k may read skipped
+            # cells; every other read fills them with -inf first.
+            lmask = None
+            smask = getattr(sl, "skip_mask", None) if m in skip_set else None
+            if smask is not None and smask.elided:
+                if (prune and plan is None and scores is not None
+                        and sel_cols is None and qsel is None and cell_mask is None
+                        and spec_cos_scale[m] is None and not fuse_cn
+                        and scores.shape[1] > s.k):
+                    lmask = smask
+                else:
+                    smask.materialize()
             if plan is None:
                 sel_scores = scores if sel_cols is None else scores[:, sel_cols]
                 if qsel is not None:
@@ -5040,14 +6613,42 @@ def _process_batch_group(
             sel_encoded = encoded_rows if sel_cols is None else encoded_rows[sel_cols]
             sel_ordinals = (ordinals if sel_cols is None
                             else _subset_for(subset_cache, ordinals, sel_cols))
-            if cell_mask is not None:
+            bits = None
+            if isinstance(cell_mask, pq_mask.CellBits):
+                # Packed path: the top-K reads the bits, no masked copy.
+                bits = cell_mask
                 if qsel is not None:
-                    # Convert from the filter's query space to this member's rows.
-                    cell_mask = cell_mask[spec_qrows[m]]
+                    bits = bits.rows(spec_qrows[m])
                 if dst is not None:
-                    # Follow two-pass query-row compaction.
-                    cell_mask = cell_mask.index_select(0, dst)
-                sel_scores = sel_scores.masked_fill(~cell_mask, float("-inf"))
+                    bits = bits.index_select(dst)
+                if not sel_scores.is_contiguous():
+                    # The top-K kernel reads contiguous rows; the other paths
+                    # got that from the masked copy.
+                    sel_scores = sel_scores.contiguous()
+            elif isinstance(cell_mask, _Excluded):
+                excl = cell_mask.mask
+                if qsel is not None:
+                    excl = excl[spec_qrows[m]]
+                if dst is not None:
+                    excl = excl.index_select(0, dst)
+                # Fill in place only when no other reader can see this
+                # matrix: a gather made for this member, or one-pass dense
+                # scores not cached for a sibling, not a shared Gram, and not
+                # read again by the two-pass probe below.
+                private = plan is None and (
+                    sel_cols is not None
+                    or (qsel is not None and not isinstance(qsel, slice))
+                    or (isinstance(sl, DenseBatchSlice)
+                        and not getattr(sl, "share_gram", False)
+                        and score_share_count[score_key] == 1
+                        and not (probe and score_key in tp_groups)))
+                if private:
+                    sel_scores.masked_fill_(excl, float("-inf"))
+                else:
+                    sel_scores = sel_scores.masked_fill(excl, float("-inf"))
+            elif cell_mask is not None:
+                raise TypeError(
+                    f"unexpected per-query cell mask {type(cell_mask).__name__}")
 
             # Append to the pending buffer; merge only once
             # >= k columns accumulate.
@@ -5061,11 +6662,16 @@ def _process_batch_group(
                     sel_scores, sel_ordinals, s.k, cos_scale,
                     thr=thr_m if prune else None,
                     encoded=sel_encoded, rank=sel_rank,
-                    **({"cscale": cscale} if cscale is not None else {}))
+                    **({"cscale": cscale} if cscale is not None else {}),
+                    **({"lmask": lmask} if lmask is not None else {}),
+                    **({"bmask": bits} if bits is not None else {}))
             else:
                 part_key = (pack(sel_scores, sel_ordinals, cos_scale, cscale)
                             if cscale is not None
                             else pack(sel_scores, sel_ordinals, cos_scale))
+                if bits is not None:
+                    part_key = pq_mask.mask_keys(part_key, bits.unpack(), sel_ordinals,
+                                                 cos_scale)
                 part_enc = sel_encoded
                 # Narrow slices apply the same prune rule after packing.
                 if prune:
@@ -5077,7 +6683,12 @@ def _process_batch_group(
                     part_key, part_enc, live, dst, full_height)
             if live is not None:
                 _live_stats_add(m, live, live.shape[0])
-                if probe and score_key in tp_groups:
+                # A member whose every cell is excluded is folded (as -inf)
+                # but left out of the probe, as if the slice were skipped:
+                # its rows would otherwise feed the two-pass hint, which
+                # decides which slices two-pass and so the output bits.
+                if (probe and score_key in tp_groups and score_key not in tp_plan
+                        and (cell_mask is None or _has_cell(cell_mask))):
                     if twopass.tiles_mode():
                         # Tiles mode hints a TILE-pair fraction, so the probe
                         # measures one, from this member's unfiltered scores.
@@ -5093,6 +6704,9 @@ def _process_batch_group(
             pending_cols[m] += part_key.shape[1]
             if pending_cols[m] >= s.k:
                 _flush_pending(m)
+
+        for m in skip_readers or ():
+            _sbs.add_rows(m, sl.n_rows)
 
         if mv_prune is not None and mv_tally[1]:
             mv_prune.note_pruned(mv_tally[0], mv_tally[1])
@@ -5114,9 +6728,9 @@ def _process_batch_group(
                     for mi, lv in lives:
                         qsel = spec_qsel[mi]
                         union[slice(None) if qsel is None else qsel] |= lv
-                    _TP_LIVE_HINT[g["key"]] = (
+                    _TP_LIVE_HINT[_tp_hint_key(g)] = (
                         int(union.sum(dtype=torch.int64).item())
-                        / max(1, n_full * n_tiles))
+                        / max(1, _tp_hint_rows(g, n_full) * n_tiles))
                     continue
 
                 union = torch.zeros(n_full, dtype=torch.bool, device=device)
@@ -5127,9 +6741,17 @@ def _process_batch_group(
                         union |= flat
                     else:
                         union[qsel] |= flat
-                _TP_LIVE_HINT[g["key"]] = (
-                    int(union.sum(dtype=torch.int64).item()) / max(1, n_full))
+                _TP_LIVE_HINT[_tp_hint_key(g)] = (
+                    int(union.sum(dtype=torch.int64).item())
+                    / max(1, _tp_hint_rows(g, n_full)))
             tp_probe[0] = False
+
+    if defer:
+        return _DeferredGroup(
+            batch=batch, ranges=ranges,
+            pipeline=bool(tp_groups) and twopass.pipeline_pass_one(),
+            launch_pass_one=launch_pass_one, process_slice=process_slice,
+            flush=_flush_all_pending, t0=t0)
 
     use_double_buffer = (
         multivector_double_buffer
@@ -5196,10 +6818,7 @@ def _process_batch_group(
         and len(ranges) > 1
     )
     if use_dense_prefetch:
-        # Use the resolved step even for a short/filtered batch. This keeps one
-        # pinned allocation size class across files instead of accumulating a
-        # different cached pinned block for every survivor count.
-        batch.configure_transfer(step, dense_transfer_mode)
+        batch.configure_transfer(dense_transfer_mode)
 
         if pipeline:
             _run_dense_prefetch_pipelined(batch, ranges, device,
@@ -5300,12 +6919,136 @@ def _process_batch_group(
         inflight_compute.append(done)
         if len(inflight_compute) > 1:
             with profiling.slice_mark("bf_backpressure"):
+                t_w = time.perf_counter()
                 inflight_compute.popleft().synchronize()
+                _FEED_WAITS["sync_wait"] += time.perf_counter() - t_w
         if index + 1 < len(ranges):
             with profiling.slice_mark("bf_prefetch"):
                 sl, ready = prefetch(index + 1, *ranges[index + 1])
     _flush_all_pending()
     return time.perf_counter() - t0
+
+
+def _whole_selection(qsel, n: int | None) -> bool:
+    """`qsel` selects every row of an `n`-row query axis, in order: `None`, or
+    the slice `[0, n)` (what `_row_selector` makes of a `rows` subset that
+    covers its whole vector_type matrix, e.g. a vector_type's only search)."""
+    if qsel is None:
+        return True
+    return (n is not None and isinstance(qsel, slice)
+            and qsel.step in (None, 1) and qsel.start in (None, 0)
+            and qsel.stop is not None and int(qsel.stop) == n)
+
+
+def _selection_len(qsel, n: int) -> int | None:
+    """Rows `qsel` selects from an `n`-row query axis (None: all), or None if
+    it is not a selector `_row_selector` makes (a unit-step slice inside the
+    axis, or a 1-D int64 index tensor)."""
+    if qsel is None:
+        return n
+    if isinstance(qsel, slice):
+        if qsel.step not in (None, 1) or qsel.stop is None:
+            return None
+        start = 0 if qsel.start is None else int(qsel.start)
+        stop = int(qsel.stop)
+        return stop - start if 0 <= start <= stop <= n else None
+    if (getattr(qsel, "ndim", None) == 1 and getattr(qsel, "dtype", None) is not None
+            and str(qsel.dtype) == "torch.int64"):
+        return int(qsel.numel())
+    return None
+
+
+def _sparse_skip_readers(batch, member_idxs, specs, spec_qsel, spec_cos_scale,
+                         prune, spec_Q=None, spec_thr=None) -> list[int] | None:
+    """Return searches whose thresholds can safely drive block-max skipping,
+    or None if any search is incompatible.
+
+    All searches share the same raw sparse scores. For each query row,
+    use the lowest threshold among searches that read it, ensuring skipped
+    cells cannot enter any search's top-k.
+
+    Requires unscaled dot-product searches with pruning enabled.
+    Filtered searches and query subsets are supported; other metrics
+    disable skipping for the group.
+
+    Record the decision in the manifest (`block_skip.gates`).
+    """
+
+    from nova_bf import sparse_block_skip as sp
+
+    if sp.mode() == "off" or not isinstance(batch, SparseCorpusBatch):
+        return None
+    why = _sparse_skip_refusal(member_idxs, specs, spec_qsel, spec_cos_scale, prune,
+                               spec_Q, spec_thr)
+    if why is not None:
+        sp.note_gate(why)
+        return None
+    sp.note_gate("enabled")
+    return list(member_idxs)
+
+
+def _sparse_skip_refusal(member_idxs, specs, spec_qsel, spec_cos_scale, prune,
+                         spec_Q=None, spec_thr=None) -> str | None:
+    """Why block-max skipping cannot drive these sparse searches, or None.
+    Run-wide state only, so the setup phase asks the same question."""
+    from nova_bf import sparse_block_skip as sp
+
+    why = None
+    if not prune:
+        why = "pruning off"
+    else:
+        for m in member_idxs:
+            if specs[m].metric != "dot":
+                why = f"metric {specs[m].metric}"
+            elif spec_cos_scale[m] is not None:
+                why = "query scaling"
+            elif spec_Q is None or spec_thr is None:
+                # heights unknown: only an unselected reader is admitted
+                if spec_qsel[m] is not None:
+                    why = "query subset"
+            else:
+                n = int(spec_Q[m].shape[0])
+                t = spec_thr[m]
+                if not (getattr(t, "ndim", None) == 1
+                        and _selection_len(spec_qsel[m], n) == int(t.shape[0])):
+                    why = "threshold shape"
+            if why is not None:
+                break
+        if why is None and not sp.active():
+            why = "skipping disabled for the run"
+    return why
+
+
+def _skip_threshold(readers, spec_thr, spec_qsel, n_raw: int, device):
+    """Return the lowest top-k threshold among searches selecting each query row.
+    `spec_thr` is indexed by member: the caller passes the EFFECTIVE
+    thresholds (own state raised to any exchanged one, `_ThrView(_thr)`).
+    Rows with no readers use the sentinel to disable skipping.
+    For a single reader covering all rows, use its threshold directly."""
+    import torch
+
+    if len(readers) == 1 and spec_qsel[readers[0]] is None:
+        return spec_thr[readers[0]]
+    if len(readers) == 1 and isinstance(spec_qsel[readers[0]], slice):
+        # One reader over a slice of rows: its rows take its threshold, the
+        # rest the sentinel. The same keys as the general path below, built
+        # without the minimum and the sentinel tensor.
+        if _whole_selection(spec_qsel[readers[0]], n_raw):
+            return spec_thr[readers[0]]          # every row, in order
+        comb = torch.full((n_raw,), SENTINEL_KEY, dtype=torch.int64, device=device)
+        comb[spec_qsel[readers[0]]] = spec_thr[readers[0]]
+        return comb
+    big = torch.iinfo(torch.int64).max
+    comb = torch.full((n_raw,), big, dtype=torch.int64, device=device)
+    for m in readers:
+        q, t = spec_qsel[m], spec_thr[m]
+        if q is None:
+            torch.minimum(comb, t, out=comb)
+        elif isinstance(q, slice):
+            comb[q] = torch.minimum(comb[q], t)
+        else:
+            comb.scatter_reduce_(0, q, t, reduce="amin")
+    return torch.where(comb == big, sentinel_key((n_raw,), device), comb)
 
 
 def _is_unfiltered(f: Filter | None) -> bool:
@@ -5331,6 +7074,63 @@ def _is_per_query(f: Filter | None) -> bool:
     `_process_shared_batch`'s `select` masks it via `cell_mask` (a full
     `(n_queries, rows)` invalidation) rather than a column gather."""
     return f is not None and f.is_per_query()
+
+
+# Batch-group key of the filtered dense searches when unfiltered dense
+# searches share the run (see `_batch_group_keys`).
+DENSE_FILTERED_GROUP = "dense_filtered"
+
+
+def _batch_group_keys(specs) -> list[str]:
+    """Group searches that share a query matrix, scoring pass, two-pass
+    plan, and file-skip decision.
+
+    Searches are grouped by vector type, with filtered and unfiltered dense
+    searches separated when both are present. This preserves independent
+    pruning, union compaction, and file skipping while sharing corpus reads,
+    decoding, and filter evaluation.
+
+    Runs with only one kind of dense search retain the "dense" group key.
+    """
+    dense = [s for s in specs if s.vector_type == "dense"]
+    split = (any(_is_unfiltered(s.filter) for s in dense)
+             and any(not _is_unfiltered(s.filter) for s in dense))
+    return [DENSE_FILTERED_GROUP
+            if split and s.vector_type == "dense" and not _is_unfiltered(s.filter)
+            else s.vector_type
+            for s in specs]
+
+
+def _group_vt(key: str) -> str:
+    """The vector type a batch group (`_batch_group_keys`) scores."""
+    return "dense" if key == DENSE_FILTERED_GROUP else key
+
+
+def _ordered_groups(spec_group: list[str], vts: list[str]) -> list[str]:
+    """The distinct batch groups, in vector-type order (`vts`), a vector
+    type's own key first."""
+    return sorted(set(spec_group),
+                  key=lambda g: (vts.index(_group_vt(g)), g != _group_vt(g)))
+
+
+def _group_query_matrix(Q_np: np.ndarray, group_rows, vt_rows):
+    """Select a group's query rows from the loaded vector-type matrix.
+
+    group_rows specifies the file rows to keep (None means all rows).
+    Values and ordering match loading the group's queries independently.
+    """
+    pos = _local_positions(group_rows, vt_rows)
+    if pos is None:
+        return Q_np
+    return np.ascontiguousarray(Q_np[pos])
+
+
+def _same_rows(a, b) -> bool:
+    """Whether two row selections (sorted file rows, None = every row) pick
+    the same rows."""
+    if a is None or b is None:
+        return a is None and b is None
+    return len(a) == len(b) and bool(np.array_equal(a, b))
 
 
 def _is_pq_struct(cond) -> bool:
@@ -5385,6 +7185,35 @@ def _encode_against_vocab(vocab: np.ndarray, vals: np.ndarray, lut=None) -> np.n
     if not_null.any():
         codes[not_null] = _vocab_lookup(vocab, vals[not_null], lut)
     return codes
+
+
+def _encode_strings_arrow(vocab: np.ndarray, col) -> np.ndarray | None:
+    """Encode string columns against a vocabulary using Arrow.
+
+    Returns int64 vocabulary indices (-1 for null or unknown values), or
+    None if the inputs require the NumPy fallback. Arrow avoids Python
+    object conversion and GIL contention between scan threads.
+
+    Supports string and large_string columns with a unique string vocabulary.
+    Matches strings exactly, including trailing NUL characters.
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if vocab is None:
+        return None
+    if not (pa.types.is_string(col.type) or pa.types.is_large_string(col.type)):
+        return None
+    if vocab.dtype.kind == "O":
+        if not all(type(v) is str for v in vocab):
+            return None
+    elif vocab.dtype.kind != "U" and len(vocab):
+        return None
+    if len(vocab) == 0:
+        return np.full(len(col), -1, dtype=np.int64)
+    value_set = pa.array(vocab.tolist(), type=col.type)
+    pos = pc.fill_null(pc.index_in(col, value_set=value_set), -1)
+    return np.asarray(pos.to_numpy(), dtype=np.int64)
 
 
 def _safe_extreme(vals: np.ndarray, kind: str) -> float | None:
@@ -5563,6 +7392,10 @@ def _corpus_leaf_array(
         return _condition_mask(cond, table)
     # Decode dictionary columns before checking for nulls, which must never match.
     col = filters_mod._decode_dictionary(table[cond.field])
+    if cond.match_from_query is not None:
+        codes = _encode_strings_arrow(vocab_for_cond, col)
+        if codes is not None:
+            return codes
     nulls = col.is_null().to_numpy(zero_copy_only=False) if col.null_count else None
     vals = filters_mod.corpus_values(col)     # exact ints even with nulls
     if cond.match_from_query is not None:
@@ -5663,7 +7496,11 @@ def _plan_mask_device(plan, rows, true_rows, leaf_gpu: dict, query_gpu: dict, de
     """Build the per-query filter mask for this slice on the GPU.
 
     Combine text bitmaps, static row masks, and structured predicates
-    according to the filter's Boolean logic. Return None if no rows match.
+    according to the filter's Boolean logic. Return None if the text part has
+    no match on this slice (known on the host). Whether any cell of the
+    result matches is not checked, as that would read a device value on the
+    host: an all-False mask is folded instead, which cannot change a result
+    (see `_process_shared_batch`).
     """
     import torch
 
@@ -5694,14 +7531,126 @@ def _plan_mask_device(plan, rows, true_rows, leaf_gpu: dict, query_gpu: dict, de
         for cond in plan.struct_should:
             x = _gpu_cond_mask(cond, leaf_gpu, rows, query_gpu)
             any_ = x if any_ is None else (any_ | x)
-        if any_ is None:        # only empty members: matches nothing
-            return None
+        if any_ is None:
+            # Unreachable: `should_applies` requires a per-query structured
+            # should member or (with no text part) static should rows, and each
+            # sets `any_` above. Fail loudly rather than return "no rows" if a
+            # change to `FilterPlan.should_applies` ever breaks that.
+            raise RuntimeError(
+                "per-query filter plan has should_applies but no should member")
         and_(any_)
     for cond in plan.struct_not:
         and_(~_gpu_cond_mask(cond, leaf_gpu, rows, query_gpu))
     if m is None or m.dim() != 2:
         raise RuntimeError("a per-query filter plan produced no per-query mask")
-    return m if bool(m.any()) else None
+    return m
+
+
+def _gpu_cond_bits(cond: FilterCondition, leaf_gpu: dict, rows, query_gpu: dict,
+                   acc=None, op: str = "set"):
+    """Combine packed condition masks into `acc` using `op`.
+
+    Static masks are broadcast across queries. Per-query masks use the
+    condition kernel when supported, otherwise `_gpu_cond_mask` followed by packing.
+    """
+    arr = leaf_gpu[cond][rows]
+    n = int(arr.shape[0])
+    if cond.match_from_query is None and cond.range_from_query is None:
+        return pq_mask.combine(acc, pq_mask.pack_cols(arr.view(1, -1), n), op)
+    if cond.match_from_query is not None:
+        kind, qstate = query_gpu[cond]
+        kind = "scalar" if kind == "scalar" else "any"
+        n_q = int(qstate.shape[0])
+    else:
+        kind, qstate = "range", query_gpu[cond]
+        n_q = int(next(iter(qstate.values())).shape[0])
+    got = pq_mask.condition_bits(kind, arr, qstate, n_q, acc, op)
+    if got is not None:
+        return got
+    leaf = pq_mask.pack_cols(_gpu_cond_mask(cond, leaf_gpu, rows, query_gpu), n)
+    return pq_mask.combine(acc, leaf, op)
+
+
+def _gpu_evaluate_bits(f: Filter, leaf_gpu: dict, rows, query_gpu: dict, n_q: int):
+    """`_gpu_evaluate` as packed bits (`pq_mask.CellBits`), same logic."""
+    import torch
+
+    n = rows.numel()
+    acc = None
+    for cond in _static_first(f.must):
+        acc = _gpu_cond_bits(cond, leaf_gpu, rows, query_gpu, acc, "and")
+    if f.should:
+        any_ = None
+        for cond in _static_first(f.should):
+            any_ = _gpu_cond_bits(cond, leaf_gpu, rows, query_gpu, any_, "or")
+        acc = pq_mask.combine(acc, any_, "and")
+    for cond in _static_first(f.must_not):
+        acc = _gpu_cond_bits(cond, leaf_gpu, rows, query_gpu, acc, "andnot")
+    if acc is None:
+        acc = torch.full((1, pq_mask.n_bytes(n)), 0xFF, dtype=torch.uint8,
+                         device=rows.device)
+    if acc.shape[0] != n_q:
+        acc = acc.expand(n_q, -1)
+    return pq_mask.CellBits(acc.contiguous(), n)
+
+
+def _plan_bits_device(plan, rows, true_rows, leaf_gpu: dict, query_gpu: dict, device):
+    """`_plan_mask_device` as packed bits (`pq_mask.CellBits`):
+    the same combination, done on bytes. None only where that function
+    returns None without a device sync (no text match on this slice, from
+    host-side data)."""
+    n = rows.numel()
+    acc = None
+    per_query = False
+    if plan.text is not None:
+        tb = _combo_bits_device(plan.text, true_rows, device)
+        if tb is None:
+            return None
+        if not (plan.struct_must or plan.struct_not or plan.should_applies):
+            return tb
+        acc, per_query = tb.bits, True
+
+    keep_t, or_t = _plan_static_device(plan, device)
+    if keep_t is not None:
+        acc = pq_mask.combine(acc, pq_mask.pack_cols(keep_t[rows].view(1, -1), n), "and")
+    for cond in plan.struct_must:
+        acc = _gpu_cond_bits(cond, leaf_gpu, rows, query_gpu, acc, "and")
+        per_query = True
+    if plan.should_applies:
+        any_ = None
+        if plan.should_text is not None:
+            sb = _combo_bits_device(plan.should_text, true_rows, device)
+            if sb is not None:
+                any_ = sb.bits
+                per_query = True
+        if or_t is not None:
+            any_ = pq_mask.combine(any_, pq_mask.pack_cols(or_t[rows].view(1, -1), n), "or")
+        for cond in plan.struct_should:
+            any_ = _gpu_cond_bits(cond, leaf_gpu, rows, query_gpu, any_, "or")
+        if any_ is None:
+            # Unreachable, as in `_plan_mask_device`.
+            raise RuntimeError(
+                "per-query filter plan has should_applies but no should member")
+        per_query |= bool(plan.struct_should)
+        acc = pq_mask.combine(acc, any_, "and")
+    for cond in plan.struct_not:
+        acc = _gpu_cond_bits(cond, leaf_gpu, rows, query_gpu, acc, "andnot")
+        per_query = True
+    if acc is None or not per_query:
+        raise RuntimeError("a per-query filter plan produced no per-query mask")
+    if acc.shape[0] != plan.n_queries:
+        acc = acc.expand(plan.n_queries, -1)
+    return pq_mask.CellBits(acc.contiguous(), n)
+
+
+class _Excluded:
+    """A per-query filter's EXCLUSION mask (True = excluded cell), as the
+    `nosync` path caches it: inverted once per filter and slice."""
+
+    __slots__ = ("mask",)
+
+    def __init__(self, mask):
+        self.mask = mask
 
 
 def _plan_static_device(plan, device):
@@ -5722,50 +7671,35 @@ def _plan_static_device(plan, device):
 
 class _SliceFilters:
     """
-    Cache per-query filter masks and derive exact row/tile liveness.
+    Cache one slice's per-query filter masks for score masking.
 
-    Created once per slice, after pipelined pass one is launched but before
-    two-pass preparation and exact scoring. Liveness can therefore skip
-    rescoring and one-pass GEMM work, but not pass one.
+    Created once per slice. Masks are built lazily, once per filter, and
+    shared by every member search that uses the filter.
 
-    Masks are built lazily and shared between liveness checks and score
-    masking, ensuring both use identical filter decisions.
+    Coordinates: cell_mask(f) is (filter_n_q[f], n_cols), indexed by filter
+    query rows and slice columns (including union-compacted batches); the
+    caller maps a member's own query rows into it. Its form depends on the
+    mask path (`NOVA_BF_PQ_MASK`, see `_process_shared_batch`): an
+    `_Excluded` exclusion mask (`nosync`) or packed bits, `pq_mask.CellBits`
+    (`packed`).
 
-    Coordinates:
-      * cell_mask(f): (filter_n_q[f], n_cols), indexed by filter query rows
-        and slice columns (including union-compacted batches).
-      * row_live(m) / tile_live(m, w): indexed by member query rows,
-        mapped through spec_qrows[m] exactly as during score masking.
-
-    None liveness means no filter restriction for that slice. Dead rows/tiles
-    are exact (all cells masked), never approximate. Liveness methods return
-    fresh contiguous tensors. For two-pass, use tile_info["width"].
-
-    Masks are released after all members using the filter call select() or
-    release(). Requesting liveness for multiple members up front retains
-    their masks until release, increasing peak memory. Request liveness
-    before select(); requests after final release rebuild the mask.
+    A filter's mask is released after the last member using it calls select().
     """
 
 
     __slots__ = ("_specs", "_rows", "_true_rows", "n_cols", "_device",
-                 "_build_mask", "_uniform_idx", "_qsel", "_qrows",
-                 "_member_height", "_per_query", "_masks", "_local_idx",
-                 "_users", "builds")
+                 "_build_mask", "_uniform_idx", "_per_query", "_masks",
+                 "_local_idx", "_users", "builds")
 
     def __init__(self, specs, member_idxs, rows, true_rows, n_cols: int, device,
-                 *, build_mask, uniform_idx, spec_qsel, spec_qrows,
-                 member_height, per_query):
+                 *, build_mask, uniform_idx, per_query):
         self._specs = specs
         self._rows = rows
         self._true_rows = true_rows
         self.n_cols = int(n_cols)
         self._device = device
         self._build_mask = build_mask      # (f, rows, true_rows) -> tensor | None
-        self._uniform_idx = uniform_idx    # (f, true_rows) -> int64 tensor
-        self._qsel = spec_qsel
-        self._qrows = spec_qrows
-        self._member_height = member_height
+        self._uniform_idx = uniform_idx    # (f, true_rows) -> int64 tensor, None = all
         self._per_query = per_query        # f -> bool
         self._masks: dict = {}
         self._local_idx: dict = {}
@@ -5779,8 +7713,9 @@ class _SliceFilters:
     # -- masks ---------------------------------------------------------------
 
     def cell_mask(self, f):
-        """`(filter_n_q[f], n_cols)` bool mask for per-query filter `f`, or
-        `None` when no query has an allowed cell in this slice."""
+        """`(filter_n_q[f], n_cols)` mask for per-query filter `f`, or `None`
+        when it is known without a device read that no query has an allowed
+        cell in this slice."""
         got = self._masks.get(f, _UNCACHED)
         if got is _UNCACHED:
             got = self._build_mask(f, self._rows, self._true_rows)
@@ -5788,16 +7723,9 @@ class _SliceFilters:
             self._masks[f] = got
         return got
 
-    def _member_mask(self, m):
-        """Member `m`'s mask in its own rows, or `None` (no allowed cell)."""
-        cm = self.cell_mask(self._specs[m].filter)
-        if cm is not None and self._qsel[m] is not None:
-            cm = cm[self._qrows[m]]
-        return cm
-
     def _uniform_local(self, f):
-        idx = self._local_idx.get(f)
-        if idx is None:
+        idx = self._local_idx.get(f, _UNCACHED)
+        if idx is _UNCACHED:
             idx = self._uniform_idx(f, self._true_rows)
             self._local_idx[f] = idx
         return idx
@@ -5818,81 +7746,19 @@ class _SliceFilters:
                 return None, None, None
             return self._rows, None, cm
         local_idx = self._uniform_local(f)
-        if local_idx.numel() == 0:
+        # Every column passes (`None`, or an index of every column): select
+        # nothing, so the member reads the slice's scores as they are, exactly
+        # like an unfiltered member, rather than gathering a full copy.
+        if local_idx is not None and local_idx.numel() == 0:
             return None, None, None
+        if local_idx is None or local_idx.numel() == self.n_cols:
+            return self._rows, None, None
         return self._rows[local_idx], local_idx, None
-
-    def release(self, m) -> None:
-        """Member `m` will not call `select` this slice (it was skipped, e.g.
-        because it is filter-dead): count it as done so its filter's mask is
-        released after the remaining members, not held to the slice's end."""
-        f = self._specs[m].filter
-        if not _is_unfiltered(f) and self._per_query(f):
-            self._done(f)
 
     def _done(self, f) -> None:
         self._users[f] -= 1
         if self._users[f] <= 0:
             self._masks.pop(f, None)
-
-    # -- liveness ------------------------------------------------------------
-
-    def row_live(self, m):
-        """`(member_height[m],)` bool: does member `m`'s query have at least
-        one allowed cell in this slice? `None` = every row is live."""
-        import torch
-
-        f = self._specs[m].filter
-        if _is_unfiltered(f):
-            return None
-        h = self._member_height(m)
-        if self._per_query(f):
-            cm = self._member_mask(m)
-            if cm is None:
-                return torch.zeros(h, dtype=torch.bool, device=self._device)
-            return cm.any(dim=1)
-        if self._uniform_local(f).numel() == 0:
-            return torch.zeros(h, dtype=torch.bool, device=self._device)
-        return None
-
-    def tile_live(self, m, width: int):
-        """`(n_tiles, member_height[m])` bool, `n_tiles = ceil(n_cols / width)`:
-        does member `m`'s query have an allowed cell in column tile `t`
-        (columns `[t*width, (t+1)*width)`, the last tile partial)? Same layout
-        as `_twopass_prepare`'s `tile_live[:, rng]`. `None` = all live."""
-        import torch
-
-        width = int(width)
-        if width <= 0:
-            raise ValueError(f"tile width must be positive, got {width}")
-        f = self._specs[m].filter
-        if _is_unfiltered(f):
-            return None
-        h = self._member_height(m)
-        n_tiles = -(-self.n_cols // width)
-        if self._per_query(f):
-            cm = self._member_mask(m)
-            if cm is None:
-                return torch.zeros((n_tiles, h), dtype=torch.bool, device=self._device)
-            return _tile_any(cm, width, n_tiles).T.contiguous()
-        local = self._uniform_local(f)
-        cols = torch.zeros(self.n_cols, dtype=torch.bool, device=self._device)
-        cols[local] = True
-        return (_tile_any(cols[None, :], width, n_tiles)[0][:, None]
-                .expand(n_tiles, h).contiguous())
-
-
-def _tile_any(mask, width: int, n_tiles: int):
-    """`(r, n_cols)` bool -> `(r, n_tiles)`: any True per column tile, the last
-    tile zero-padded (padding is False, so it never makes a tile live)."""
-    import torch
-
-    r, n_cols = mask.shape
-    pad = n_tiles * width - n_cols
-    if pad:
-        mask = torch.cat(
-            (mask, torch.zeros((r, pad), dtype=torch.bool, device=mask.device)), dim=1)
-    return mask.reshape(r, n_tiles, width).any(dim=2)
 
 
 def _process_shared_batch(
@@ -5908,13 +7774,15 @@ def _process_shared_batch(
     encoded_row_ids: np.ndarray | None = None,
     ordinal_base: int = 0,
     ordinal_row_ids: np.ndarray | None = None,
-    multivector_token_budget: int | None = None,
+    multivector_budget_elements: int | None = None,
     multivector_double_buffer: bool = False,
     two_pass: bool = True,
     mv_prune=None,
     spec_thr_ext: list | None = None,
-) -> float:
-    """Process one shared corpus batch for all searches of a vector type.
+    group_config: "_GroupConfig | None" = None,
+    defer: bool = False,
+):
+    """Process one shared corpus batch for all searches of a batch group (`_batch_group_keys`).
 
     `orig_rows` is None for an unfiltered baseline batch; otherwise it maps a
     batch compacted to the union of all filtered searches back to true file rows.
@@ -5931,14 +7799,69 @@ def _process_shared_batch(
     longer consulted here (kept in the signature for the callers).
 
     `encoded_row_ids` carries pre-encoded row ids for coalesced multi-file batches.
-    See `_process_batch_group` for the shared scoring loop.
+    See `_process_batch_group` for the shared scoring loop, and for `defer`.
     """
     import torch
 
+   # Per-query mask paths (`NOVA_BF_PQ_MASK`):
+    #   nosync - boolean masks, inverted once per filter.
+    #   packed - packed bits read directly by the top-K kernel.
+    # Both avoid GPU-to-host synchronization to detect empty masks, while
+    # retaining skips that can be determined on the host.
+    #
+    # Processing fully excluded slices is safe because their -inf scores
+    # cannot displace valid results. This may trigger earlier threshold
+    # updates and change pruning behavior, but not the final results.
+    # Fully excluded members are omitted from the two-pass probe to avoid
+    # changing rescoring decisions. Diagnostic counters still include them.
+    pq = pq_mask.mode(device)
+    cur = [pq]      # this slice's path, set in `slice_filters`
+
     def build_mask(f, rows, true_rows):
         """This slice's `(filter_n_q[f], n_cols)` mask for per-query filter `f`,
-        or `None` when no query has an allowed cell here."""
-        # legacy routing (switch off) keeps no entry for GPU-eligible filters
+        or `None` when a host-side check shows no allowed cell here."""
+        if cur[0] == "packed":
+            return _build_mask_bits(f, rows, true_rows)
+        got = _build_mask_bool(f, rows, true_rows)
+        # Every builder returns a fresh tensor (or a view of one), so it is
+        # inverted in place.
+        return None if got is None else _Excluded(got.logical_not_())
+
+    def _build_mask_bits(f, rows, true_rows):
+        pm = keeps.get(f)
+        if isinstance(pm, FilterPlan):
+            if pm.n_queries != filter_n_q[f]:
+                raise RuntimeError(
+                    f"per-query filter mask is {pm.n_queries} queries "
+                    f"tall, expected {filter_n_q[f]}"
+                )
+            return _plan_bits_device(pm, rows, true_rows, leaf_gpu,
+                                     query_gpu_by_filter.get(f, {}), device)
+        if filter_is_gpu_eligible[f]:
+            return _gpu_evaluate_bits(f, leaf_gpu, rows, query_gpu_by_filter[f],
+                                      filter_n_q[f])
+        pm = keeps[f]
+        if pm.n_queries != filter_n_q[f]:
+            raise RuntimeError(
+                f"per-query filter mask is {pm.n_queries} queries "
+                f"tall, expected {filter_n_q[f]}"
+            )
+        if isinstance(true_rows, slice):
+            r0, r1 = true_rows.start, true_rows.stop
+            if not _packed_slice_any(pm.packed, r0, r1 - r0):
+                return None
+            sub = np.ascontiguousarray(pm.packed[:, r0 >> 3 : (r1 + 7) >> 3])
+            p = torch.from_numpy(sub).to(device, non_blocking=True)
+            return pq_mask.CellBits(pq_mask.shift_to_zero(p, r0 & 7, r1 - r0), r1 - r0)
+        bits = _gather_row_bits(pm, true_rows)
+        if bits is None:
+            return None
+        packed = np.packbits(bits != 0, axis=1)
+        return pq_mask.CellBits(
+            torch.from_numpy(packed).to(device, non_blocking=True), len(true_rows))
+
+    def _build_mask_bool(f, rows, true_rows):
+        # NOVA_BF_NO_GPU_COMBO routing keeps no entry for GPU-eligible filters
         pm = keeps.get(f)
         if isinstance(pm, FilterPlan):
             if pm.n_queries != filter_n_q[f]:
@@ -5949,13 +7872,12 @@ def _process_shared_batch(
             return _plan_mask_device(pm, rows, true_rows, leaf_gpu,
                                      query_gpu_by_filter.get(f, {}), device)
         if filter_is_gpu_eligible[f]:
-            cell_mask = _gpu_evaluate(
+            return _gpu_evaluate(
                 f, leaf_gpu, rows,
                 # this filter's own query rows, so the mask is filter_n_q[f]
                 # tall (see `_narrow_gpu_leaf_state`)
                 query_gpu_by_filter[f], device,
             )
-            return cell_mask if cell_mask.any() else None
         # CPU per-query mask. Preserve row packing for contiguous slices; compacted
         # batches gather the selected row bits before transfer.
         pm = keeps[f]
@@ -5971,25 +7893,36 @@ def _process_shared_batch(
                 return None
             sub = pm.packed[:, r0 >> 3 : (r1 + 7) >> 3]
             return _unpack_row_axis_device(sub, r1 - r0, device, bit_offset=r0 & 7)
-        sel = (np.uint8(1) << (7 - (true_rows & 7)).astype(np.uint8))
-        bits = pm.packed[:, true_rows >> 3] & sel
-        if not bits.any():
+        bits = _gather_row_bits(pm, true_rows)
+        if bits is None:
             return None
         return torch.from_numpy(np.ascontiguousarray(bits)).to(device, non_blocking=True) != 0
 
+    def _gather_row_bits(pm, true_rows):
+        """A host-side per-query mask's bits at scattered rows `true_rows`,
+        one uint8 per cell (nonzero = allowed), or None when no cell is
+        allowed."""
+        sel = (np.uint8(1) << (7 - (true_rows & 7)).astype(np.uint8))
+        bits = pm.packed[:, true_rows >> 3] & sel
+        return bits if bits.any() else None
+
     def uniform_idx(f, true_rows):
-        local_np = np.nonzero(keeps[f][true_rows])[0]
+        keep = keeps[f][true_rows]
+        if keep.size and keep.all():
+            # Every column passes (always so for a batch already compacted to
+            # this filter): `None` tells `select` there is nothing to gather.
+            return None
+        local_np = np.nonzero(keep)[0]
         return torch.from_numpy(local_np).to(device, non_blocking=True)
 
     def per_query(f) -> bool:
         return bool(filter_is_gpu_eligible[f] or filter_is_per_query[f])
 
     def slice_filters(rows, true_rows, n_cols):
+        cur[0] = pq_mask.effective(pq)
         return _SliceFilters(
             specs, member_idxs, rows, true_rows, n_cols, device,
             build_mask=build_mask, uniform_idx=uniform_idx,
-            spec_qsel=spec_qsel, spec_qrows=spec_qrows,
-            member_height=lambda m: int(spec_thr[m].shape[0]),
             per_query=per_query,
         )
 
@@ -6000,13 +7933,300 @@ def _process_shared_batch(
         slice_filters=slice_filters,
         encoded_row_ids=encoded_row_ids,
         ordinal_base=ordinal_base, ordinal_row_ids=ordinal_row_ids,
-        multivector_token_budget=multivector_token_budget,
+        multivector_budget_elements=multivector_budget_elements,
         multivector_double_buffer=multivector_double_buffer,
         two_pass=two_pass, mv_prune=mv_prune,
         spec_qsel=spec_qsel, spec_qrows=spec_qrows,
         spec_cos_scale=spec_cos_scale,
         spec_thr_ext=spec_thr_ext,
+        pq_mode=pq,
+        group_config=group_config,
+        defer=defer,
     )
+
+
+# ---------------------------------------------------------------------------
+# File-level dead-query skip (see `nova_bf.file_skip`)
+# ---------------------------------------------------------------------------
+
+def _selector_rows(sel, n: int) -> np.ndarray:
+    """The row positions a query selector (`spec_qsel` / `spec_qrows`: None,
+    a slice or an index tensor) picks, as host int64, for an `n`-row member."""
+    if sel is None:
+        return np.arange(n, dtype=np.int64)
+    if isinstance(sel, slice):
+        start = 0 if sel.start is None else int(sel.start)
+        return np.arange(start, start + n, dtype=np.int64)
+    return sel.detach().cpu().numpy().astype(np.int64, copy=False)
+
+
+def _file_live(f, pm, leaf_arrays: dict, states: dict, vocab_sizes: dict, n_fq: int,
+               gpu_eligible: bool, summaries: dict) -> np.ndarray | None:
+    """Superset of filter `f`'s queries (in its mask rows) with a passing row
+    in this file, or None when no condition narrows it. `pm` is the file's
+    `keeps[f]`; `summaries` caches per-condition summaries across filters."""
+    if isinstance(pm, FilterPlan):
+        if pm.n_queries != n_fq:
+            return None
+        must = pm.struct_must
+        # The should group narrows only when it is made of per-query
+        # structured conditions alone; text or static members make it "maybe".
+        should = (pm.struct_should
+                  if pm.should_applies and pm.should_text is None and pm.static_or is None
+                  else None)
+    elif gpu_eligible:
+        must, should = f.must, (f.should or None)
+    else:
+        return None
+    for c in (*must, *(should or ())):
+        if c not in summaries and c in leaf_arrays:
+            st = states.get(c)
+            size = vocab_sizes.get(c) if st is None or st.vocab_size is None else st.vocab_size
+            if c.match_from_query is not None and size is None:
+                continue                    # vocabulary unknown: "maybe"
+            summaries[c] = file_skip.summarize(c, leaf_arrays[c], size)
+    return file_skip.filter_live(must, should, summaries, states, n_fq)
+
+
+class _Compaction:
+    """One vector-type group's state gathered down to its live queries: the
+    lists passed to `_process_shared_batch` in place of the run's own, and
+    the per-member state rows to write back."""
+
+    __slots__ = ("members", "Q", "q_norms", "spec_Q", "spec_q_norms", "top_key",
+                 "top_enc", "thr", "thr_ext", "cos_scale", "qsel", "qrows", "keeps",
+                 "query_gpu_by_filter", "filter_n_q", "live_idx", "height", "config")
+
+    def scatter(self, spec_top_key, spec_top_enc, spec_thr) -> None:
+        """Write the compacted members' state back into the run's state, at
+        the rows they were gathered from. Other rows are untouched."""
+        for m, li in self.live_idx.items():
+            spec_top_key[m].index_copy_(0, li, self.top_key[m])
+            spec_top_enc[m].index_copy_(0, li, self.top_enc[m])
+            spec_thr[m].index_copy_(0, li, self.thr[m])
+
+    def release(self) -> None:
+        """Drop the per-file query caches built for the compacted matrix."""
+        twopass.forget_query(self.Q)
+        for qn in self.q_norms:
+            _ROW_SCALE.pop(id(qn), None)
+
+
+_ALL_DEAD = "all_dead"
+
+
+def _plan_copy(pm: FilterPlan, n_queries: int) -> FilterPlan:
+    """`pm` with a different query height; every other field is shared."""
+    out = object.__new__(FilterPlan)
+    for name in FilterPlan.__slots__:
+        setattr(out, name, getattr(pm, name))
+    out._n_queries = int(n_queries)
+    return out
+
+
+class _GroupConfig:
+    """The execution configuration of a full (uncompacted) dense group,
+    imposed on its compacted call: whether the metrics share one Gram, which
+    score groups run in two passes, and why two-pass is off when the shared
+    Gram refused it."""
+
+    __slots__ = ("share_gram", "tp_keys", "gram_refusal")
+
+    def __init__(self, share_gram: bool, tp_keys: frozenset, gram_refusal: str | None):
+        self.share_gram = share_gram
+        self.tp_keys = tp_keys
+        self.gram_refusal = gram_refusal
+
+    def mark_hints(self, tp_groups: dict, spec_qsel: list) -> None:
+        """Give the compacted two-pass groups their own live-fraction hint
+        entries, taken over the rows their members select."""
+        for g in tp_groups.values():
+            cover = np.zeros(int(g["Q"].shape[0]), dtype=bool)
+            for m in g["members"]:
+                q = spec_qsel[m]
+                cover[slice(None) if q is None else q] = True
+            g["hint_key"] = (*g["key"], "file_skip")
+            g["hint_rows"] = int(cover.sum())
+
+
+def _full_group_config(member_idxs, specs, spec_Q, spec_q_norms, spec_qsel,
+                       spec_cos_scale, device, two_pass: bool) -> _GroupConfig:
+    """What `_process_batch_group` decides for the full group: the shared-Gram
+    flag and the two-pass score groups left after the shared-Gram refusal."""
+    groups = _score_groups(member_idxs, specs, spec_cos_scale)
+    prune = not os.environ.get("NOVA_BF_NO_PRUNE")
+    tp = _twopass_group_plan(groups, specs, spec_Q, spec_q_norms, spec_qsel, device,
+                             prune, two_pass=two_pass)
+    share_gram = len({specs[m].metric for m in member_idxs}) > 1
+    refusal = _share_gram_refusal(share_gram, tp, groups)
+    return _GroupConfig(share_gram, frozenset(() if refusal is not None else tp),
+                        refusal)
+
+
+def _compact_group(member_idxs, specs, file_live: dict, qsel_np: list, qrows_np: list,
+                   spec_Q, spec_q_norms, spec_top_key, spec_top_enc, spec_thr,
+                   spec_thr_ext, spec_cos_scale, spec_qsel, spec_qrows, keeps,
+                   query_gpu_by_filter, filter_n_q, filter_is_gpu_eligible, device,
+                   cut: float, two_pass: bool = True):
+    """Determine whether to skip or compact a dense query group for this file.
+
+    Returns None to score the group unchanged, `_ALL_DEAD` if no queries
+    can match, or a `_Compaction` containing the live query rows.
+
+    Compaction retains the union of live rows, pads to a bucketed height,
+    and excludes members with no live queries. Padding rows are never
+    selected by any member.
+
+    Preserves the group's shared-Gram and two-pass settings. Compaction
+    is skipped for Euclidean scoring or when it would prevent an existing
+    two-pass group from using two-pass scoring.
+    """
+    import torch
+
+    live: dict[int, np.ndarray | None] = {}
+    total = n_live_pairs = 0
+    for m in member_idxs:
+        h = int(spec_thr[m].shape[0])
+        lv = file_live.get(specs[m].filter)
+        lm = None if lv is None else lv[qrows_np[m]]
+        live[m] = lm
+        total += h
+        n_live_pairs += h if lm is None else int(lm.sum())
+    file_skip.note_pairs(total, n_live_pairs)
+    if n_live_pairs == total:
+        file_skip.note_group("all_live")
+        return None
+    if n_live_pairs == 0:
+        file_skip.note_group("all_dead", skipped=total)
+        return _ALL_DEAD
+    if any(specs[m].metric == "euclidean" for m in member_idxs):
+        file_skip.note_group("euclidean")
+        return None
+
+    Q = spec_Q[member_idxs[0]]
+    n_full = int(Q.shape[0])
+    rows = {m: (qsel_np[m] if lm is None else qsel_np[m][lm]) for m, lm in live.items()}
+    U = np.unique(np.concatenate([r for r in rows.values()]))
+    height = file_skip.bucket_for(len(U), n_full, cut)
+    if height is None:
+        file_skip.note_group("above_cutoff")
+        return None
+
+    cp = _Compaction()
+    pad = np.concatenate([U, np.full(height - len(U), U[0], dtype=np.int64)])
+    pad_t = torch.from_numpy(pad).to(device)
+    cp.Q = Q.index_select(0, pad_t)
+    cp.height = height
+    # One compacted copy per distinct norm tensor, so members that shared one
+    # still share one (two-pass groups require it).
+    qn_map: dict[int, object] = {}
+    for m in member_idxs:
+        qn = spec_q_norms[m]
+        if qn is not None and id(qn) not in qn_map:
+            qn_map[id(qn)] = qn.index_select(0, pad_t)
+    cp.q_norms = list(qn_map.values())
+
+    cp.spec_Q = list(spec_Q)
+    cp.spec_q_norms = list(spec_q_norms)
+    cp.qsel = list(spec_qsel)
+    cp.members = [m for m in member_idxs if live[m] is None or live[m].any()]
+    for m in cp.members:
+        cp.spec_Q[m] = cp.Q
+        qn = spec_q_norms[m]
+        cp.spec_q_norms[m] = None if qn is None else qn_map[id(qn)]
+        # Always a selector (never None): the scoring loop maps a member's
+        # filter rows only when it has one.
+        cp.qsel[m] = _row_selector(np.searchsorted(U, rows[m]).astype(np.int64), device)
+
+    # The full group's configuration, and whether the compacted call can keep
+    # its two-pass groups. Two-pass eligibility is taken from the full group
+    # only: a compacted call may never gain it.
+    cp.config = _full_group_config(member_idxs, specs, spec_Q, spec_q_norms, spec_qsel,
+                                   spec_cos_scale, device, two_pass)
+    if cp.config.tp_keys:
+        groups = _score_groups(cp.members, specs, spec_cos_scale)
+        prune = not os.environ.get("NOVA_BF_NO_PRUNE")
+        tp = _twopass_group_plan(groups, specs, cp.spec_Q, cp.spec_q_norms, cp.qsel,
+                                 device, prune, two_pass=two_pass)
+        if not (cp.config.tp_keys & set(groups)) <= set(tp):
+            for qn in cp.q_norms:
+                _ROW_SCALE.pop(id(qn), None)
+            file_skip.note_group("two_pass_kept")
+            return None
+
+    cp.top_key, cp.top_enc, cp.thr = list(spec_top_key), list(spec_top_enc), list(spec_thr)
+    cp.thr_ext = list(spec_thr_ext) if spec_thr_ext is not None else None
+    cp.cos_scale, cp.qrows = list(spec_cos_scale), list(spec_qrows)
+    cp.keeps = dict(keeps)
+    cp.query_gpu_by_filter = dict(query_gpu_by_filter)
+    cp.filter_n_q = dict(filter_n_q)
+    cp.live_idx = {}
+
+    for m in cp.members:
+        lm = live[m]
+        # A member without a verdict and without mask rows would keep an
+        # unmapped mask under its new selector. It cannot get here: such a
+        # member reads every query row (its selector is None too), so the
+        # union above is the full height and `bucket_for` declined.
+        assert lm is not None or spec_qrows[m] is not None, (
+            f"search {specs[m].name!r}: compacted without a verdict or mask rows")
+        h = int(spec_thr[m].shape[0])
+        li_np = np.arange(h, dtype=np.int64) if lm is None else np.nonzero(lm)[0]
+        li = torch.from_numpy(li_np).to(device)
+        cp.live_idx[m] = li
+        cp.top_key[m] = spec_top_key[m].index_select(0, li)
+        cp.top_enc[m] = spec_top_enc[m].index_select(0, li)
+        cp.thr[m] = spec_thr[m].index_select(0, li)
+        if cp.thr_ext is not None and spec_thr_ext[m] is not None:
+            cp.thr_ext[m] = spec_thr_ext[m].index_select(0, li)
+        if spec_cos_scale[m] is not None:
+            cp.cos_scale[m] = spec_cos_scale[m].index_select(0, li).contiguous()
+
+    # Filter masks: narrowed to the live rows where the mask is built from
+    # per-query state alone; a plan with a text part keeps its full height and
+    # its members gather their live rows from it.
+    for f in dict.fromkeys(specs[m].filter for m in cp.members):
+        if f is None or not (filter_is_gpu_eligible.get(f) or isinstance(keeps.get(f), FilterPlan)):
+            continue
+        mems = [m for m in cp.members if specs[m].filter == f]
+        pm = keeps.get(f)
+        frows = {m: (qrows_np[m] if live[m] is None else qrows_np[m][live[m]]) for m in mems}
+        narrow = (f in query_gpu_by_filter
+                  and (not isinstance(pm, FilterPlan)
+                       or (pm.text is None and pm.should_text is None)))
+        if narrow:
+            L = np.unique(np.concatenate(list(frows.values())))
+            L_t = torch.from_numpy(L).to(device)
+            # Only the filter's own conditions: a full-height filter's dict
+            # is the run-wide one, holding every filter's conditions.
+            states = query_gpu_by_filter[f]
+            cp.query_gpu_by_filter[f] = {
+                c: _narrow_gpu_leaf_state(states[c], L_t)
+                for c in dict.fromkeys(f.all_conditions()) if c in states}
+            cp.filter_n_q[f] = int(len(L))
+            if isinstance(pm, FilterPlan):
+                cp.keeps[f] = _plan_copy(pm, len(L))
+            for m in mems:
+                pos = np.searchsorted(L, frows[m]).astype(np.int64)
+                cp.qrows[m] = _mask_rows_selector(pos, device)
+        else:
+            for m in mems:
+                cp.qrows[m] = _mask_rows_selector(frows[m], device)
+    # A uniform or unfiltered member has no mask rows to map.
+    file_skip.note_group("compacted", height, skipped=total - n_live_pairs,
+                         padded=height - len(U))
+    return cp
+
+
+def _mask_rows_selector(pos: np.ndarray, device):
+    """Mask-row selector for a compacted member: a slice when it is the
+    prefix `[0, n)` (a view that starts at row 0), else an index tensor (a
+    gathered copy, which also starts at row 0)."""
+    import torch
+
+    if len(pos) and int(pos[0]) == 0 and bool(np.all(np.diff(pos) == 1)):
+        return slice(0, len(pos))
+    return torch.from_numpy(np.ascontiguousarray(pos, dtype=np.int64)).to(device)
 
 
 def _load_query_columns(
@@ -6075,7 +8295,8 @@ def _union_rows_by_key(keys: list, spec_rows: list, n_q: int) -> dict:
     SHARE have to be?":
 
       * keyed by `vector_type`  -> the shared query/score matrix's height
-        (see `_resolve_spec_rows`)
+        (see `_resolve_spec_rows`); keyed by batch group
+        (`_batch_group_keys`) -> each group's own matrix height
       * keyed by `SearchSpec.filter` -> the shared per-query filter mask's
         height (see `run_compute`'s `filter_rows`)
 
@@ -6125,11 +8346,177 @@ def _row_selector(idx: np.ndarray | None, device: str):
     """
     if idx is None:
         return None
-    if len(idx) and idx[-1] - idx[0] == len(idx) - 1:
+    # Unit-step ascending, checked element-wise: with `_vt_row_layout` an index
+    # array need not be sorted, and `[0, 2, 1, 3]` passes the endpoint test.
+    if len(idx) and bool(np.all(np.diff(idx) == 1)):
         return slice(int(idx[0]), int(idx[-1]) + 1)
     import torch
 
-    return torch.from_numpy(np.ascontiguousarray(idx)).to(device)
+    return torch.from_numpy(np.ascontiguousarray(idx, dtype=np.int64)).to(device)
+
+
+def _positions_in(rows: np.ndarray, order: np.ndarray | None, n_q: int) -> np.ndarray:
+    """Find each row's position in order, or use its original position
+    if order is None. Raise an error if any row is missing."""
+    rows = np.asarray(rows, dtype=np.int64)
+    if order is None:
+        return rows
+    inv = np.full(n_q, -1, dtype=np.int64)
+    inv[order] = np.arange(len(order), dtype=np.int64)
+    pos = inv[rows]
+    if len(pos) and int(pos.min()) < 0:
+        raise RuntimeError("query row layout: a search's row is missing from "
+                           "the matrix it indexes")
+    return pos
+
+
+def _contiguous_order(sets: list[np.ndarray], universe: np.ndarray):
+    """Find a deterministic row order that keeps every subset contiguous,
+    or return (None, reason).
+
+    Supports disjoint and nested subsets, including whole-file searches.
+    Uses a depth-first ordering that preserves file order when possible.
+
+    Overlapping subsets that are not nested are unsupported, even if a
+    valid ordering exists. In that case, the caller keeps file order.
+    """
+    # Distinct sets, largest first (ties: smallest first row, then content).
+    uniq: dict[bytes, np.ndarray] = {}
+    for s in sets:
+        uniq.setdefault(np.asarray(s, dtype=np.int64).tobytes(),
+                        np.asarray(s, dtype=np.int64))
+    uniq.setdefault(universe.astype(np.int64).tobytes(), universe.astype(np.int64))
+    nodes = sorted(uniq.values(),
+                   key=lambda a: (-len(a), int(a[0]) if len(a) else -1, a.tobytes()))
+    for i in range(len(nodes)):
+        for j in range(i + 1, len(nodes)):
+            a, b = nodes[i], nodes[j]
+            n_in = len(np.intersect1d(a, b, assume_unique=True))
+            if n_in not in (0, len(b)):
+                return None, (
+                    f"two searches' row subsets properly overlap ({n_in} shared "
+                    f"of {len(a)} and {len(b)} rows): not laminar")
+    # Parent = the smallest earlier (hence not smaller) node containing it.
+    children: list[list[int]] = [[] for _ in nodes]
+    for j in range(1, len(nodes)):
+        parent = 0
+        for i in range(j - 1, -1, -1):
+            if len(np.intersect1d(nodes[i], nodes[j], assume_unique=True)) == len(nodes[j]):
+                parent = i
+                break
+        children[parent].append(j)
+
+    out: list[np.ndarray] = []
+
+    def walk(i: int) -> None:
+        kids = children[i]
+        covered = (np.concatenate([nodes[k] for k in kids]) if kids
+                   else np.zeros(0, dtype=np.int64))
+        leftover = np.setdiff1d(nodes[i], covered, assume_unique=True)
+        # Children by first row; each is placed before the first leftover row
+        # greater than its own first row (children are disjoint from leftover).
+        kids = sorted((k for k in kids if len(nodes[k])), key=lambda k: int(nodes[k][0]))
+        at = 0
+        for k in kids:
+            cut = int(np.searchsorted(leftover, nodes[k][0]))
+            if cut > at:
+                out.append(leftover[at:cut])
+                at = cut
+            walk(k)
+        if at < len(leftover):
+            out.append(leftover[at:])
+
+    walk(0)
+    order = np.concatenate(out) if out else np.zeros(0, dtype=np.int64)
+    # Post-conditions, cheap next to the query matrix: a permutation of the
+    # universe in which every set is one block.
+    if not np.array_equal(np.sort(order), universe):
+        raise RuntimeError("query row layout: order is not a permutation of the rows")
+    inv = np.full(int(universe[-1]) + 1 if len(universe) else 0, -1, dtype=np.int64)
+    inv[order] = np.arange(len(order), dtype=np.int64)
+    for s in sets:
+        p = np.sort(inv[np.asarray(s, dtype=np.int64)])
+        if len(p) and int(p[-1]) - int(p[0]) != len(p) - 1:
+            raise RuntimeError("query row layout: a set is not contiguous")
+    return order, None
+
+
+def _vt_row_layout(vt_specs: list[int], spec_rows: list, vt_union, n_q: int):
+    """Choose the query row order for one vector type.
+
+    Return (order, status, reason). order is the reordered file rows,
+    or None to keep the current layout.
+
+    status is "file_order" if searches are already contiguous,
+    "reordered" if rows were rearranged, or "fallback" if no valid
+    order was found. Non-contiguous searches then use gathers
+    and cannot use two-pass scoring.
+    """
+    universe = (np.arange(n_q, dtype=np.int64) if vt_union is None
+                else np.asarray(vt_union, dtype=np.int64))
+    sets = [universe if spec_rows[m] is None else np.asarray(spec_rows[m], dtype=np.int64)
+            for m in vt_specs]
+    pos = np.full(n_q, -1, dtype=np.int64)
+    pos[universe] = np.arange(len(universe), dtype=np.int64)
+    if all(len(s) == 0 or bool(np.all(np.diff(pos[s]) == 1)) for s in sets):
+        return None, "file_order", None
+    if os.environ.get("NOVA_BF_NO_ROW_REORDER"):
+        return None, "fallback", "NOVA_BF_NO_ROW_REORDER is set"
+    order, why = _contiguous_order(sets, universe)
+    if order is None:
+        return None, "fallback", why
+    return order, "reordered", None
+
+
+# Check widths 1–64 and two larger slices using the actual query shape.
+# CPU GEMM results can depend on row order at certain widths, so the
+# self-check catches cases where reordering would change scores.
+_REORDER_CHECK_WIDTHS = tuple(range(1, 65)) + (128, 512)
+
+
+def _reorder_bit_check(Q_file, Q_perm, order, vt_union) -> str | None:
+    """Check whether reordering query rows preserves identical score and norm
+    bits on this device. Return None if it does, or a reason if not.
+
+    Uses fixed-seed synthetic corpus data, so this is a sampled check,
+    not a proof."""
+    import torch
+
+    src = (np.asarray(order, dtype=np.int64) if vt_union is None
+           else np.searchsorted(np.asarray(vt_union), order).astype(np.int64))
+    src_t = torch.from_numpy(src).to(Q_file.device)
+    if not torch.equal(Q_file.index_select(0, src_t), Q_perm):
+        return "reorder self-check: permuted matrix is not a row permutation"
+    if not torch.equal(Q_file.norm(dim=1).index_select(0, src_t),
+                       Q_perm.norm(dim=1)):
+        return "reorder self-check: query norms depend on row position on this device"
+    g = torch.Generator(device="cpu").manual_seed(0x5EED)
+    d = int(Q_file.shape[1])
+    for w in _REORDER_CHECK_WIDTHS:
+        C = torch.randn((w, d), generator=g, dtype=torch.float32).to(Q_file.device)
+        same = torch.equal((Q_file @ C.T).index_select(0, src_t), Q_perm @ C.T)
+        del C
+        if not same:
+            return (f"reorder self-check: GEMM bits depend on row position on "
+                    f"this device (d={d}, width={w})")
+    return None
+
+
+def _permuted_query_matrix(Q_np: np.ndarray, order: np.ndarray, vt_union, device):
+    """Move Q_np to the device as FP32, with rows arranged in order.
+    Copy in chunks to avoid a second full-size host matrix.
+    Sparse queries are densified before transfer."""
+    import torch
+
+    src = (np.asarray(order, dtype=np.int64) if vt_union is None
+           else np.searchsorted(np.asarray(vt_union), order).astype(np.int64))
+    n, d = len(src), (Q_np.shape[1] if Q_np.ndim == 2 else 0)
+    out = torch.empty((n, d), dtype=torch.float32, device=device)
+    step = max(1, (64 << 20) // max(1, d * 4))
+    for i in range(0, n, step):
+        out[i:i + step] = torch.from_numpy(
+            np.ascontiguousarray(Q_np[src[i:i + step]], dtype=np.float32))
+    return out
 
 
 def _validate_query_filter_cols(
@@ -6176,6 +8563,34 @@ def _validate_query_filter_cols(
         )
 
 
+def _validate_corpus_filter_fields(specs, corpus_files, cstore: Store) -> None:
+    """Fail before the scan if the FIRST corpus file lacks a filtered field or
+    holds one as a list column (see `filters.check_corpus_filter_columns`).
+    Later files get the same check in the reader, against the table it has
+    already decoded, so this footer read is the only extra IO."""
+    users = filters_mod.filter_field_users(
+        [(s.name, s.filter) for s in specs if s.filter is not None])
+    if not users or not corpus_files:
+        return
+    f = corpus_files[0]
+    filters_mod.check_corpus_filter_columns(users, cstore.read_schema(f.read_path), f.key)
+
+
+def _explain_corpus_read_error(exc: BaseException, field_users, cstore: Store, f) -> None:
+    """A corpus read failed. If the cause is a filtered field this file does
+    not have, raise the explicit error instead of pyarrow's `No match for
+    FieldRef` (chained to it); otherwise return so the caller re-raises the
+    original. Reads the footer only on this failure path."""
+    if not field_users:
+        return
+    try:
+        schema = cstore.read_schema(f.read_path)
+    except Exception:
+        return
+    if any(c not in schema.names for c in field_users):
+        filters_mod.check_corpus_filter_columns(field_users, schema, f.key)
+
+
 def _validate_match_types(specs, qstore: Store, corpus_files, cstore: Store, cfg) -> None:
     """Validate match predicate types using the first query and corpus file schemas."""
     named = [(s.name, s.filter) for s in specs if s.filter is not None]
@@ -6215,6 +8630,809 @@ def _select_device(torch) -> str:
     return want
 
 
+class _ScanReads:
+    """Coordinate file handoff between reader threads and the in-order consumer.
+
+    Window permits limit files in flight to 2 * io_workers across reading,
+    filtering, and buffering. Each permit is released when the consumer
+    takes the file, keeping the unbounded pending queue in check.
+    """
+
+    def __init__(self, mine, io_workers: int):
+        self.work: Queue = Queue()
+        for item in mine:
+            self.work.put(item)
+        self.fq: Queue = Queue(maxsize=io_workers * 2)
+        self.window = Semaphore(io_workers * 2)
+        self.pending: dict[int, tuple] = {}
+
+    def claim(self):
+        """The next `(gidx, file)` to read, holding a window permit; None when
+        no file is left (the permit is given back)."""
+        self.window.acquire()
+        try:
+            return self.work.get_nowait()
+        except Empty:
+            self.window.release()
+            return None
+
+    def _fetch_or_raise(self) -> tuple:
+        it = self.fq.get()
+        if isinstance(it, Exception):
+            # The cause's text is repeated in the message: a validation
+            # error (missing/list filter field, bad sparse row, non-finite
+            # vector) is the useful part, and a CLI may print only str().
+            raise RuntimeError(
+                "a reader thread failed while reading/decoding a corpus file, or a "
+                "build thread while filtering/compacting it: "
+                f"{type(it).__name__}: {it}"
+            ) from it
+        return it
+
+    def take(self, want_gidx: int) -> tuple:
+        """The item for file `want_gidx`, in file order (see `_next_in_order`);
+        its window permit goes back, so a reader may start another file."""
+        item = _next_in_order(want_gidx, self.pending, self._fetch_or_raise)
+        self.window.release()
+        return item
+
+
+def io_read_ahead_setting():
+    """`params.io_read_ahead` as configured for this run (True, False or
+    "auto"), overridden by NOVA_BF_IO_READ_AHEAD (1/0/auto)."""
+    from nova_bf.io import _env_bool
+
+    raw = os.environ.get("NOVA_BF_IO_READ_AHEAD", "").strip().lower()
+    if raw == "auto":
+        return "auto"
+    return _env_bool("NOVA_BF_IO_READ_AHEAD", _READ_AHEAD_CFG["setting"])
+
+
+def resolve_read_ahead(cstore, files, columns) -> dict:
+    """Whether this scan reads ahead: `{"on", "setting", "why"}`.
+
+    An explicit setting (`io_read_ahead_setting`) is taken as is. "auto" is on
+    unless the columns read besides the vectors (`columns`: the filter
+    fields, see `_scan_read_ahead`) of the scan's first file take more than
+    READ_AHEAD_AUTO_MAX_COLUMN_BYTES compressed (its footer, one read): read
+    ahead, a reader would then hold a second file's columns for no gain. The
+    first file stands for the corpus (corpus files are written alike)."""
+    setting = io_read_ahead_setting()
+    if setting != "auto":
+        return {"on": bool(setting), "setting": setting, "why": "set"}
+    if not columns or not files:
+        return {"on": True, "setting": "auto", "why": "no columns besides the vectors"}
+    try:
+        n = columns_compressed_bytes(cstore.read_metadata(files[0].read_path), columns)
+    except Exception as e:  # the read itself reports an unreadable file
+        return {"on": True, "setting": "auto", "why": f"footer unreadable ({type(e).__name__})"}
+    on = n <= READ_AHEAD_AUTO_MAX_COLUMN_BYTES
+    return {"on": on, "setting": "auto",
+            "why": f"other columns {n} B per file {'<=' if on else '>'} "
+                   f"{READ_AHEAD_AUTO_MAX_COLUMN_BYTES} B"}
+
+
+# params.io_read_ahead for the run being set up (see `_configure_rust_fetch`),
+# and what the last scan set up resolved it to (`resolve_read_ahead`).
+_READ_AHEAD_CFG = {"setting": "auto", "resolved": None}
+
+
+class _Gate:
+    """One io_worker's turn at the downloads: held from a file's claim until
+    that file's downloads are over (`FileDownloads.done`)."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._cur: FileDownloads | None = None
+
+    def take(self) -> FileDownloads:
+        while True:
+            with self._lock:
+                cur = self._cur
+                if cur is None or cur.done():
+                    self._cur = dl = FileDownloads()
+                    return dl
+            # the holder's file: its native reads raise its flags from their
+            # own threads, so this waits with the GIL released and wakes as
+            # the last download lands
+            cur.wait()
+
+
+class _ReadGates:
+    """Read-ahead: each io_worker is two reader threads sharing one gate.
+
+    A thread takes its worker's gate before it claims a file; the gate opens
+    again as soon as every download of that file has landed
+    (`FileDownloads`: the native reads raise it as their last column chunk
+    lands, before its decode; a column fetch once its bytes are in, before
+    pyarrow decodes them), so the other thread starts the next file's footer
+    and downloads while this one finishes the file (last decodes, checks,
+    date columns, the hand-off). Each worker so downloads one file at a time,
+    as without read-ahead, and is at most one file ahead; the window
+    (`_ScanReads`) and, with filters, the uncompacted cap still bound the
+    files in flight.
+
+    Without read-ahead: one thread per worker and no gate.
+    """
+
+    def __init__(self, io_workers: int, on: bool):
+        self.threads = io_workers * (2 if on else 1)
+        self._gates = [_Gate() for _ in range(io_workers)] if on else None
+
+    def take(self, i: int) -> FileDownloads | None:
+        """Block until reader thread `i` may claim and download a file; return
+        the file's `FileDownloads` (the reader must `finish()` it once the
+        file is over), or None without read-ahead."""
+        if self._gates is None:
+            return None
+        return self._gates[i // 2].take()
+
+
+@dataclass
+class _CorpusRead:
+    """The per-run settings a reader thread reads and decodes each corpus file
+    with (see `_read_corpus_file`); the sparse fields are the queries' (vocab,
+    sign and smallest positive value), unused without a sparse search."""
+    cstore: Store
+    vts_needed: list
+    dense_col: str | None
+    sparse_col: str | None
+    multivector_col: str | None
+    id_col: str | None
+    filter_cols: list
+    filter_users: dict
+    read_cols: list
+    read_col_groups: dict | None
+    read_timing: bool
+    use_native_dense: bool
+    use_native_fetch: bool
+    corpus_date_fmts: object
+    use_native_sparse: bool = False
+    use_native_multivector: bool = False
+    need_sparse_norms: bool = False
+    sparse_q_nonneg: bool = False
+    sparse_q_min_pos: float = float("inf")
+    query_vocab: object = None
+    query_vocab_lut: object = None
+    # set by the scan's setup (`_scan_read_ahead`): read-ahead as resolved,
+    # and the columns' fetch beside the dense read (params.rust_fetch_overlap,
+    # whose auto follows read-ahead)
+    read_ahead: bool = False
+    overlap_fetch: bool = False
+    # The `host_pool.DenseHostPool` native dense reads decode into, or None
+    # for a fresh array per file.
+    dense_pool: object = None
+    # The sparse host pool remapped sparse files are placed in
+    # (`nova_bf.sparse_host_pool`), or None for the file's own arrays.
+    sparse_pool: object = None
+
+
+def _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_col,
+                         filter_cols):
+    """The corpus columns a scan reads and how: `(read_cols, read_timing,
+    use_native_dense, use_native_sparse, use_native_multivector, use_native_fetch,
+    read_col_groups)`."""
+    read_cols = list(dict.fromkeys(
+        ([dense_col] if "dense" in vts_needed else [])
+        + ([sparse_col] if "sparse" in vts_needed else [])
+        + ([multivector_col] if "multivector" in vts_needed else [])
+        + ([id_col] if id_col else [])
+        + filter_cols
+    ))
+    # Optional read-phase profiling, grouped by column shape/type so timings remain 
+    # meaningful across corpora with different column names.
+    read_timing = profiling.read_timing_on()
+    # Use native dense reads when enabled and the column is needed only
+    # for dense search. Read profiling always uses PyArrow.
+    use_native_dense = (
+        "dense" in vts_needed and rust_fetch_dense_enabled() and not read_timing
+        and read_cols.count(dense_col) == 1
+        and dense_col not in ([id_col] if id_col else []) + filter_cols
+        and dense_col not in (
+            ([sparse_col] if "sparse" in vts_needed else [])
+            + ([multivector_col] if "multivector" in vts_needed else []))
+    )
+    if use_native_dense:
+        logger.info("dense corpus column %r: rust_fetch read path (params.rust_fetch_dense)", dense_col)
+    # Same rule for the native sparse read (params.rust_fetch_sparse).
+    use_native_sparse = (
+        "sparse" in vts_needed and rust_fetch_sparse_enabled() and not read_timing
+        and read_cols.count(sparse_col) == 1
+        and sparse_col not in ([id_col] if id_col else []) + filter_cols
+        and sparse_col not in (
+            ([dense_col] if "dense" in vts_needed else [])
+            + ([multivector_col] if "multivector" in vts_needed else []))
+    )
+    if use_native_sparse:
+        logger.info("sparse corpus column %r: rust_fetch read path (params.rust_fetch_sparse)",
+                    sparse_col)
+    # Same rule for the native multivector read (params.rust_fetch_multivector).
+    use_native_multivector = (
+        "multivector" in vts_needed and rust_fetch_multivector_enabled() and not read_timing
+        and read_cols.count(multivector_col) == 1
+        and multivector_col not in ([id_col] if id_col else []) + filter_cols
+        and multivector_col not in (
+            ([dense_col] if "dense" in vts_needed else [])
+            + ([sparse_col] if "sparse" in vts_needed else []))
+    )
+    if use_native_multivector:
+        logger.info("multivector corpus column %r: rust_fetch read path "
+                    "(params.rust_fetch_multivector)", multivector_col)
+    # Native DOWNLOAD (pyarrow still decodes) for the columns pyarrow reads
+    # (params.rust_fetch_columns; see Store.read_columns_fetched).
+    use_native_fetch = rust_fetch_columns_enabled() and not read_timing
+    if use_native_fetch:
+        logger.info("corpus columns read by pyarrow: rust_fetch download (params.rust_fetch_columns)")
+    read_col_groups = {
+        "dense": [dense_col] if "dense" in vts_needed else [],
+        "sparse": [sparse_col] if "sparse" in vts_needed else [],
+        "multivector": [multivector_col] if "multivector" in vts_needed else [],
+        "text": [c for c in filter_cols if c in ("text", "url")],
+        "other": [c for c in read_cols
+                  if c not in (dense_col, sparse_col, multivector_col)
+                  and c not in ("text", "url")],
+    } if read_timing else None
+    return (read_cols, read_timing, use_native_dense, use_native_sparse,
+            use_native_multivector, use_native_fetch, read_col_groups)
+
+def _read_corpus_file(rd: "_CorpusRead", gidx: int, f, downloads=None) -> list:
+    """Read and decode a corpus file for the filter-build stage (see
+    `_read_corpus_file_body`), releasing the file's pool buffer if that
+    fails: nothing has read it yet."""
+    held: dict = {}
+    try:
+        return _read_corpus_file_body(rd, gidx, f, downloads, held)
+    except BaseException:
+        if held.get("dense_buffer") is not None:
+            held.pop("dense_buffer").release()
+        if held.get("sparse_buffer") is not None:
+            held.pop("sparse_buffer").release()
+        raise
+
+
+def _read_corpus_file_body(rd: "_CorpusRead", gidx: int, f, downloads, held: dict) -> list:
+    """Read and decode a corpus file for the filter-build stage.
+
+    `table` holds only filter columns (None if no table is needed).
+    `arrs` holds decoded vectors by vector type, and under "dense_buffer"
+    the `host_pool.HostBuffer` the dense vectors were decoded into (when
+    `rd.dense_pool` is set and the read was native). The caller owns that
+    buffer and releases it once nothing reads the vectors any more; if this
+    function raises, it has released it already.
+    `downloads` (read-ahead's `FileDownloads`), if given, is raised once every
+    download of the file has landed: the last of the reader's own reads gets
+    `downloads.main` (a native read raises it as its last chunk lands, before
+    that chunk decodes; a column fetch once its bytes are in, before pyarrow
+    decodes them), a column fetch run beside the dense read its own flag, and
+    `main` is raised here at the latest once the file's reads are over (or
+    failed), before the checks and decodes that need no network.
+    """
+    cstore, vts_needed, dense_col = rd.cstore, rd.vts_needed, rd.dense_col
+    sparse_col, multivector_col, id_col = rd.sparse_col, rd.multivector_col, rd.id_col
+    filter_cols, filter_users, read_cols = rd.filter_cols, rd.filter_users, rd.read_cols
+    read_col_groups, read_timing = rd.read_col_groups, rd.read_timing
+    use_native_dense, use_native_fetch = rd.use_native_dense, rd.use_native_fetch
+    use_native_sparse, use_native_mv = rd.use_native_sparse, rd.use_native_multivector
+    corpus_date_fmts, need_sparse_norms = rd.corpus_date_fmts, rd.need_sparse_norms
+    sparse_q_nonneg, sparse_q_min_pos = rd.sparse_q_nonneg, rd.sparse_q_min_pos
+    query_vocab, query_vocab_lut = rd.query_vocab, rd.query_vocab_lut
+    t0 = time.perf_counter()
+    # Optional per-file read timing
+    rt: dict | None = None
+    
+    # Native dense / sparse reads return decoded vectors; PyArrow reads only
+    # the remaining columns to avoid downloading vector data twice.
+    # None triggers the PyArrow fallback.
+    # The other columns' native download and pyarrow decode, run beside the
+    # native dense or multivector read: started once that read has pinned the
+    # object version (so both halves read the same version), joined below
+    # where the serial path would fetch them. Only when that read is the one
+    # native vector read: the columns are then fixed before the read starts.
+    overlap_vec = None
+    if rd.overlap_fetch and use_native_fetch and not use_native_sparse:
+        if use_native_dense and not use_native_mv:
+            overlap_vec = dense_col
+        elif use_native_mv and not use_native_dense:
+            overlap_vec = multivector_col
+    overlap_cols = ([c for c in read_cols if c != overlap_vec]
+                    if overlap_vec is not None else [])
+    cols_job = None
+    main = downloads.main if downloads is not None else None
+
+    def dense_dest(n_rows, dim, dtype):
+        # The pool buffer the native dense read decodes into, kept in `held`
+        # so a failure releases it.
+        buf = held["dense_buffer"] = rd.dense_pool.acquire(n_rows * dim * dtype.itemsize)
+        return buf.array((n_rows, dim), dtype)
+
+    def start_cols(etag):
+        nonlocal cols_job
+        part = downloads.add() if downloads is not None else None
+
+        def fetch():
+            try:
+                return cstore.read_columns_fetched(
+                    f.read_path, overlap_cols, etag=etag,
+                    on_landed=part.set if part is not None else None)
+            finally:
+                if part is not None:
+                    part.set()
+        cols_job = Background(fetch)
+
+    try:
+        # vector type -> its natively decoded vectors, all of one object version
+        native: dict = {}
+        native_etag = None
+        if use_native_dense:
+            # The dense read is this reader's last download when nothing is
+            # read after it: no native sparse read, and the other columns
+            # (if any) fetched beside it.
+            dense_last = not use_native_sparse and not use_native_mv and (
+                overlap_cols or not [c for c in read_cols if c != dense_col])
+            # The reader checks every decoded value is finite (as
+            # `check_finite` below does for a pyarrow-decoded file).
+            got = cstore.read_dense_versioned(
+                f.read_path, dense_col, on_pinned=start_cols if overlap_cols else None,
+                landed=main if dense_last else None,
+                dest=dense_dest if rd.dense_pool is not None else None,
+                finite_source=f"corpus file {f.key}")
+            if got is not None:
+                native["dense"], native_etag = got
+            elif held.get("dense_buffer") is not None:
+                # Fell back to pyarrow after taking a buffer: nothing read it.
+                held.pop("dense_buffer").release()
+            if got is None and cols_job is not None:
+                # The dense read fell back after the columns started: the
+                # fallback below reads every column again, so drop these
+                # first (never both in memory at once).
+                cols_job.discard()
+                cols_job = None
+        if use_native_sparse:
+            # Pinned to the dense read's version, if there was one (None, and
+            # so a pyarrow read of the column, if the file changed since).
+            sparse_last = not [c for c in read_cols if c != sparse_col
+                               and not (c == dense_col and "dense" in native)]
+            got = cstore.read_sparse_versioned(f.read_path, sparse_col, etag=native_etag,
+                                               landed=main if sparse_last else None)
+            if got is not None:
+                native["sparse"] = got[0]
+                if "dense" not in native:
+                    native_etag = got[1]
+        if use_native_mv:
+            # Pinned to an earlier native read's version, if any. The last
+            # download when the columns left (if any) are fetched beside it.
+            mv_rest = [c for c in read_cols if c != multivector_col
+                       and not (c == dense_col and "dense" in native)
+                       and not (c == sparse_col and "sparse" in native)]
+            got = cstore.read_multivector_versioned(
+                f.read_path, multivector_col, etag=native_etag,
+                on_pinned=start_cols if overlap_cols else None,
+                landed=main if (overlap_cols or not mv_rest) else None)
+            if got is not None:
+                native["multivector"] = got[0]
+                if native_etag is None:
+                    native_etag = got[1]
+            elif cols_job is not None:
+                # As for dense: the fallback reads every column again.
+                cols_job.discard()
+                cols_job = None
+        got = None
+        native_cols = {"dense": dense_col, "sparse": sparse_col, "multivector": multivector_col}
+        if read_timing:
+            table, rt = profiling.fetch_and_decode(
+                cstore, f.read_path, read_cols, read_col_groups)
+        elif native:
+            rest_cols = [c for c in read_cols
+                         if c not in [native_cols[vt] for vt in native]]
+            table = None
+            fetch_pinned = False
+            if rest_cols:
+                # Native download pinned to the SAME version as the
+                # native vector reads (None if that version is gone);
+                # already running if it overlaps the dense read.
+                if cols_job is not None and rest_cols == overlap_cols:
+                    job, cols_job = cols_job, None
+                    fetched = job.result()
+                    job = None
+                else:
+                    fetched = (cstore.read_columns_fetched(
+                        f.read_path, rest_cols, etag=native_etag,
+                        on_landed=main.set if main is not None else None)
+                               if use_native_fetch else None)
+                if fetched is not None:
+                    table, fetch_pinned = fetched[0], True
+                else:
+                    table = cstore.read_columns(f.read_path, rest_cols, ranged=False)
+                # Never keep a second reference to the table: the
+                # reader drops it before compaction (peak memory).
+                fetched = None
+            if (table is not None and not fetch_pinned
+                    and not cstore.same_version(f.read_path, native_etag)):
+                # Rewritten between the two reads: never pair one
+                # version's ids/filters with another's vectors.
+                # Read everything again in ONE pyarrow read.
+                logger.warning("%s changed during the read; re-reading it with "
+                               "pyarrow", f.key)
+                native = {}
+                table = cstore.read_columns(f.read_path, read_cols)
+            if table is not None:
+                for vt, vec in native.items():
+                    n_native = vec.shape[0] if vt == "dense" else len(vec[0]) - 1
+                    if len(table) != n_native:
+                        raise ValueError(
+                            f"{f.key}: native {vt} read gave {n_native} "
+                            f"rows but the other columns have {len(table)}"
+                        )
+        else:
+            fetched = (cstore.read_columns_fetched(
+                f.read_path, read_cols, on_landed=main.set if main is not None else None)
+                       if use_native_fetch else None)
+            table = (fetched[0] if fetched is not None
+                     else cstore.read_columns(f.read_path, read_cols))
+            fetched = None  # see above: no second reference to the table
+    except Exception as exc:
+        # A filtered field this file lacks: say so (field, file) instead
+        # of pyarrow's bare `No match for FieldRef`.
+        _explain_corpus_read_error(exc, filter_users, cstore, f)
+        raise
+    finally:
+        # Not joined above (the dense read raised): wait for the columns and
+        # drop them, so their read never outlives this file's. The dense
+        # read's error is the one raised, as when the reads ran in turn.
+        if cols_job is not None:
+            cols_job.discard()
+            cols_job = None
+        if main is not None:
+            main.set()
+    # Per-file twin of the start-up check: a filtered field must not be
+    # a list column in ANY file. The schema is already decoded -- free.
+    if table is not None and filter_users:
+        filters_mod.check_corpus_filter_columns(filter_users, table.schema, f.key)
+
+    # Normalize declared datetime columns before any filter reads them.
+    ts = time.perf_counter()
+    if table is not None:
+        table = convert_table_date_columns(table, corpus_date_fmts)
+    if rt is not None:
+        rt["dates"] = time.perf_counter() - ts
+
+    # Decode each vector type once per file and share it across its specs.
+    arrs: dict[str, object] = {}
+    ts = time.perf_counter()
+    if "dense" in vts_needed:
+        if "dense" in native:
+            # Checked finite by the reader as it decoded.
+            arrs["dense"] = native.pop("dense")
+        else:
+            arrs["dense"] = dense_to_2d(table[dense_col])
+            check_finite(arrs["dense"], f"corpus file {f.key}", dense_col)
+            if held.get("dense_buffer") is not None:
+                # The native vectors were dropped (the file changed between
+                # its reads and was read again with pyarrow).
+                held.pop("dense_buffer").release()
+    if rt is not None:
+        # Recorded only when the stage RAN
+        if "dense" in vts_needed:
+            rt["dense_cast"] = time.perf_counter() - ts
+        ts = time.perf_counter()
+    if "multivector" in vts_needed:
+        arrs["multivector"] = (native.pop("multivector") if "multivector" in native
+                               else multivector_to_ragged(table[multivector_col]))
+        check_finite(arrs["multivector"][1], f"corpus file {f.key}",
+                     multivector_col, row_offsets=arrs["multivector"][0])
+        if rt is not None:
+            rt["multivector_cast"] = time.perf_counter() - ts
+    if rt is not None:
+        ts = time.perf_counter()
+    if "sparse" in vts_needed:
+        # Time sparse decode, norms/gate, and vocab remap separately.
+        sp_offsets, sp_idx, sp_val = (native.pop("sparse") if "sparse" in native
+                                      else sparse_to_coo_parts(
+            table[sparse_col],
+            source=f"corpus file {f.key} (corpus.sparse_column `{sparse_col}`)"))
+        # The native remap looks at every value anyway and reports a
+        # non-finite one, so the separate pass over them is left to it.
+        native_remap = False
+        if query_vocab is not None:
+            why = _native_remap_reason(sp_offsets, sp_idx, sp_val, query_vocab,
+                                       query_vocab_lut)
+            if why is None:
+                native_remap = True
+            else:
+                _native_remap_declined(why)
+        # Original (pre-remap) values: a NaN anywhere in the file
+        # is an error, even on a token no query uses.
+        if not native_remap:
+            check_finite(sp_val, f"corpus file {f.key}", f"{sparse_col}.values",
+                         row_offsets=sp_offsets)
+        if rt is not None:
+            rt["sparse_decode"] = time.perf_counter() - ts
+            ts = time.perf_counter()
+        # Norms/gate use the original, unremapped sparse values.
+        sp_norms = _sparse_file_norms(sp_offsets, sp_idx, sp_val) if need_sparse_norms else None
+        if rt is not None:
+            rt["sparse_norms"] = time.perf_counter() - ts
+            ts = time.perf_counter()
+        sp_gate = _zero_gate_file_ok(sp_val, sparse_q_nonneg, sparse_q_min_pos)
+        if rt is not None:
+            rt["sparse_gate"] = time.perf_counter() - ts
+            ts = time.perf_counter()
+        raw_nnz = int(len(sp_idx))
+        remapped = None
+        pool_declined = False
+        if native_remap:
+            remapped, pool_declined = _remap_sparse_native(
+                sp_offsets, sp_idx, sp_val, query_vocab, query_vocab_lut, rd.sparse_pool)
+            if remapped is not None and remapped["buffer"] is not None:
+                held["sparse_buffer"] = remapped["buffer"]
+            if remapped is None or not remapped["finite"]:
+                # Raises for a non-finite value, naming its rows.
+                check_finite(sp_val, f"corpus file {f.key}", f"{sparse_col}.values",
+                             row_offsets=sp_offsets)
+            if remapped is not None and not remapped["finite"]:
+                if held.get("sparse_buffer") is not None:
+                    held.pop("sparse_buffer").release()
+                remapped = None
+        sp_range = None
+        if remapped is not None:
+            sp_offsets, sp_idx, sp_val = (remapped["offsets"], remapped["indices"],
+                                          remapped["values"])
+            sp_range = remapped["range"]
+            if remapped["buffer"] is not None:
+                arrs["sparse_pool_offsets"] = remapped["pool_offsets"]
+        else:
+            # The scan always has a query vocabulary; `read_corpus` (no queries)
+            # has none and stops at the decoded file.
+            if query_vocab is not None:
+                sp_offsets, sp_idx, sp_val = _remap_sparse_file(
+                    sp_offsets, sp_idx, sp_val, query_vocab, query_vocab_lut
+                )
+            if rd.sparse_pool is not None and not pool_declined:
+                # Place the file's final CSR arrays in a pool buffer, here in the
+                # reader thread, so the scan thread copies slices to the GPU
+                # straight from it. None: the file keeps its own arrays. A file
+                # the pool already declined for the native remap is not offered
+                # again (it is counted once).
+                from nova_bf import sparse_host_pool
+
+                packed = sparse_host_pool.pack(rd.sparse_pool, sp_offsets, sp_idx, sp_val)
+                if packed is not None:
+                    held["sparse_buffer"], pool_offsets, sp_idx, sp_val = packed
+                    arrs["sparse_pool_offsets"] = pool_offsets
+        if query_vocab is not None:
+            _note_remap_nnz(f.key, raw_nnz, int(len(sp_idx)))
+        arrs["sparse"] = (sp_offsets, sp_idx, sp_val, sp_norms, sp_gate)
+        arrs["sparse_value_range"] = (sp_range if remapped is not None
+                                      else _sparse_value_range(sp_val))
+        if rt is not None:
+            rt["sparse_remap"] = time.perf_counter() - ts
+    if rt is not None:
+        ts = time.perf_counter()
+
+    # Keep IDs contiguous and aligned with `arrs`.
+    ids = table[id_col].combine_chunks() if id_col else None
+    if rt is not None:
+        rt["ids"] = time.perf_counter() - ts
+
+    # Keep only filter columns; vector/ID data is already retained elsewhere.
+    # `table` is None only on the native path with no other
+    # columns to read (no ids, filters or other vector types).
+    n_rows_file = (len(table) if table is not None
+                   else int(arrs["dense"].shape[0]) if "dense" in arrs
+                   else len(arrs["sparse"][0]) - 1 if "sparse" in arrs
+                   else len(arrs["multivector"][0]) - 1)
+    ts = time.perf_counter()
+    if filter_cols:
+        table = table.select(filter_cols)
+    if rt is not None:
+        rt["select"] = time.perf_counter() - ts
+    t1 = time.perf_counter()
+    if rt is not None:
+        rt["rows"] = n_rows_file
+        rt["total"] = t1 - t0
+        profiling.read_split_add({k: v for k, v in rt.items()
+                         if k not in ("rows",)})
+        mb = rt["bytes"] / 1e6
+
+        # Build stage logging from the shared field list so instrumentation stays
+        # in sync when stages are added or split.
+        stages = " ".join(
+            f"{k}={rt[k]:.3f}s" for k in profiling.READ_SPLIT_FIELDS
+            if k in rt
+        )
+        logger.info(
+            "read-split file=%s rows=%d MB=%.0f total=%.3fs "
+            "(includes the per-column-group RE-READS below, which "
+            "is why the stages do not sum to it) | fetch %s | %s | "
+            "group re-reads: %s",
+            f.key.rsplit("/", 1)[-1], n_rows_file, mb, rt["total"],
+            ("ranged" if rt.get("fetch_mode")
+             else "single-stream") + f" {mb / max(rt['fetch'], 1e-9):.0f} MB/s",
+            stages,
+            " ".join(
+                f"{k[len('decode_parquet_'):]}={v:.3f}s"
+                for k, v in sorted(rt.items())
+                if k.startswith("decode_parquet_")
+            ) or "none",
+        )
+    if held.get("dense_buffer") is not None:
+        # From here the caller owns it.
+        arrs["dense_buffer"] = held.pop("dense_buffer")
+    if held.get("sparse_buffer") is not None:
+        arrs["sparse_buffer"] = held.pop("sparse_buffer")
+    return [gidx, f, table, arrs, ids, n_rows_file, t1 - t0]
+
+def _configure_rust_fetch(cfg, io_workers: int | None) -> None:
+    """The run's rust_fetch settings from `cfg.params` (see `configure_rust_fetch`),
+    and its read-ahead setting (`params.io_read_ahead`, resolved per scan by
+    `resolve_read_ahead`)."""
+    _READ_AHEAD_CFG["setting"] = cfg.params.io_read_ahead
+    _READ_AHEAD_CFG["resolved"] = None
+    configure_rust_fetch(
+        dense=cfg.params.rust_fetch_dense, sparse=cfg.params.rust_fetch_sparse,
+        multivector=cfg.params.rust_fetch_multivector,
+        columns=cfg.params.rust_fetch_columns, overlap=cfg.params.rust_fetch_overlap,
+        concurrency=cfg.params.rust_fetch_concurrency,
+        part_mib=cfg.params.rust_fetch_part_mib, chunks=cfg.params.rust_fetch_chunks,
+        staging_mib=cfg.params.rust_fetch_staging_mib, threads=cfg.params.rust_fetch_threads,
+        decode_threads=cfg.params.rust_fetch_decode_threads,
+        backlog_mib=cfg.params.rust_fetch_backlog_mib,
+        # the scan's reader count, resolved as the scan resolves it
+        io_workers=max(1, io_workers if io_workers is not None else cfg.params.io_workers))
+
+
+def read_corpus(cfg: BruteForceConfig, files: list[str] | None = None,
+                io_workers: int | None = None, io_thread_count: int | None = None,
+                cpu_thread_count: int | None = None, max_files: int | None = None):
+    """Run nova-bf's corpus reader pipeline without queries, search, or GPU.
+
+    Uses the same I/O configuration and reader threads as `run_compute`.
+    Yields (gidx, file, n_rows) in file order, discarding decoded data
+    before each yield.
+
+    `files` overrides the corpus listing; `max_files` limits file count.
+    Closing the iterator stops readers after their current reads finish.
+
+    Sparse files are fetched, decoded and checked as the scan does, but not
+    projected into the query vocabulary: that step needs the queries, and
+    it is per-file compute rather than reading.
+
+    A filtered config also reads the corpus fields its filters use, as the
+    scan's readers do (same columns, same version as the vectors, dates
+    converted), but evaluates no filter: there are no queries, and the scan
+    evaluates filters in a separate stage after the read.
+    """
+    vts_needed = sorted({s.vector_type for s in cfg.searches})
+    # the fields the scan's readers fetch for the filters (see run_compute)
+    filter_cols = sorted({c for s in cfg.searches if s.filter for c in s.filter.fields()})
+    filter_users = filters_mod.filter_field_users(
+        [(s.name, s.filter) for s in cfg.searches if s.filter is not None])
+    io_workers = max(1, io_workers if io_workers is not None else cfg.params.io_workers)
+    _configure_rust_fetch(cfg, io_workers)
+    configure_thread_pools(cfg, io_thread_count, cpu_thread_count)
+    cstore = Store(cfg.corpus.path, ranged_get=cfg.params.io_ranged_get, s3=cfg.corpus.s3)
+    if files is None:
+        all_files = filter_corpus_files(cstore.list_parquets(), cfg.corpus.include,
+                                        cfg.corpus.exclude)
+    else:
+        all_files = [ParquetFile(p, cstore._loader_key(p)) for p in files]
+    mine = list(enumerate(all_files))
+    if max_files is not None:
+        mine = mine[:max_files]
+    dense_col, id_col = cfg.corpus.dense_column, cfg.corpus.id_column
+    sparse_col, multivector_col = cfg.corpus.sparse_column, cfg.corpus.multivector_column
+    (read_cols, read_timing, use_native_dense, use_native_sparse, use_native_multivector,
+     use_native_fetch, read_col_groups) = (
+        _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col, id_col,
+                             filter_cols))
+    rd = _CorpusRead(
+        cstore=cstore, vts_needed=vts_needed, dense_col=dense_col, sparse_col=sparse_col,
+        multivector_col=multivector_col, id_col=id_col, filter_cols=filter_cols,
+        filter_users=filter_users,
+        read_cols=read_cols, read_col_groups=read_col_groups, read_timing=read_timing,
+        use_native_dense=use_native_dense, use_native_fetch=use_native_fetch,
+        use_native_sparse=use_native_sparse, use_native_multivector=use_native_multivector,
+        corpus_date_fmts=normalize_date_fields(cfg.corpus.date_fields))
+    _scan_read_ahead(rd, mine)
+    # The scan's reused decode buffers, never page-locked here (no GPU).
+    if "dense" in vts_needed and use_native_dense:
+        from nova_bf.host_pool import DenseHostPool
+
+        rd.dense_pool = DenseHostPool(_dense_pool_count(io_workers))
+    return _read_corpus_iter(rd, mine, io_workers)
+
+
+def _scan_read_ahead(rd: _CorpusRead, mine) -> dict:
+    """Resolve the scan's read-ahead (`resolve_read_ahead`) over the filter
+    columns its readers fetch besides the vectors, and from it the columns'
+    overlap (`rust_fetch_overlap_enabled`); sets `rd.read_ahead` /
+    `rd.overlap_fetch`, records both for the run's result (`overlap`,
+    `overlap_setting` beside read-ahead's keys) and logs them.
+
+    The id column (corpus.id_column) is left out of the read-ahead rule: the
+    benchmark harness resolves the same rule over the filter columns alone, and
+    both must reach the same decision for the same file. The recorded overlap
+    is the effective one: off when the scan has no overlapped read (the
+    columns' fetch runs beside the one native dense or multivector read only,
+    with native column downloads, no native sparse read, and columns besides
+    that vector column)."""
+    vector_cols = {rd.dense_col if "dense" in rd.vts_needed else None,
+                   rd.sparse_col if "sparse" in rd.vts_needed else None,
+                   rd.multivector_col if "multivector" in rd.vts_needed else None}
+    others = [c for c in rd.read_cols if c not in vector_cols
+              and (c != rd.id_col or c in rd.filter_cols)]
+    res = resolve_read_ahead(rd.cstore, [f for _g, f in mine], others)
+    rd.read_ahead = res["on"]
+    # the one native vector read the columns' fetch can run beside
+    vec = (rd.dense_col if rd.use_native_dense and not rd.use_native_multivector
+           else rd.multivector_col if rd.use_native_multivector and not rd.use_native_dense
+           else None)
+    can_overlap = (vec is not None and rd.use_native_fetch and not rd.use_native_sparse
+                   and any(c != vec for c in rd.read_cols))
+    rd.overlap_fetch = can_overlap and rust_fetch_overlap_enabled(res["on"])
+    res = {**res, "overlap": rd.overlap_fetch, "overlap_setting": rust_fetch_overlap_setting()}
+    _READ_AHEAD_CFG["resolved"] = res
+    logger.info("read-ahead %s (io_read_ahead %s: %s); columns' overlap %s "
+                "(rust_fetch_overlap %s)", "on" if res["on"] else "off", res["setting"],
+                res["why"], "on" if rd.overlap_fetch else "off", res["overlap_setting"])
+    return res
+
+
+def _read_corpus_iter(rd: _CorpusRead, mine, io_workers: int):
+    sr = _ScanReads(mine, io_workers)
+    gates = _ReadGates(io_workers, rd.read_ahead)
+
+    def reader(i):
+        while True:
+            dl = gates.take(i)
+            try:
+                item = sr.claim()
+                if item is None:
+                    return
+                try:
+                    state = _read_corpus_file(rd, *item, downloads=dl)
+                    # The decoded vectors are discarded unread.
+                    buf = state[3].pop("dense_buffer", None)
+                    if buf is not None:
+                        buf.release()
+                    buf = state[3].pop("sparse_buffer", None)
+                    if buf is not None:
+                        buf.release()
+                    sr.fq.put((state[0], state[1], state[5]))
+                    state = buf = None
+                except Exception as exc:
+                    sr.fq.put(exc)
+                    return
+            finally:
+                if dl is not None:
+                    dl.finish()
+
+    threads = [Thread(target=reader, args=(i,), name="bf-read", daemon=True)
+               for i in range(gates.threads)]
+    for t in threads:
+        t.start()
+    try:
+        for want_gidx, _f in mine:
+            yield sr.take(want_gidx)
+    finally:
+        # Stop early: no new files, then wake every reader waiting for a permit
+        # and drain what the others still hand over until all have returned.
+        while True:
+            try:
+                sr.work.get_nowait()
+            except Empty:
+                break
+        for _ in threads:
+            sr.window.release()
+        while any(t.is_alive() for t in threads):
+            try:
+                sr.fq.get(timeout=0.05)
+            except Empty:
+                pass
+        if rd.dense_pool is not None:
+            rd.dense_pool.close()
+
+
 def configure_thread_pools(cfg, io_thread_count: int | None,
                           cpu_thread_count: int | None) -> tuple[int, int]:
     """Size pyarrow's IO and DECODE pools; return `(decode width, io width)`.
@@ -6225,8 +9443,8 @@ def configure_thread_pools(cfg, io_thread_count: int | None,
     manifest reports as 0, not as the 8 the pool actually is.
 
     MUST run before the first parquet read of the run, not just before the
-    corpus scan: the query loaders and `_sample_mean_doc_tokens` decode ahead of
-    it, and `_sample_mean_doc_tokens` pulls one whole multivector column. Those
+    corpus scan: the query loaders and `_sample_mean_doc_tokens` read ahead of
+    it (the latter footers only, or one multivector column in its fallback). Those
     used to run against whatever pool the environment left behind -- a single
     thread under a GPU launcher's OMP_NUM_THREADS=1.
 
@@ -6264,6 +9482,285 @@ def configure_thread_pools(cfg, io_thread_count: int | None,
     return cpu_n, itc
 
 
+def _qsel_start(q) -> int:
+    """The first row of a search's `rows` block when the scan reads it as a
+    view (`scores[qsel]`, a unit-step slice); 0 for no subset or an index
+    selection, which the scan copies (so it starts aligned)."""
+    if isinstance(q, slice) and q.step in (None, 1) and q.start:
+        return int(q.start)
+    return 0
+
+
+def _setup_phase_runs(device) -> bool:
+    """Whether a run on `device` has the precompile setup phase: Triton
+    kernels compile only for CUDA."""
+    return str(getattr(device, "type", device)).startswith("cuda")
+
+
+def _precompile_plan(specs, spec_Q, spec_rows, n_q: int, vt_batch_size: dict, *,
+                     cfg, device, mv_docs_per_slice, spec_q_norms, spec_qsel,
+                     spec_cos_scale, spec_thr, spec_qrows=None, filter_n_q=None,
+                     gpu_query_by_filter=None):
+    """What the setup phase (`nova_bf.precompile`) needs to know before the
+    scan: the searches, their query shapes and dtypes, each vector type's
+    slice size, and the scan's own gates, asked through the same functions
+    the scan calls: two-pass eligibility (`_twopass_group_plan`, the
+    shared-Gram rule), block skipping (`_sparse_skip_refusal`), pruning
+    (NOVA_BF_NO_PRUNE) and the packer's divides. Slice widths are left open
+    (every width up to the slice size): they depend on each file's row count
+    and, with a filter, on how many rows survive it.
+
+    Per-query filters add the versions of their mask path
+    (`pq_mask.mode`, see `_pq_mask_plan`); `spec_qrows`, `filter_n_q` and
+    `gpu_query_by_filter` are the scan's own filter row maps, heights and
+    per-query leaf state, or None where the caller has none (`nova-bf
+    precompile` without a scan), which plans every case they would decide."""
+    import torch
+
+    from nova_bf import precompile as pc
+    from nova_bf import sparse_block_skip as sbs
+
+    prune = not os.environ.get("NOVA_BF_NO_PRUNE")
+    facts = []
+    for i, s in enumerate(specs):
+        rows = n_q if spec_rows[i] is None else len(spec_rows[i])
+        facts.append(pc.SearchFacts(
+            vector_type=s.vector_type, metric=s.metric, k=int(s.k),
+            cos_scale=spec_cos_scale[i] is not None, n_q=int(rows)))
+    plan = pc.RunPlan(searches=facts, device=device, prune=prune,
+                      gram_fp32=bool(os.environ.get("NOVA_BF_TWOPASS_FP32_OUT")))
+    for vt, batch in vt_batch_size.items():
+        plan.batch[vt] = batch
+        plan.widths[vt] = None
+    # Per batch group, as the scan forms them (`_batch_group_keys`): each has
+    # its own query matrix, score groups and two-pass plan.
+    spec_group = _batch_group_keys(specs)
+    tp_members: set = set()        # searches whose slices can score in two passes
+    plan.tp_groups = []
+    tp_by_group: dict[str, list] = {}
+    for grp in dict.fromkeys(spec_group):
+        vt = _group_vt(grp)
+        members = [i for i in range(len(specs)) if spec_group[i] == grp]
+        groups = _score_groups(members, specs, spec_cos_scale)
+        Q = spec_Q[members[0]]
+        if vt == "dense" and hasattr(Q, "shape"):
+            plan.dim["dense"] = int(Q.shape[1])
+            tp = _twopass_group_plan(groups, specs, spec_Q, spec_q_norms, spec_qsel,
+                                     device, prune,
+                                     two_pass=cfg.params.two_pass == "auto")
+            share_gram = len({specs[m].metric for m in members}) > 1
+            if _share_gram_refusal(share_gram, tp, groups) is not None:
+                tp = {}
+            for key, mems in groups.items():
+                metric, sip = key
+                # One-pass slices: the packer divides by the query norm when
+                # `sip`, and by the corpus norm too when that divide is fused.
+                cn_fused = (fuse_cnorm() and metric == "cosine" and sip
+                            and not share_gram)
+                per_query = any(_is_per_query(specs[m].filter) for m in mems)
+                for m in mems:
+                    # A member with a `rows` block reads `scores[qsel]` (a row
+                    # block starting at row `lo`) and its query norms as a view
+                    # at element `lo` (see `pc.SearchFacts.pack`).
+                    lo = _qsel_start(spec_qsel[m])
+                    scale_al = (lo % 4 == 0) if sip else True
+                    pack = {(sip, cn_fused, lo, scale_al)}
+                    if cn_fused and per_query:
+                        # masked cells with a non-finite corpus norm divide unfused
+                        pack.add((sip, False, lo, scale_al))
+                    if key in tp:
+                        # Two-pass slices: never the fused corpus divide, and the
+                        # query norms are gathered (aligned); with several
+                        # members each reads a row block of one compact matrix
+                        # at any row.
+                        pack.add((sip, False, 0, True))
+                        if len(mems) > 1:
+                            pack.add((sip, False, None, True))
+                        tp_members.add(m)
+                    facts[m].pack = sorted(pack, key=repr)
+            tp_by_group[grp] = [{"metric": key[0], "sip": key[1],
+                                 "rows": int(g["Q"].shape[0])} for key, g in tp.items()]
+            plan.tp_groups += tp_by_group[grp]
+        elif vt == "sparse" and hasattr(Q, "shape"):
+            # The posting kernel reads the queries as CSR built from this
+            # matrix (`_SparseQueryCache._csr`): int64 row offsets and column
+            # ids, values in the matrix's dtype.
+            plan.sparse_q = {"crow": torch.int64, "col": torch.int64,
+                             "values": Q.dtype, "vocab": int(Q.shape[1])}
+            for m in members:
+                facts[m].pack = [(False, False, _qsel_start(spec_qsel[m]), True)]
+            plan.block_skip = sbs.mode() != "off" and _sparse_skip_refusal(
+                members, specs, spec_qsel, spec_cos_scale, prune, spec_Q, spec_thr) is None
+        elif vt == "multivector":
+            for m in members:
+                facts[m].pack = [(False, False, _qsel_start(spec_qsel[m]), True)]
+            flat = getattr(Q, "flat", None)
+            plan.mv = {
+                "reduce": cfg.params.multivector_kernel in ("auto", "triton_reduce"),
+                "fp16": cfg.params.multivector_prune == "fp16",
+                "dim": int(flat.shape[1]) if flat is not None else 0,
+                "docs_per_slice": mv_docs_per_slice,
+                "similarity_dtypes": (torch.float32,),
+            }
+    # Two batch groups can plan the same score group shape.
+    plan.tp_groups = [dict(t) for t in dict.fromkeys(
+        tuple(sorted(g.items())) for g in plan.tp_groups)]
+    plan.tiles = bool(plan.tp_groups) and twopass.tiles_mode()
+    plan.block_skip_sub = sbs._SUB
+    plan.block_skip_elide = sbs.elides()
+    _pq_mask_plan(plan, specs, spec_rows, n_q, device, spec_qsel, spec_qrows,
+                  filter_n_q, gpu_query_by_filter, tp_members)
+    _file_skip_plan(plan, specs, spec_Q, tp_by_group)
+    return plan
+
+
+# Representative query heights for each way Triton specializes an integer
+# argument: the value 1, a multiple of 16, anything else.
+_HEIGHT_CLASS_REPS = (1, 16, 17)
+
+
+def _file_skip_plan(plan, specs, spec_Q, tp_by_group: dict | None = None) -> None:
+    """Add kernel variants for file-level dead-query skipping to the plan.
+
+    Only dense groups with supported per-query filters and no Euclidean
+    searches are eligible for compaction.
+
+    Plan two-pass variants at supported compacted query heights, preserving
+    the group's scoring settings. Selection and filter-mask variants are
+    planned once per integer class.
+
+    tp_by_group supplies each group's two-pass plans (None means all
+    plans belong to a single dense group).
+    """
+    from nova_bf import precompile as pc
+
+    if not file_skip.enabled():
+        return
+    use_combo = filters_mod.combo_enabled()
+    spec_group = _batch_group_keys(specs)
+    extra, extra_tp, extra_leaf = [], [], []
+    for grp in dict.fromkeys(spec_group):
+        if _group_vt(grp) != "dense":
+            continue
+        dense = [m for m in range(len(specs)) if spec_group[m] == grp]
+        # Only a group with a per-query filter the skip can judge compacts.
+        if not any(_is_per_query(specs[m].filter)
+                   and (_gpu_eligible(specs[m].filter)
+                        or (use_combo and _is_mixed(specs[m].filter)))
+                   for m in dense):
+            continue
+        if any(specs[m].metric == "euclidean" for m in dense):
+            continue
+        Q = spec_Q[dense[0]]
+        if not hasattr(Q, "shape"):
+            continue
+        buckets = file_skip.usable_heights(int(Q.shape[0]), file_skip.cutoff())
+        if not buckets:
+            continue
+        tp_buckets = [b for b in buckets
+                      if not twopass.padded_mode() or twopass.padded_admits(b)]
+        several = len(dense) > 1
+        for m in dense:
+            f0 = plan.searches[m]
+            pack = {(p[0], p[1], 0, True) for p in f0.pack}
+            if several:
+                pack |= {(p[0], p[1], None, True) for p in f0.pack}
+            pack = sorted(pack, key=repr)
+            bm = sorted({(*p, 0) for p in pack}, key=repr) if f0.bm_pack else []
+            for n in _HEIGHT_CLASS_REPS:
+                extra.append(pc.SearchFacts(
+                    vector_type=f0.vector_type, metric=f0.metric, k=f0.k,
+                    cos_scale=f0.cos_scale, n_q=n, pack=pack, bm_pack=bm))
+        own_tp = plan.tp_groups if tp_by_group is None else tp_by_group.get(grp, [])
+        extra_tp += [{**g, "rows": int(b)} for g in own_tp for b in tp_buckets]
+        # Per-query filters belong to this group alone: the other dense
+        # group, if any, is unfiltered.
+        extra_leaf += [{**e, "n_q": n} for e in plan.leaf_bits if e["vt"] == "dense"
+                       for n in _HEIGHT_CLASS_REPS]
+    plan.searches = list(plan.searches) + extra
+    plan.tp_groups = list(plan.tp_groups) + extra_tp
+    plan.leaf_bits = list(plan.leaf_bits) + extra_leaf
+
+
+def _pq_mask_plan(plan, specs, spec_rows, n_q, device, spec_qsel, spec_qrows,
+                  filter_n_q, gpu_query_by_filter, tp_members) -> None:
+    """Add kernel versions required by the per-query mask path to `plan`.
+
+    Both paths require aligned top-K kernels for masked score copies,
+    including when `packed` falls back to `nosync`. The packed path also
+    requires kernels for reading packed masks and building per-query
+    condition masks with the applicable combining operations.
+    """
+    pq = pq_mask.mode(device)
+    for m, s in enumerate(specs):
+        if not _is_per_query(s.filter):
+            continue
+        f = plan.searches[m]
+        f.pack = sorted(set(f.pack) | {(p[0], p[1], 0, p[3]) for p in f.pack
+                                       if p[2] != 0}, key=repr)
+        if pq != "packed":
+            continue
+        # The first row of the filter's bits this member reads: its block of
+        # the filter's rows when it has a selector (a view), else row 0 (the
+        # whole mask, or a gathered copy).
+        q = spec_qrows[m] if spec_qrows is not None else None
+        if spec_qrows is None and spec_rows[m] is not None:
+            r0 = None                               # not known without the scan
+        elif spec_qsel[m] is not None and isinstance(q, slice):
+            r0 = int(q.start or 0)
+        else:
+            r0 = 0
+        rows = {r0} | ({0} if m in tp_members else set())
+        f.bm_pack = sorted({(*p, r) for p in f.pack for r in rows}, key=repr)
+    if pq != "packed":
+        return
+    use_combo = filters_mod.combo_enabled()
+    # A per-query text condition builds a lazy text mask, whose packed bits
+    # the text bits kernel builds.
+    plan.text_bits = use_combo and text_bits_triton.kernel_ok(device) and any(
+        _is_per_query(s.filter) and any(c.match_text_from_query is not None
+                                        for c in s.filter.all_conditions())
+        for s in specs)
+    if filter_n_q is None:
+        filter_n_q = {f: (n_q if r is None else len(r)) for f, r in _union_rows_by_key(
+            [s.filter for s in specs], spec_rows, n_q).items()}
+    leaves: dict = {}
+    for f in dict.fromkeys(s.filter for s in specs):
+        if not _is_per_query(f) or not (_gpu_eligible(f) or (use_combo and _is_mixed(f))):
+            continue
+        state = (gpu_query_by_filter or {}).get(f)
+        fvts = sorted({s.vector_type for s in specs if s.filter == f})
+        for group, op in ((f.must, "and"), (f.should, "or"), (f.must_not, "andnot")):
+            for cond in group:
+                if cond.match_from_query is None and cond.range_from_query is None:
+                    continue
+                if cond.range_from_query is not None:
+                    r = cond.range_from_query
+                    kinds = [("range", tuple(getattr(r, b) is not None
+                                             for b in ("gt", "gte", "lt", "lte")), ())]
+                elif state is not None and cond in state:
+                    kind, qstate = state[cond]
+                    if kind == "scalar":
+                        kinds = [("scalar", (False,) * 4, ())]
+                    elif int(qstate.shape[1]) == 0:
+                        kinds = []                  # no query has a value: no launch
+                    else:
+                        kinds = [("any", (False,) * 4, (int(qstate.stride(0)),))]
+                else:
+                    # Scalar or list query values, and the membership width,
+                    # are known only from the loaded queries: plan each class.
+                    kinds = [("scalar", (False,) * 4, ()), ("any", (False,) * 4, (1, 16, 17))]
+                for vt in fvts:
+                    for kind, has, strides in kinds:
+                        e = leaves.setdefault((vt, filter_n_q[f], kind, has), {
+                            "vt": vt, "n_q": int(filter_n_q[f]), "kind": kind, "has": has,
+                            "ops": set(), "memb_strides": set()})
+                        e["ops"] |= {"set", op}
+                        e["memb_strides"] |= set(strides)
+    plan.leaf_bits = [{**e, "memb_strides": tuple(sorted(e["memb_strides"]))}
+                      for e in leaves.values()]
+
+
 def run_compute(
     cfg: BruteForceConfig,
     num_jobs: int | None = None,
@@ -6272,18 +9769,23 @@ def run_compute(
     io_thread_count: int | None = None,
     cpu_thread_count: int | None = None,
     max_files: int | None = None,
+    timing_hooks=None,
 ) -> dict[str, str]:
-    """Runs every search in `cfg.searches` — independent vector_type/metric/k/
-    filter combinations — against the corpus in ONE pass: each file is read
-    and decoded once per vector_type actually needed (not once per spec), and
-    every distinct filter is evaluated once per file regardless of how many
-    searches share it. Per vector_type, every search then shares one GPU
-    batch grid via `_process_shared_batch` — the whole file when some search
-    is unfiltered, otherwise the union of every active filter's surviving
-    rows (`_union_keep`) — see this module's docstring. Only each search's
-    own scoring and top-K accumulation stay independent. Returns
-    `{spec.name: output_path}`.
+    """Execute all searches in cfg.searches in a single corpus pass.
+
+    Each file is read once, decoded once per required vector type, and
+    evaluated once per distinct filter. Searches within each batch group
+    share GPU batches, using either the full file or the union of rows
+    surviving their filters. Filtered and unfiltered dense searches form
+    separate groups to preserve their independent scoring and pruning paths.
+
+    Returns {spec.name: output_path}.
+
+    timing_hooks: Optional callbacks (corpus_start, pause, resume, done)
+    for external timing. See nova_bf.timing_hooks.
     """
+    hooks = timing_hooks if timing_hooks is not None else NO_HOOKS
+    hooks_started = False  # set by the multivector token sample's corpus_start()
     try:
         import torch
     except ImportError:
@@ -6305,10 +9807,10 @@ def run_compute(
     # After the reset, which returns the mode to "unconfigured".
     twopass.set_rescore_mode(cfg.params.two_pass_rescore)
     twopass.set_pipeline_pass_one(cfg.params.pipeline_pass_one)
-    configure_rust_fetch(
-        dense=cfg.params.rust_fetch_dense, columns=cfg.params.rust_fetch_columns,
-        concurrency=cfg.params.rust_fetch_concurrency,
-        part_mib=cfg.params.rust_fetch_part_mib, chunks=cfg.params.rust_fetch_chunks)
+    # Read now so a malformed value fails before the scan, not when the
+    # manifest is written at the end.
+    twopass.filtered_allowed()
+    _configure_rust_fetch(cfg, io_workers)
     # Local imports: both modules are imported function-locally throughout this
     # file (triton is optional), and `topk_triton` is otherwise reached only via
     # `tiebreak`.
@@ -6316,6 +9818,24 @@ def run_compute(
     from nova_bf import topk_triton as _tt
     _mt.reset_usage()
     _tt.reset_usage()
+    # Check NOVA_BF_PQ_MASK before any setup, and start its usage record.
+    pq_mask.configured()
+    pq_mask.reset_usage()
+    text_bits_triton.reset_usage()
+    # File-level dead-query skip knobs (`nova_bf.file_skip`), checked up front.
+    fskip_on = file_skip.enabled()
+    fskip_cut = file_skip.cutoff()
+    file_skip.reset(fskip_on, fskip_cut if fskip_on else None)
+    from nova_bf import sparse_posting_triton as _sp
+    _sp.reset()
+    from nova_bf import precompile as _precompile
+    _precompile.reset()
+    # Sparse block skip: parse and validate its config and environment NOW,
+    # before any query load or corpus listing, so a bad value fails fast with
+    # the variable named.
+    from nova_bf import sparse_block_skip as _sbs_cfg
+    _sbs_cfg.configure(cfg.params.sparse_block_skip, cfg.params.sparse_block_skip_sub,
+                       cfg.params.sparse_block_skip_elide)
 
     # Size pools before any Parquet reads: query loading and token sampling run
     # before the corpus scan and should not inherit a launcher's thread default.
@@ -6323,11 +9843,16 @@ def run_compute(
 
     # Torch inherits OMP_NUM_THREADS like PyArrow. This mainly affects the
     # host->pinned staging copy performed once per dense slice.
+    # NOVA_BF_TORCH_THREADS sizes Torch's pool on its own: that copy is bound
+    # by memory bandwidth, and a pool as wide as the machine can stall it
+    # behind busy reader threads.
+    from nova_bf.io import _env_int
+    torch_n = _env_int("NOVA_BF_TORCH_THREADS", cpu_n)
     try:
         # Set exactly, since `_usable_cpu_count()` may be cgroup-limited.
         # Leaving Torch above it can oversubscribe and trigger CFS throttling.
-        if torch.get_num_threads() != cpu_n:
-            torch.set_num_threads(cpu_n)
+        if torch.get_num_threads() != torch_n:
+            torch.set_num_threads(torch_n)
     except Exception as exc:                # noqa: BLE001 - never fail a run
         logger.warning("could not set torch's thread count: %s", exc)
     job_rank = _resolve_rank(num_jobs, job_rank)
@@ -6336,6 +9861,8 @@ def run_compute(
     device = _select_device(torch)
     if device == "cpu":
         logger.warning("No GPU detected — brute force on CPU will be slow.")
+    # Reject duplicate CUDA libraries unless explicitly allowed.
+    run_manifest.refuse_duplicate_cuda_libraries(device)
     if "multivector" in vts_needed and cfg.params.multivector_kernel != "torch":
         if device != "cuda":
             if cfg.params.multivector_kernel == "triton_reduce":
@@ -6378,7 +9905,7 @@ def run_compute(
 
     # 1. queries — loaded once per DISTINCT vector_type needed across all specs
     #    (queries files are small, so no need to dedupe further than that).
-    qstore = Store(cfg.queries.path, ranged_get=cfg.params.io_ranged_get)
+    qstore = Store(cfg.queries.path, ranged_get=cfg.params.io_ranged_get, s3=cfg.queries.s3)
     # Union of every spec's per-query filter columns — same "read exactly (and
     # only) what's referenced" guarantee corpus-side filter_cols already makes,
     # extended to the query side (see Filter.query_fields()).
@@ -6394,11 +9921,18 @@ def run_compute(
     # small columns, so reading them first is cheap next to the vector columns.
     spec_rows: list = [None] * len(specs)
     vt_rows: dict[str, np.ndarray | None] = {}
+    # Each search's batch group (see `_batch_group_keys`): the query matrix,
+    # row layout, scoring pass and file-skip decision are per group; the
+    # corpus read and decode are per vector type.
+    spec_group = _batch_group_keys(specs)
+    groups = _ordered_groups(spec_group, vts_needed)
+    group_rows: dict[str, np.ndarray | None] = {}
     n_q_pre: int | None = None  # None = no selectors, so nothing to cross-check
     if subset_cols:
         pre = _load_query_columns(qstore, cfg.queries, subset_cols)
         n_q_pre = len(next(iter(pre.values())))
         spec_rows, vt_rows = _resolve_spec_rows(specs, pre, n_q_pre)
+        group_rows = _union_rows_by_key(spec_group, spec_rows, n_q_pre)
     Q_np_by_vt: dict[str, np.ndarray] = {}
     query_vocab = None  # sparse only: sorted distinct query token ids (see _build_query_vocab)
     query_vocab_lut = None  # built once from `query_vocab` (see _build_vocab_lut)
@@ -6502,12 +10036,13 @@ def run_compute(
     # 2. corpus files (global, deterministic order); this worker takes a stride
     #    slice so its global indices stay stable for id decoding. Shared across
     #    every spec — they must all see the identical file set/order/truncation.
-    cstore = Store(cfg.corpus.path, ranged_get=cfg.params.io_ranged_get)
+    cstore = Store(cfg.corpus.path, ranged_get=cfg.params.io_ranged_get, s3=cfg.corpus.s3)
     all_files = cstore.list_parquets()
     # Restrict the recursive glob to the intended shards (see corpus.include/exclude).
     # Applied BEFORE striding so the global file index — and thus make_point_id — is
     # over the filtered set, consistent between compute workers and merge.
     all_files = filter_corpus_files(all_files, cfg.corpus.include, cfg.corpus.exclude)
+    _validate_corpus_filter_fields(specs, all_files, cstore)
     _validate_match_types(specs, qstore, all_files, cstore, cfg)
     # Compute the corpus fingerprint for both the manifest and threshold exchange.
     corpus_fp = run_manifest.corpus_fingerprint(all_files)
@@ -6524,104 +10059,177 @@ def run_compute(
         )
         mine = mine[:max_files]
 
-    # Multivector tile sizes: resolve the two knobs once. When
-    # `multivector_token_budget` is set it fills in whichever of
-    # `multivector_batch_size`/`multivector_query_block` was left None (an
-    # explicit knob always wins), deriving from the mean tokens-per-query (from
-    # the loaded queries) and mean tokens-per-doc (sampled cheaply from this
-    # worker's first corpus file). See `_resolve_multivector_tiles`.
-    mv_batch_size = cfg.params.multivector_batch_size
-    mv_query_block = cfg.params.multivector_query_block
-    if "multivector" in vts_needed and cfg.params.multivector_token_budget is not None:
-        if mv_batch_size is None or mv_query_block is None:
-            mean_q_tok = float(mv_q_offsets[-1]) / max(1, n_q) if n_q else 1.0
-            mean_doc_tok = _sample_mean_doc_tokens(
-                cstore, mine, cfg.corpus.multivector_column
-            )
-            mv_batch_size, mv_query_block = _resolve_multivector_tiles(
-                cfg.params.multivector_token_budget,
-                mean_q_tok,
-                mean_doc_tok,
-                mv_batch_size,
-                mv_query_block,
-            )
-            logger.info(
-                "multivector token_budget=%d derived batch_size=%s query_block=%s "
-                "(mean tokens/query=%.1f, tokens/doc=%.1f); actual ragged offsets "
-                "enforce the budget at scoring time",
-                cfg.params.multivector_token_budget,
-                mv_batch_size,
-                mv_query_block,
-                mean_q_tok,
-                mean_doc_tok,
-            )
-        else:
-            logger.info(
-                "multivector token_budget=%d enforces an actual ragged token-product "
-                "cap within batch_size=%d query_block=%d",
-                cfg.params.multivector_token_budget,
-                mv_batch_size,
-                mv_query_block,
-            )
+    # Estimate multivector tile sizes from the memory budget and average
+    # tokens per query and document. Enforce the actual token budget during scoring.
+    mv_budget_elements = None
+    mv_docs_per_slice = None
+    mv_queries_per_tile = None
+    if "multivector" in vts_needed:
+        mv_budget_elements = _multivector_budget_elements(cfg.params.multivector_budget_mib)
+        mean_q_tok = float(mv_q_offsets[-1]) / max(1, n_q) if n_q else 1.0
+        hooks.corpus_start()  # timing hook: this sample reads corpus files (footers)
+        mean_doc_tok = _sample_mean_doc_tokens(
+            cstore, mine, cfg.corpus.multivector_column,
+            int(Q_np_by_vt["multivector"].shape[1]),
+        )
+        hooks.pause()  # timing hook: query-only setup follows until the scan
+        hooks_started = True
+        mv_docs_per_slice, mv_queries_per_tile = _resolve_multivector_tiles(
+            mv_budget_elements, mean_q_tok, mean_doc_tok,
+        )
+        logger.info(
+            "multivector budget=%g MiB (%d fp32 score elements) derived "
+            "docs_per_slice=%d queries_per_tile=%d (mean tokens/query=%.1f, "
+            "tokens/doc=%.1f); actual ragged offsets enforce the budget at "
+            "scoring time",
+            cfg.params.multivector_budget_mib,
+            mv_budget_elements,
+            mv_docs_per_slice,
+            mv_queries_per_tile,
+            mean_q_tok,
+            mean_doc_tok,
+        )
 
-    # 3. per-spec GPU state: each spec gets its own running (top_scores, top_enc)
-    #    pair, but every spec of the same vector_type shares ONE raw query
-    #    matrix regardless of metric. A cosine spec divides its score matrix
-    #    by each query's norm inside `score()` (a per-query scalar, `q_norms`
-    #    below) — holding a pre-normalized second copy of Q instead would
-    #    double the biggest resident tensor on the GPU (n_q × vocab floats:
-    #    7.2 GiB at 100k queries × 18k vocab, which is what OOM'd the
-    #    dot+cosine fineweb run on a 24 GB A10G).
-    Q_gpu_by_vt: dict[str, object] = {}
-    for vt in vts_needed:
-        flat = torch.tensor(Q_np_by_vt[vt], dtype=torch.float32, device=device)
+    # Each search has its own top-k state, but searches of the same vector
+    # type share one query matrix. Cosine uses query norms during scoring
+    # rather than storing a second normalized matrix, saving GPU memory.
+    #
+    # Reorder GPU query rows when needed to make each search's rows contiguous
+    # and eligible for two-pass scoring. Keep the original file order on the
+    # host and restore top-k results to that order after scanning.
+    # Threshold exchange handles the row mapping during the scan.
+    # Searches of one batch group share one query matrix: their vector type's
+    # loaded matrix itself, or the rows of it the group asks for when the
+    # vector type holds several groups.
+    Q_np_by_group: dict[str, np.ndarray] = {}
+    for grp in groups:
+        vt = _group_vt(grp)
+        Q_np_by_group[grp] = (
+            Q_np_by_vt[vt] if sum(_group_vt(h) == vt for h in groups) == 1
+            else _group_query_matrix(Q_np_by_vt[vt], group_rows.get(grp), vt_rows.get(vt)))
+    vt_order: dict[str, np.ndarray | None] = {}   # per batch group
+    row_layout: dict[str, dict] = {}               # per batch group
+    for grp in groups:
+        vt = _group_vt(grp)
+        vt_specs = [m for m in range(len(specs)) if spec_group[m] == grp]
+        if vt == "multivector" or all(spec_rows[m] is None for m in vt_specs):
+            vt_order[grp], status, why = None, "file_order", None
+        else:
+            vt_order[grp], status, why = _vt_row_layout(
+                vt_specs, spec_rows, group_rows.get(grp), n_q)
+            if status == "reordered" and vt != "dense":
+                # Only the dense two-pass gains from contiguity; sparse would
+                # trade a gather for a view while moving each query's
+                # nonzeros to another position in the query CSR, whose
+                # summation order on GPU (cuSPARSE) is not verified to be
+                # position-independent. Keep file order.
+                vt_order[grp], status, why = (
+                    None, "fallback",
+                    f"{vt}: reordering is dense-only (no two-pass to gain)")
+            elif status == "reordered" and all(
+                    specs[m].metric == "euclidean" for m in vt_specs):
+                # Euclidean-only scores with `cdist`: never two-pass eligible,
+                # and its bits depend on a row's position.
+                vt_order[grp], status, why = (
+                    None, "fallback",
+                    "euclidean-only: no two-pass to gain, and cdist is "
+                    "row-position dependent")
+        row_layout[grp] = {"status": status, "reason": why}
+    Q_gpu_by_vt: dict[str, object] = {}            # per batch group
+    for grp in groups:
+        vt = _group_vt(grp)
+        # Two groups of one vector type asking for the same rows in file
+        # order read one matrix (and so one set of query norms and one
+        # cached half-precision copy) instead of two identical ones.
+        twin = next((h for h in Q_gpu_by_vt
+                     if vt == "dense" and _group_vt(h) == vt
+                     and vt_order.get(h) is None and vt_order.get(grp) is None
+                     and _same_rows(group_rows.get(h), group_rows.get(grp))), None)
+        if twin is not None:
+            Q_gpu_by_vt[grp] = Q_gpu_by_vt[twin]
+            continue
+        if vt_order.get(grp) is None:
+            flat = torch.tensor(Q_np_by_group[grp], dtype=torch.float32, device=device)
+        else:
+            flat = _permuted_query_matrix(
+                Q_np_by_group[grp], vt_order[grp], group_rows.get(grp), device)
+            # Permuting is output-neutral only if a row's GEMM / norm bits do
+            # not depend on its position (false e.g. for MKL CPU kernels at
+            # many (d, n_q) shapes). Checked once on this device; a mismatch keeps file
+            # order.
+            ref = torch.tensor(Q_np_by_group[grp], dtype=torch.float32, device=device)
+            why = _reorder_bit_check(ref, flat, vt_order[grp], group_rows.get(grp))
+            if why is None:
+                del ref
+            else:
+                flat, vt_order[grp] = ref, None
+                row_layout[grp] = {"status": "fallback", "reason": why}
+        st_ = row_layout[grp]
+        if st_["status"] == "reordered":
+            logger.info(
+                "query rows (%s): matrix rows permuted so every search's row "
+                "subset is one contiguous block (%s); results are written in "
+                "file order", grp,
+                ", ".join(s.name for m, s in enumerate(specs) if spec_group[m] == grp))
+        elif st_["status"] == "fallback":
+            logger.warning(
+                "query rows (%s): kept file order (%s); non-contiguous subsets "
+                "index the query matrix with a gather and get no two-pass "
+                "pruning", grp, st_["reason"])
         if vt == "multivector":
             # The token matrix + offsets (device for reductions, host for the
             # block-loop bounds) + tile size, wrapped so a spec's `Q` carries
             # everything `MultiVectorBatchSlice.score` needs.
             off_cpu = np.ascontiguousarray(mv_q_offsets, dtype=np.int64)
-            Q_gpu_by_vt[vt] = MultiVectorQuery(
+            Q_gpu_by_vt[grp] = MultiVectorQuery(
                 flat, torch.tensor(off_cpu, dtype=torch.int64, device=device),
-                off_cpu, n_q, mv_query_block, cfg.params.multivector_kernel,
+                off_cpu, n_q, mv_queries_per_tile, cfg.params.multivector_kernel,
             )
         else:
-            Q_gpu_by_vt[vt] = flat
-    # How many DISTINCT metrics each vector_type carries — the same quantity
+            Q_gpu_by_vt[grp] = flat
+    # How many DISTINCT metrics each batch group carries — the same quantity
     # `_process_batch_group` gates the shared-Gram path on (its `member_idxs`
-    # is exactly this vt's spec list), computed here so a euclidean spec that
+    # is exactly this group's spec list), computed here so a euclidean spec that
     # can never share is not charged for query norms it will not read.
     vt_distinct_metrics = {
-        vt: len({s.metric for s in specs if s.vector_type == vt}) for vt in vts_needed
+        grp: len({specs[m].metric for m in range(len(specs)) if spec_group[m] == grp})
+        for grp in groups
     }
-    q_norms_by_vt: dict[str, object] = {}
+    q_norms_by_vt: dict[str, object] = {}   # per batch group
     spec_Q, spec_q_norms, spec_top_key, spec_top_enc = [], [], [], []
     spec_thr = []
     for i_spec, s in enumerate(specs):
+        grp = spec_group[i_spec]
         # Multivector cosine normalizes each TOKEN inside score() (not a
         # per-query scalar divide like dense/sparse), so it needs no `q_norms`
         # — and Q here is a MultiVectorQuery, not a tensor with .norm().
         #
         # `euclidean` (dense-only — rejected for sparse/multivector at config
         # load) takes `q_norms` ONLY when the shared-Gram derivation can
-        # actually engage for its vector_type, i.e. some sibling spec uses a
+        # actually engage for its batch group, i.e. some sibling spec uses a
         # different metric: `_scores`'s euclidean branch ignores the argument,
         # so building it for a euclidean-only run would be one O(n_q × dim)
         # reduction and an (n_q,) tensor that nothing ever reads.
         needs_q_norms = s.metric == "cosine" or (
-            s.metric == "euclidean" and vt_distinct_metrics[s.vector_type] > 1
+            s.metric == "euclidean" and vt_distinct_metrics[grp] > 1
         )
         if needs_q_norms and s.vector_type != "multivector":
-            if s.vector_type not in q_norms_by_vt:
+            if grp not in q_norms_by_vt:
+                # One norm vector per query matrix: groups sharing a matrix
+                # share its norms too.
+                shared = next((q_norms_by_vt[h] for h in q_norms_by_vt
+                               if Q_gpu_by_vt[h] is Q_gpu_by_vt[grp]), None)
                 # clamp matches F.normalize's eps — a zero query scores 0
                 # everywhere instead of NaN (and its no-overlap gate already
                 # -infs every cell anyway).
-                q_norms_by_vt[s.vector_type] = (
-                    Q_gpu_by_vt[s.vector_type].norm(dim=1).clamp_min(1e-12)
+                q_norms_by_vt[grp] = (
+                    shared if shared is not None
+                    else Q_gpu_by_vt[grp].norm(dim=1).clamp_min(1e-12)
                 )
-            spec_q_norms.append(q_norms_by_vt[s.vector_type])
+            spec_q_norms.append(q_norms_by_vt[grp])
         else:
             spec_q_norms.append(None)
-        spec_Q.append(Q_gpu_by_vt[s.vector_type])
+        spec_Q.append(Q_gpu_by_vt[grp])
         # Height is this spec's OWN query count, not the file's: with several
         # specs over a unioned queries file that is the difference between
         # sum(len(subset)) and n_specs * n_q rows of running top-K state.
@@ -6641,6 +10249,14 @@ def run_compute(
     spec_thr_ext: list = [None] * len(specs)
     thr_exchange = None
     thr_version_seen = 0
+    # Snapshot publishing (see `_publish_thresholds_impl`): the publisher,
+    # whether it runs in the background (CUDA, until a background failure),
+    # when the scan's exchange started and when the last snapshot was taken.
+    thr_snapshots = None
+    thr_snapshot_async = False
+    thr_scan_t0 = 0.0
+    thr_last_snapshot_t = float("-inf")
+    thr_last_apply_t = float("-inf")
     thr_exchange_stats: dict = {"enabled": False, "configured": bool(cfg.params.threshold_exchange)}
     # Per search: the lowered external thresholds this worker ended up pruning
     # against (host float32, -inf where none), written into its partial as the
@@ -6677,7 +10293,8 @@ def run_compute(
     def _start_threshold_exchange() -> None:
         """Constructed right before the scan's try/finally so that a failure
         in the remaining setup cannot leak its threads."""
-        nonlocal thr_exchange, thr_exchange_stats
+        nonlocal thr_exchange, thr_exchange_stats, thr_snapshots, thr_snapshot_async
+        nonlocal thr_scan_t0
         if not cfg.params.threshold_exchange:
             return
         if not num_jobs or num_jobs < 2:
@@ -6698,7 +10315,7 @@ def run_compute(
             exchange_id = _run_scope_id()
             try:
                 thr_exchange = _thresholds.ThresholdExchange(
-                    Store(cfg.output.path), exchange_id, job_rank, num_jobs,
+                    Store(cfg.output.path, s3=cfg.output.s3), exchange_id, job_rank, num_jobs,
                     {specs[m].name: (int(spec_thr[m].shape[0]),
                                      _thresholds.publish_width(specs[m].k, num_jobs))
                      for m in range(len(specs))},
@@ -6721,7 +10338,25 @@ def run_compute(
                 "publish_calls": 0, "publish_seconds_total": 0.0, "publish_seconds_max": 0.0,
                 # Hook calls that raised and were skipped (see `_thr_guarded`).
                 "apply_failures": 0, "publish_failures": 0,
+                # Per-file hook calls that did no work: the publish because the
+                # last snapshot is recent (or still in flight), the apply
+                # because no newer peer list has arrived since the last fold
+                # (unchanged) or the last fold is recent (interval).
+                "publish_skipped_interval": 0, "publish_skipped_busy": 0,
+                "apply_skipped_unchanged": 0, "apply_skipped_interval": 0,
+                # Snapshots taken: copied in the background vs on this thread.
+                "publish_snapshots_async": 0, "publish_snapshots_sync": 0,
+                "snapshot_schedule_s": [thr_exchange.snapshot_min_s,
+                                        thr_exchange.snapshot_max_s,
+                                        thr_exchange.snapshot_growth],
+                "apply_schedule_s": [thr_exchange.snapshot_min_s,
+                                     thr_exchange.apply_max_s,
+                                     thr_exchange.snapshot_growth],
             })
+            thr_snapshots = _thresholds.SnapshotPublisher(
+                thr_exchange.publish, stream=_thr_snapshot_stream(device))
+            thr_snapshot_async = _snapshot_in_background(device)
+            thr_scan_t0 = time.monotonic()
             logger.info(
                 "threshold exchange ON: rank %d/%d publishes its top-m scores per "
                 "query (m = publish width: %s) under %s/%s and prunes against the "
@@ -6770,16 +10405,46 @@ def run_compute(
         except Exception:  # noqa: BLE001 — unexpected query layout: minimum allowance
             return None
 
-    def _own_top_lists() -> list:
-        """This worker's current top-m scores per search, (h, m) float32 on
-        the device, non-finite entries (NaN/inf corpus rows, empty slots)
-        as -inf: what it publishes and what it unions with its peers."""
-        out = []
+    def _canonicalize_state() -> None:
+        """Restore reordered top-k results and thresholds to file row order.
+        Remove row mappings so later readers see the original layout.
+        Row gathers preserve values exactly."""
         for m in range(len(specs)):
-            w = thr_exchange.sizes[specs[m].name][1]
-            sc = unpack_score(spec_top_key[m])                      # (h, k)
-            sc = torch.where(torch.isfinite(sc), sc, torch.full_like(sc, float("-inf")))
-            out.append(torch.topk(sc, w, dim=1, sorted=True).values if w < sc.shape[1] else sc)
+            c = spec_to_canon[m]
+            if c is None:
+                continue
+            spec_top_key[m] = spec_top_key[m].index_select(0, c)
+            spec_top_enc[m] = spec_top_enc[m].index_select(0, c)
+            spec_thr[m] = spec_thr[m].index_select(0, c)
+            if spec_thr_ext[m] is not None:
+                spec_thr_ext[m] = spec_thr_ext[m].index_select(0, c)
+            spec_to_canon[m] = spec_to_state[m] = None
+
+    def _own_top(m: int, publish: bool = False):
+        """This worker's current top-m scores for search ``m``, (h, m) in FILE
+        row order (as on every rank), non-finite entries (NaN/inf corpus
+        rows, empty slots) as -inf: what it publishes and what it unions
+        with its peers.
+
+        float32, or with ``publish`` float16 rounded toward -inf; rows in any
+        order (only the union's k-th best is ever used). Built in row chunks
+        into one output, so the temporaries stay a chunk's size."""
+        w = thr_exchange.sizes[specs[m].name][1]
+        key = spec_top_key[m]
+        k = int(key.shape[1])
+        idx = spec_to_canon[m]
+        n = int(key.shape[0])
+        out = torch.empty((n, min(w, k)), dtype=torch.float16 if publish else torch.float32,
+                          device=key.device)
+        for r0 in range(0, n, _THR_CHUNK_ROWS):
+            r1 = min(n, r0 + _THR_CHUNK_ROWS)
+            # A slice is a view; only a reordered state gathers its rows.
+            kk = key[r0:r1] if idx is None else key.index_select(0, idx[r0:r1])
+            sc = unpack_score(kk)
+            sc = torch.where(torch.isfinite(sc), sc, float("-inf"))
+            if w < k:
+                sc = torch.topk(sc, w, dim=1, sorted=False).values
+            out[r0:r1] = _thresholds.fp16_floor_tensor(sc) if publish else sc
         return out
 
     def _thr_timed(key: str, fn, *args) -> None:
@@ -6820,31 +10485,58 @@ def run_compute(
                     key, type(exc).__name__, exc, key, exc_info=True,
                 )
 
-    def _apply_external_thresholds(file_idx: int | None = None) -> None:
+    def _apply_external_thresholds(file_idx: int | None = None, force: bool = False) -> None:
         if thr_exchange is not None:
-            _thr_guarded("apply", _apply_external_thresholds_impl, file_idx)
+            _thr_guarded("apply", _apply_external_thresholds_impl, file_idx, force)
 
-    def _publish_thresholds() -> None:
+    def _publish_thresholds(force: bool = False) -> None:
         if thr_exchange is not None:
-            _thr_guarded("publish", _publish_thresholds_impl)
+            _thr_guarded("publish", _publish_thresholds_impl, force)
 
-    def _apply_external_thresholds_impl(file_idx: int | None = None) -> None:
-        """Recompute the external bound from the peers' latest lists and this
-        worker's own current top-m (the union's k-th best), as packed keys."""
-        nonlocal thr_version_seen
+    def _apply_external_thresholds_impl(file_idx: int | None = None,
+                                        force: bool = False) -> None:
+        """Update the external top-k bound using peer snapshots and the worker's
+        current top-m scores, returning the union's k-th best as packed keys.
+
+        Recompute only when new peer data is available and apply_interval has
+        elapsed. Otherwise, retain the previous valid bound without device work
+        or host synchronization.
+
+        force bypasses both checks for the final refresh before trimming partials.
+        """
+        nonlocal thr_version_seen, thr_last_apply_t
         if thr_exchange is None:
+            return
+        if not force and thr_exchange.current_version() == thr_version_seen:
+            thr_exchange.stats["apply_skipped_unchanged"] += 1
+            return
+        now = time.monotonic()
+        if (not force and now - thr_last_apply_t
+                < thr_exchange.apply_interval(now - thr_scan_t0)):
+            thr_exchange.stats["apply_skipped_interval"] += 1
             return
         version, lists, changed = thr_exchange.latest(thr_version_seen)
         if lists is not None:
-            own = _own_top_lists()
+            thr_last_apply_t = now
             for m in range(len(specs)):
-                thr = _thresholds.union_kth(own[m], lists[specs[m].name], specs[m].k, device)
-                new_key = _thresholds.keys_from_scores(thr.cpu().numpy(), device, dim=_spec_dim(m))
-                # Never lower: the recorded applied value must be >= every key
-                # this worker ever pruned against (the lowering rounds 1-2 ulp
-                # near zero, and a peer list can be replaced by a shorter one).
-                spec_thr_ext[m] = (new_key if spec_thr_ext[m] is None
-                                   else torch.maximum(spec_thr_ext[m], new_key))
+                thr = _thresholds.union_kth(_own_top(m), lists[specs[m].name],
+                                            specs[m].k, device)
+                thr_np = thr.cpu().numpy()
+                # Stay None until some row carries a finite bound: an
+                # all -inf key means nothing to every consumer (`_thr`, the
+                # `applied_threshold` column, trim), but `None` also lets
+                # sparse block skip keep declining instead of building its
+                # tables to find no dead cell.
+                if spec_thr_ext[m] is not None or np.isfinite(thr_np).any():
+                    new_key = _thresholds.keys_from_scores(thr_np, device, dim=_spec_dim(m))
+                    if spec_to_state[m] is not None:
+                        # File order (the union above) -> this rank's state order.
+                        new_key = new_key.index_select(0, spec_to_state[m])
+                    # Never lower: the recorded applied value must be >= every key
+                    # this worker ever pruned against (the lowering rounds 1-2 ulp
+                    # near zero, and a peer list can be replaced by a shorter one).
+                    spec_thr_ext[m] = (new_key if spec_thr_ext[m] is None
+                                       else torch.maximum(spec_thr_ext[m], new_key))
                 if thr_exchange.stats["first_applied_file"] is None:
                     # -1 = before the first file (inherited at startup); "final" =
                     # first applied by the end-of-scan refresh (`trim_partials`),
@@ -6858,36 +10550,99 @@ def run_compute(
         # the next one still counts the version as newly applied.
         thr_version_seen = version
 
-    def _publish_thresholds_impl() -> None:
-        """Hand this worker's current per-query thresholds (scores only) to the
-        exchange. One D2H copy; the file write is on its threads. Always
-        handed over, never compared with the last publish first: mid-scan
-        some query's top-m changes at nearly every file boundary, so the
-        check would almost never skip, and an exact one would need a device
-        copy of every published list (h x m fp16 per search) kept resident.
-        The exchange's latest-wins hand-over and >= 1 s write spacing bound
-        the write rate; an unchanged republish costs one extra write."""
-        if thr_exchange is None:
+    def _publish_thresholds_impl(force: bool = False) -> None:
+        """Publish the worker's current per-query top-m scores to peers.
+
+        Called after each file, but snapshots are taken only when
+        snapshot_interval has elapsed. Less frequent updates loosen the
+        peers' bounds without affecting correctness.
+
+        Scores are rounded toward -inf in FP16 and published asynchronously
+        using SnapshotPublisher. New snapshots are skipped while one is in
+        flight. Repeated background failures trigger synchronous publishing;
+        device faults are re-raised.
+
+        force bypasses the interval, waits for any pending snapshot, and
+        publishes synchronously at the end of the scan.
+        """
+        nonlocal thr_snapshot_async, thr_last_snapshot_t
+        if thr_exchange is None or thr_snapshots is None:
             return
-        # The top-m lists, float16 rounded toward -inf ON the device (a
-        # published score never exceeds the real one), then one D2H copy.
-        out = {}
-        for m, lst in enumerate(_own_top_lists()):
-            x16 = lst.half()
-            lo = torch.nextafter(x16, torch.full_like(x16, float("-inf")))
-            x16 = torch.where(x16.float() > lst, lo, x16)
-            out[specs[m].name] = x16.cpu().numpy()
-        thr_exchange.publish(out)
+        st = thr_exchange.stats
+        snap = thr_snapshots
+        if force and not snap.close(timeout=_THR_SNAPSHOT_DRAIN_S):
+            # A snapshot still in flight could land after a final one and
+            # replace it with older (looser, still valid) lists; leave it as
+            # the last publish rather than race it.
+            logger.warning(
+                "threshold exchange: a background snapshot is still running "
+                "after %.0fs; skipping the final publish", _THR_SNAPSHOT_DRAIN_S)
+            return
+        err = snap.take_error()
+        if err is not None:
+            if snap.consecutive_failures >= _THR_ASYNC_MAX_FAILURES:
+                # From here on snapshots are taken on this thread.
+                thr_snapshot_async = False
+            if not force or _is_device_fault(err):
+                raise err
+            # The final publish still goes ahead; count the lost one.
+            st["publish_failures"] += 1
+            logger.warning("threshold exchange: a background publish failed "
+                           "(%s: %s)", type(err).__name__, err)
+        now = time.monotonic()
+        if not force:
+            interval = thr_exchange.snapshot_interval(now - thr_scan_t0)
+            if now - thr_last_snapshot_t < interval:
+                st["publish_skipped_interval"] += 1
+                return
+            if snap.busy:
+                st["publish_skipped_busy"] += 1
+                return
+        out = {specs[m].name: _own_top(m, publish=True) for m in range(len(specs))}
+        thr_last_snapshot_t = now
+        if not force and thr_snapshot_async and snap.submit(out):
+            st["publish_snapshots_async"] += 1
+            return
+        snap.run_inline(out)
+        st["publish_snapshots_sync"] += 1
 
 
-    # Per-spec query selectors, built once per run:
-    # `spec_qsel` indexes the vector-type score matrix; `spec_qrows` indexes the
-    # corresponding per-query filter mask. `None` means all rows; contiguous
-    # selections use slices to avoid gathers.
-    spec_qsel = [
-        _row_selector(_local_positions(spec_rows[m], vt_rows.get(specs[m].vector_type)), device)
-        for m in range(len(specs))
-    ]
+    # Build query selectors once per run. spec_qsel selects score rows,
+    # while spec_qrows selects filter rows. None means all rows;
+    # contiguous selections use slices to avoid gathers.
+    #
+    # For reordered queries, track each search's state row order and the
+    # mappings between that order and file order. No mapping is needed
+    # when the state is already in file order.
+    spec_state_rows: list = [None] * len(specs)
+    spec_to_canon: list = [None] * len(specs)
+    spec_to_state: list = [None] * len(specs)
+    spec_qsel = []
+    for m in range(len(specs)):
+        grp = spec_group[m]
+        order = vt_order.get(grp)
+        if order is None:
+            spec_qsel.append(_row_selector(
+                _local_positions(spec_rows[m], group_rows.get(grp)), device))
+            continue
+        # A whole-file search means the matrix is full height (its union is
+        # every row), so its canonical rows are all of them.
+        canon = (np.arange(n_q, dtype=np.int64) if spec_rows[m] is None
+                 else np.asarray(spec_rows[m], dtype=np.int64))
+        pos = _positions_in(canon, order, n_q)
+        to_state = np.argsort(pos, kind="stable")
+        spec_state_rows[m] = canon[to_state]
+        if not np.array_equal(to_state, np.arange(len(to_state))):
+            spec_to_state[m] = torch.from_numpy(to_state).to(device)
+            spec_to_canon[m] = torch.from_numpy(
+                np.argsort(to_state, kind="stable")).to(device)
+        # A whole-matrix search keeps `None` (no indexing at all), as today.
+        spec_qsel.append(None if spec_rows[m] is None
+                         else _row_selector(pos[to_state], device))
+        if spec_rows[m] is not None and not isinstance(spec_qsel[m], slice):
+            raise RuntimeError(
+                f"search {specs[m].name!r}: the reordered query layout did not "
+                f"give it a contiguous block")
     # Dense cosine's per-query divisor, restricted to each spec's OWN rows so it
     # lines up with the score matrix after `spec_qsel`.
     spec_cos_scale = [
@@ -7005,6 +10760,19 @@ def run_compute(
     for f in list(filter_rows):
         if f is None or not filter_is_per_query[f]:
             filter_rows[f] = None
+    # Build filters used by one reordered batch group in its query row order,
+    # keeping each search's mask rows contiguous. Shared filters stay in
+    # file order, so reordered searches gather their mask rows.
+    for f in list(filter_rows):
+        if f is None or not filter_is_per_query[f]:
+            continue
+        f_groups = {spec_group[m] for m, s in enumerate(specs) if s.filter == f}
+        order = vt_order.get(next(iter(f_groups))) if len(f_groups) == 1 else None
+        if order is None:
+            continue
+        base = filter_rows[f]
+        filter_rows[f] = (order if base is None
+                          else order[np.isin(order, np.asarray(base))])
 
     # Query-axis height of each filter mask.
     filter_n_q: dict[Filter | None, int] = {
@@ -7047,8 +10815,25 @@ def run_compute(
     # Map each spec's query rows into its filter mask's local row numbering
     spec_qrows = [
         _row_selector(_local_positions(spec_rows[m], filter_rows[specs[m].filter]), device)
+        if spec_state_rows[m] is None
+        else _row_selector(_positions_in(spec_state_rows[m],
+                                         filter_rows[specs[m].filter], n_q), device)
         for m in range(len(specs))
     ]
+    # The scoring loop maps a per-query mask into a member's rows only when the
+    # member has a query selector (`cell_mask[spec_qrows[m]]` under
+    # `qsel is not None`). A whole-matrix search on a reordered vector_type
+    # whose filter mask is NOT in that matrix's order (a filter shared with
+    # another vector_type) would have its mask applied unmapped, so give it an
+    # explicit full-height selector to force the mapping.
+    for m in range(len(specs)):
+        if (spec_state_rows[m] is None or spec_qsel[m] is not None
+                or not (filter_is_per_query.get(specs[m].filter)
+                        or filter_is_gpu_eligible.get(specs[m].filter))):
+            continue
+        q = spec_qrows[m]
+        if not (isinstance(q, slice) and q.start == 0 and q.stop == n_q):
+            spec_qsel[m] = slice(0, n_q)
     if any(r is not None for r in filter_rows.values()):
         logger.info(
             "per-query filter mask height: %s (file has %d queries)",
@@ -7059,44 +10844,76 @@ def run_compute(
             n_q,
         )
 
-    vt_spec_idxs: dict[str, list[int]] = {vt: [] for vt in vts_needed}
+    # Host-side filter state and member query-row mappings for file-level
+    # skipping of dense queries. Copy only each filter's own conditions,
+    # sharing host copies across filters with the same state.
+    fskip_states: dict[Filter, dict] = {}
+    if fskip_on:
+        host_by_state: dict[int, file_skip.HostLeafState] = {}
+        for f in distinct_filters:
+            if (f is None or not filter_is_per_query[f] or f not in gpu_query_by_filter
+                    or not any(s.filter == f and s.vector_type == "dense" for s in specs)):
+                continue
+            states = gpu_query_by_filter[f]
+            fskip_states[f] = {}
+            for c in dict.fromkeys(f.all_conditions()):
+                if c not in states:
+                    continue
+                st = states[c]
+                if id(st) not in host_by_state:
+                    host_by_state[id(st)] = file_skip.HostLeafState(st)
+                fskip_states[f][c] = host_by_state[id(st)]
+    fskip_vocab = {c: len(v) for c, v in gpu_vocabs.items()}
+    fskip_qsel_np = [
+        _selector_rows(spec_qsel[m], int(spec_thr[m].shape[0])) for m in range(len(specs))]
+    fskip_qrows_np = [
+        _selector_rows(spec_qrows[m], int(spec_thr[m].shape[0])) for m in range(len(specs))]
+
+    # Batch group -> its searches (see `_batch_group_keys`).
+    vt_spec_idxs: dict[str, list[int]] = {grp: [] for grp in groups}
     for i, s in enumerate(specs):
-        vt_spec_idxs[s.vector_type].append(i)
+        vt_spec_idxs[spec_group[i]].append(i)
 
     vt_configured_batch = {
         "dense": cfg.params.dense_batch_size,
         "sparse": cfg.params.sparse_batch_size,
-        "multivector": mv_batch_size,  # already merged with the token-budget derivation
+        "multivector": mv_docs_per_slice,  # derived from multivector_budget_mib
     }
+    # Per batch group: the whole file, or the union of its filters' rows.
     has_baseline: dict[str, bool] = {}
-    vt_batch_size: dict[str, int | None] = {}
-    vt_union_filters: dict[str, list[Filter]] = {}
-    for vt, idxs in vt_spec_idxs.items():
-        # Front B: a per-query filter no longer forces the whole file — see
-        # keeps[f]'s row-level union for a per-query filter (built in the
-        # reader thread below) and _row_union_from_gpu_leaves's docstring.
-        has_baseline[vt] = any(_is_unfiltered(specs[i].filter) for i in idxs)
-        # Every search of this vector_type shares one batch grid regardless of
-        # which branch below applies, so k_floor spans ALL of them, not just a
-        # same-filter subset — see _resolve_vt_batch_size's docstring.
-        k_floor = max(specs[i].k for i in idxs)
+    vt_batch_size: dict[str, int | None] = {}     # per vector type
+    vt_union_filters: dict[str, list[Filter]] = {}  # per batch group
+    for vt in vts_needed:
+        # Every search of this vector_type slices the corpus with one batch
+        # size, so k_floor spans ALL of them, not just a same-filter subset
+        # — see _resolve_vt_batch_size's docstring.
+        k_floor = max(s.k for s in specs if s.vector_type == vt)
         vt_batch_size[vt] = _resolve_vt_batch_size(vt_configured_batch[vt], k_floor, vt,
                                                    device)
-        if has_baseline[vt]:
+    for grp, idxs in vt_spec_idxs.items():
+        # Front B: a per-query filter no longer forces the whole file — see
+        # keeps[f]'s row-level union for a per-query filter (built in the
+        # scan's build stage below) and _row_union_from_gpu_leaves's docstring.
+        has_baseline[grp] = any(_is_unfiltered(specs[i].filter) for i in idxs)
+        bs = vt_batch_size[_group_vt(grp)]
+        if has_baseline[grp]:
             logger.info(
                 "vector_type=%r: %d search(es) share one full-file batch pass (batch_size=%s)",
-                vt, len(idxs), vt_batch_size[vt],
+                grp, len(idxs), bs,
             )
         else:
-            vt_union_filters[vt] = list(dict.fromkeys(spec_filter[i] for i in idxs))
+            vt_union_filters[grp] = list(dict.fromkeys(spec_filter[i] for i in idxs))
             logger.info(
                 "vector_type=%r: no unfiltered search — %d search(es) share one batch pass "
                 "over the union of %d distinct filter(s) (batch_size=%s)",
-                vt, len(idxs), len(vt_union_filters[vt]), vt_batch_size[vt],
+                grp, len(idxs), len(vt_union_filters[grp]), bs,
             )
     # Keep the sparse dense-swap decision fixed for the run using the resolved batch size.
     sparse_q_cache.batch_size = vt_batch_size.get("sparse")
     sparse_q_cache.sparse_chunk = cfg.params.sparse_chunk
+    sparse_q_cache.kernel = cfg.params.sparse_kernel
+    from nova_bf import sparse_posting_triton as _sp_policy
+    _sp_policy.set_policy(cfg.params.sparse_kernel)
     # Only a filter that actually appears in SOME vt's union ever reaches
     # _union_keep (a filter whose vt has has_baseline=True never does) — so
     # only these need the per-file row-level union computed at all (Front B).
@@ -7118,9 +10935,11 @@ def run_compute(
     # (meaning no memory-bounding is wanted either), so coalescing is
     # skipped then too, rather than accumulating an unbounded number of
     # files before ever flushing.
-    coalesce_eligible_vts: set[str] = {
-        vt for vt in vt_union_filters
-        if vt_batch_size[vt] is not None and not any(filter_is_per_query[f] for f in vt_union_filters[vt])
+    dense_groups = [grp for grp in groups if _group_vt(grp) == "dense"]
+    coalesce_eligible_vts: set[str] = {   # batch groups
+        grp for grp in vt_union_filters
+        if vt_batch_size[_group_vt(grp)] is not None
+        and not any(filter_is_per_query[f] for f in vt_union_filters[grp])
     }
 
     # Prefetch corpus files with a POOL of reader threads so many S3 GETs are in
@@ -7285,47 +11104,16 @@ def run_compute(
         if s.filter
         for c in s.filter.fields()
     })
+    # {field: [search names]} for the per-file column checks' messages.
+    filter_users = filters_mod.filter_field_users(
+        [(s.name, s.filter) for s in specs if s.filter is not None])
 
     corpus_date_fmts = normalize_date_fields(cfg.corpus.date_fields)
 
-    read_cols = list(dict.fromkeys(
-        ([dense_col] if "dense" in vts_needed else [])
-        + ([sparse_col] if "sparse" in vts_needed else [])
-        + ([multivector_col] if "multivector" in vts_needed else [])
-        + ([id_col] if id_col else [])
-        + filter_cols
-    ))
-    # Optional read-phase profiling, grouped by column shape/type so timings remain 
-    # meaningful across corpora with different column names.
-    read_timing = profiling.read_timing_on()
-    # rust_fetch dense read path (params.rust_fetch_dense; see io.py). Read timing
-    # keeps the pyarrow path: it exists to profile THAT path's stages.
-    # Only when the dense column plays no other role (id / filter / another
-    # vector type would need it from the pyarrow table too).
-    use_native_dense = (
-        "dense" in vts_needed and rust_fetch_dense_enabled() and not read_timing
-        and read_cols.count(dense_col) == 1
-        and dense_col not in ([id_col] if id_col else []) + filter_cols
-        and dense_col not in (
-            ([sparse_col] if "sparse" in vts_needed else [])
-            + ([multivector_col] if "multivector" in vts_needed else []))
-    )
-    if use_native_dense:
-        logger.info("dense corpus column %r: rust_fetch read path (params.rust_fetch_dense)", dense_col)
-    # Native DOWNLOAD (pyarrow still decodes) for the columns pyarrow reads
-    # (params.rust_fetch_columns; see Store.read_columns_fetched).
-    use_native_fetch = rust_fetch_columns_enabled() and not read_timing
-    if use_native_fetch:
-        logger.info("corpus columns read by pyarrow: rust_fetch download (params.rust_fetch_columns)")
-    read_col_groups = {
-        "dense": [dense_col] if "dense" in vts_needed else [],
-        "sparse": [sparse_col] if "sparse" in vts_needed else [],
-        "multivector": [multivector_col] if "multivector" in vts_needed else [],
-        "text": [c for c in filter_cols if c in ("text", "url")],
-        "other": [c for c in read_cols
-                  if c not in (dense_col, sparse_col, multivector_col)
-                  and c not in ("text", "url")],
-    } if read_timing else None
+    (read_cols, read_timing, use_native_dense, use_native_sparse, use_native_multivector,
+     use_native_fetch, read_col_groups) = (
+        _corpus_read_columns(vts_needed, dense_col, sparse_col, multivector_col,
+                             id_col, filter_cols))
     # HERE, not in `profiling.configure()`: that runs after the reader threads
     # start, so resetting there discards timings files have already reported
     # (measured: 82% of the split silently lost, and no test catches it).
@@ -7354,323 +11142,416 @@ def run_compute(
         max_workers=cpu_n, thread_name_prefix="bf-scan",
     )
 
-    # Shut down the shared filter pool on any scan exit; wait for in-flight tasks
-    # because they may still be writing into arrays owned by this process.
-    rank_thread = id_rank.get("thread")
-    if rank_thread is not None:
-        rank_thread.start()
+    # The setup phase: compile every Triton kernel version the scan will use,
+    # before the scan (and its clock) starts; timed apart from the scan as
+    # `setup_s` (see `nova_bf.precompile`).
+    setup_t0 = time.perf_counter()
+    if _setup_phase_runs(device):
+        try:
+            pc_plan = _precompile_plan(specs, spec_Q, spec_rows, n_q, vt_batch_size,
+                                       cfg=cfg, device=device,
+                                       mv_docs_per_slice=mv_docs_per_slice,
+                                       spec_q_norms=spec_q_norms, spec_qsel=spec_qsel,
+                                       spec_cos_scale=spec_cos_scale, spec_thr=spec_thr,
+                                       spec_qrows=spec_qrows, filter_n_q=filter_n_q,
+                                       gpu_query_by_filter=gpu_query_by_filter)
+            pc_error = None
+        except Exception as exc:  # noqa: BLE001 - the scan compiles as it would without it
+            logger.warning("precompile: could not plan the run (%s: %s); kernels "
+                           "compile during the scan", type(exc).__name__, exc)
+            pc_plan = _precompile.RunPlan(searches=[], device=device)
+            pc_error = f"{type(exc).__name__}: {exc}"
+        _precompile.prepare(cfg, device, pc_plan, plan_error=pc_error)
+    setup_secs = time.perf_counter() - setup_t0
+
+    # The buffers natively decoded dense files land in, reused file after
+    # file and, when this scan ends normally, by the process's next scan (see
+    # `nova_bf.host_pool`); handed back or closed in the scan's `finally`.
+    # Fetched before the clock resumes, so replacing or trimming a pool kept
+    # from an earlier scan is not timed.
+    dense_pool = dense_pool_key = None
+    # Buffers for the filtered dense group's compacted rows when a scan holds
+    # both dense groups (`DenseCorpusBatch.compact_copy`): one per file that
+    # can be in flight, as for the file buffers, made for this scan only.
+    compact_pool = None
+    sparse_pool = None
+    scan_ok = False
+    # The `per-file-extra` line's state; made in the scan's `try`, closed in
+    # its `finally`.
+    fstats = None
     try:
+        dense_pool, dense_pool_key = _dense_host_pool(
+            io_workers, device, "dense" in vts_needed and use_native_dense)
+        if dense_pool is not None and DENSE_FILTERED_GROUP in dense_groups:
+            from nova_bf.host_pool import DenseHostPool
+
+            # Yields to the file pool: when memory is short the compacted
+            # rows fall back to pageable memory, never the file pool (whose
+            # refusal stops the run) is refused because of them.
+            compact_pool = DenseHostPool(_dense_pool_count(io_workers),
+                                         cudart=dense_pool.cudart, yield_to=dense_pool)
+        from nova_bf import sparse_host_pool
+        # Only whole-file sparse batches are served from the pool: a scan
+        # whose sparse searches are all filtered compacts every file first.
+        _native_remap_reset()
+        sparse_pool = sparse_host_pool.make_pool(
+            io_workers, device,
+            "sparse" in vts_needed and bool(has_baseline.get("sparse")),
+            "no sparse search" if "sparse" not in vts_needed
+            else "every sparse search is filtered (files are compacted)")
+        # Timing hook (observe only): the scan's corpus readers start below.
+        if hooks_started:
+            hooks.resume()
+        else:
+            hooks.corpus_start()
+        _precompile.start_scan()
+        # Shut down the shared filter pool on any scan exit; wait for in-flight tasks
+        # because they may still be writing into arrays owned by this process.
+        rank_thread = id_rank.get("thread")
+        if rank_thread is not None:
+            rank_thread.start()
+    except BaseException:
+        # The scan's own `finally` below does this from here on.
+        try:
+            _precompile.finish()
+        finally:
+            try:
+                if sparse_pool is not None:
+                    sparse_host_pool.finish_pool(sparse_pool, False, _device_sync(device))
+            finally:
+                if compact_pool is not None:
+                    compact_pool.close()        # no buffer was handed out yet
+                if dense_pool is not None:
+                    _finish_dense_host_pool(dense_pool, dense_pool_key, False, device)
+        raise
+    try:
+        from nova_bf import sparse_block_skip as _sbs_stats
+        fstats = file_stats.FileStats(
+            device, specs, rust_fetch_fetch_stats, rust_fetch_decode_stats,
+            {"file_skip": file_skip.counters, "block_skip": _sbs_stats.counters,
+             "mv_prune": mv_prune_counters, "feed": feed_wait_counters,
+             "host_pool": dense_pool.counters_snapshot if dense_pool is not None else dict})
         _start_threshold_exchange()
-        work: Queue = Queue()
-        for item in mine:
-            work.put(item)
-        fq: Queue = Queue(maxsize=io_workers * 2)
+        # The files to read, the `2 * io_workers` window of files in flight (read
+        # start through consume, including files waiting for or in the
+        # filter-build stage) and the queue readers hand finished files to.
+        sr = _ScanReads(mine, io_workers)
+        fq = sr.fq
+        rd = _CorpusRead(
+            cstore=cstore, vts_needed=vts_needed, dense_col=dense_col,
+            sparse_col=sparse_col, multivector_col=multivector_col, id_col=id_col,
+            filter_cols=filter_cols, filter_users=filter_users, read_cols=read_cols,
+            read_col_groups=read_col_groups, read_timing=read_timing,
+            use_native_dense=use_native_dense, use_native_fetch=use_native_fetch,
+            use_native_sparse=use_native_sparse, use_native_multivector=use_native_multivector,
+            corpus_date_fmts=corpus_date_fmts, need_sparse_norms=need_sparse_norms,
+            sparse_q_nonneg=sparse_q_nonneg, sparse_q_min_pos=sparse_q_min_pos,
+            query_vocab=query_vocab, query_vocab_lut=query_vocab_lut,
+            dense_pool=dense_pool, sparse_pool=sparse_pool)
+        _scan_read_ahead(rd, mine)
 
-        # `pending` is unbounded, so the queue size alone cannot bound memory while
-        #  waiting for an earlier file. Hold a permit from read start through consume
-        #  to cap the entire in-flight pipeline at `2 * io_workers` files.
-        window = Semaphore(io_workers * 2)
+        # Separate reading and filtering so downloads continue during filter
+        # evaluation and compaction. Without filters, the reader builds inline.
+        # `build_q` is unbounded because the window already limits pending files.
+        build_q: Queue | None = (
+            Queue() if any(f is not None for f in distinct_filters) else None)
+        # Readers acquire a permit before downloading and release it after compaction.
+        # Allow io_workers plus 50% extra permits to keep downloads running while
+        # bounding the memory held by uncompacted files. Build threads never wait
+        # for permits.
+        uncompacted: Semaphore | None = (
+            Semaphore(io_workers + (io_workers + 1) // 2)
+            if build_q is not None else None)
 
-        def reader():
-            while True:
-                window.acquire()
-                try:
-                    gidx, f = work.get_nowait()
-                except Empty:
-                    window.release()
-                    return
-                # Propagate reader failures through the queue so the consumer does not block
-                # forever waiting for a file whose reader thread exited.
-                try:
-                    t0 = time.perf_counter()
-                    # Optional per-file read timing
-                    rt: dict | None = None
-                    # Native dense path (opt-in, see io.py): the dense column
-                    # arrives already decoded; pyarrow reads only the OTHER
-                    # columns (projected -- never a whole-file ranged GET,
-                    # which would re-buy the dense bytes). None = fall back.
-                    native = (
-                        cstore.read_dense_versioned(f.read_path, dense_col)
-                        if use_native_dense else None
+        def _release_once(sem: Semaphore):
+            done = [False]
+
+            def release() -> None:
+                if not done[0]:
+                    done[0] = True
+                    sem.release()
+            return release
+
+        # Whether packed text masks will be built by the text bits kernels
+        # (CUDA, kernels on, packed per-query masks): only then are their
+        # per-file launch lists worth building ahead.
+        warm_text_bits = (text_bits_triton.kernel_ok(device)
+                            and pq_mask.mode(device) == "packed")
+
+        def _build_file(state: list, release_uncompacted=None) -> None:
+            # The filter-build stage for one read file: filters, leaf arrays,
+            # batches and compaction, then the hand-off to the consumer. `state`
+            # is emptied first so this frame holds the only references and can
+            # drop the table before compaction.
+            gidx, f, table, arrs, ids, n_rows_file, rsec = state
+            state.clear()
+            t1 = time.perf_counter()
+            # Evaluate each distinct filter once per file. With the lazy combine on,
+            # every per-query filter comes back as a `FilterPlan` for the GPU; legacy
+            # routing gives `PackedRowMask`s, and GPU-eligible filters there keep only
+            # a row-union mask here when compaction needs one.
+            n_rows = n_rows_file
+            if n_rows > MAX_ROWS_PER_FILE:
+                raise ValueError(
+                    f"{f.key} has {n_rows} rows, exceeding MAX_ROWS_PER_FILE="
+                    f"{MAX_ROWS_PER_FILE}; encoded row ids (gidx * MAX_ROWS_PER_FILE "
+                    f"+ row) would collide with the next file's rows"
+                )
+            keeps: dict[Filter | None, np.ndarray | None] = {}
+            leaf_arrays: dict[FilterCondition, np.ndarray] = {}
+
+            # CPU-fallback filters can run concurrently. Use a private outer pool so tasks
+            # waiting on the shared scan pool cannot deadlock that same pool.
+            # With the lazy combine on, EVERY filter goes through `evaluate`
+            # (per-query ones come back as a `FilterPlan` / `TextPart`
+            # for the GPU); off, GPU-eligible filters keep `_gpu_evaluate`.
+            cpu_fallback_filters = [
+                f for f in distinct_filters
+                if f is not None and (use_combo or not filter_is_gpu_eligible[f])
+            ]
+            # one mask per static condition per file, shared by all filters
+            static_cache: dict = {}
+            if len(cpu_fallback_filters) > 1:
+                with ThreadPoolExecutor(max_workers=len(cpu_fallback_filters)) as pool:
+                    masks = list(pool.map(
+                        lambda f: evaluate(f, table, filter_query_vals[f],
+                                           filter_pool, filter_text_prep.get(f),
+                                           combo=use_combo, static_cache=static_cache,
+                                           parts_budget=cfg.params.combo_parts_max_bytes),
+                        cpu_fallback_filters,
+                    ))
+            else:
+                masks = [evaluate(f, table, filter_query_vals[f], filter_pool,
+                                  filter_text_prep.get(f), combo=use_combo,
+                                  static_cache=static_cache,
+                                  parts_budget=cfg.params.combo_parts_max_bytes)
+                         for f in cpu_fallback_filters]
+            for f, mask in zip(cpu_fallback_filters, masks):
+                # Warm each plan's text-part row union here, on the build thread:
+                # the GPU thread then skips empty slices on the host
+                # without a sync.
+                if isinstance(mask, FilterPlan):
+                    for part in mask.masks():
+                        part.union_packed()
+                        # and the text bits kernels' per-file launch lists,
+                        # when they will run
+                        if warm_text_bits:
+                            _text_bits_host(part)
+                keeps[f] = mask
+
+            # GPU-eligible filters share/deduplicate corpus leaf arrays.
+            for f in distinct_filters:
+                if f is None:
+                    keeps[f] = None
+                elif isinstance(keeps.get(f), FilterPlan):
+                    # its per-query structured conditions run on the GPU
+                    plan = keeps[f]
+                    for cond in f.all_conditions():
+                        if _is_pq_struct(cond) and cond not in leaf_arrays:
+                            leaf_arrays[cond] = _corpus_leaf_array(
+                                cond, table, gpu_vocabs.get(cond),
+                                gpu_vocab_luts.get(cond),
+                            )
+                    if f in filters_needing_row_union:
+                        # superset of what the structured must side admits
+                        # (static rows are already in the plan)
+                        plan.struct_union = _row_union_from_gpu_leaves(
+                            f, leaf_arrays, query_filter_vals, n_rows, include_static=False)
+                elif filter_is_gpu_eligible[f]:
+                    for cond in f.all_conditions():
+                        if cond not in leaf_arrays:
+                            leaf_arrays[cond] = _corpus_leaf_array(
+                                cond, table, gpu_vocabs.get(cond),
+                                gpu_vocab_luts.get(cond),
+                            )
+                    if f in filters_needing_row_union:
+                        union = _row_union_from_gpu_leaves(f, leaf_arrays, query_filter_vals, n_rows)
+                        keeps[f] = union if union is not None else np.ones(n_rows, dtype=bool)
+
+            # File-level dead-query skip: which of each filter's queries could
+            # match some row of this file, from the leaf arrays just built (no
+            # extra reads; the file is read and decoded the same either way).
+            file_live: dict = {}
+            if fskip_states:
+                summaries: dict = {}
+                for f, states in fskip_states.items():
+                    lv = _file_live(f, keeps.get(f), leaf_arrays, states, fskip_vocab,
+                                    filter_n_q[f], filter_is_gpu_eligible[f], summaries)
+                    if lv is not None:
+                        file_live[f] = lv
+                summaries = None
+
+            # Drop raw table references before compaction/next-file blocking.
+            table = masks = mask = None
+
+            # Build per-vector-type batches and compact filtered-only types in the build
+            # stage. `raw_stats` records pre-compaction work; `batch_orig_rows` maps
+            # compacted rows back to true file rows.
+            batches: dict[str, object] = {}
+            raw_stats: dict[str, tuple[int, int]] = {}
+            batch_orig_rows: dict[str, np.ndarray | None] = {}
+            if "dense" in vts_needed:
+                # Compacted in place, in its pool buffer when it has one.
+                b = DenseCorpusBatch(arrs["dense"], arrs.pop("dense_buffer", None))
+                # Report float32-equivalent bytes because scoring always uses float32.
+                raw_stats["dense"] = (
+                    b.n_rows, int(b.arr.shape[0]) * int(b.arr.shape[1]) * 4,
+                )
+                # With two dense batch groups the unfiltered one scores the
+                # whole file, so the filtered one compacts without moving rows
+                # within the shared array (`compact_copy`).
+                for grp in dense_groups:
+                    if has_baseline[grp]:
+                        batches[grp], batch_orig_rows[grp] = b, None
+                    else:
+                        keep = _union_keep(vt_union_filters[grp], keeps, n_rows)
+                        batches[grp], batch_orig_rows[grp] = (
+                            b.compact(keep) if len(dense_groups) == 1
+                            else b.compact_copy(keep, compact_pool))
+                keep = None
+            if "multivector" in vts_needed:
+                mv_offsets, mv_flat = arrs["multivector"]
+                b = MultiVectorCorpusBatch(mv_offsets, mv_flat)
+                raw_stats["multivector"] = (b.n_rows, b.nbytes)
+                if has_baseline["multivector"]:
+                    batches["multivector"], batch_orig_rows["multivector"] = b, None
+                else:
+                    batches["multivector"], batch_orig_rows["multivector"] = b.compact(
+                        _union_keep(vt_union_filters["multivector"], keeps, n_rows)
                     )
-                    native_dense, native_etag = native if native is not None else (None, None)
-                    if read_timing:
-                        table, rt = profiling.fetch_and_decode(
-                            cstore, f.read_path, read_cols, read_col_groups)
-                    elif native_dense is not None:
-                        rest_cols = [c for c in read_cols if c != dense_col]
-                        table = None
-                        fetch_pinned = False
-                        if rest_cols:
-                            # Native download pinned to the SAME version as the
-                            # dense read (None if that version is gone).
-                            fetched = (cstore.read_columns_fetched(f.read_path, rest_cols,
-                                                                   etag=native_etag)
-                                       if use_native_fetch else None)
-                            if fetched is not None:
-                                table, fetch_pinned = fetched[0], True
-                            else:
-                                table = cstore.read_columns(f.read_path, rest_cols, ranged=False)
-                            # Never keep a second reference to the table: the
-                            # reader drops it before compaction (peak memory).
-                            fetched = None
-                        if (table is not None and not fetch_pinned
-                                and not cstore.same_version(f.read_path, native_etag)):
-                            # Rewritten between the two reads: never pair one
-                            # version's ids/filters with another's vectors.
-                            # Read everything again in ONE pyarrow read.
-                            logger.warning("%s changed during the read; re-reading it with "
-                                           "pyarrow", f.key)
-                            native_dense = None
-                            table = cstore.read_columns(f.read_path, read_cols)
-                        if (table is not None and native_dense is not None
-                                and len(table) != native_dense.shape[0]):
-                            raise ValueError(
-                                f"{f.key}: native dense read gave {native_dense.shape[0]} "
-                                f"rows but the other columns have {len(table)}"
-                            )
-                    else:
-                        fetched = (cstore.read_columns_fetched(f.read_path, read_cols)
-                                   if use_native_fetch else None)
-                        table = (fetched[0] if fetched is not None
-                                 else cstore.read_columns(f.read_path, read_cols))
-                        fetched = None  # see above: no second reference to the table
+            if "sparse" in vts_needed:
+                sp_offsets, sp_idx, sp_val, sp_norms, sp_gate = arrs["sparse"]
+                b = SparseCorpusBatch(
+                    sp_offsets, sp_idx, sp_val, sp_norms, query_vocab, need_sparse_norms,
+                    sp_gate, sparse_q_cache,
+                )
+                b.value_range = arrs.get("sparse_value_range")
+                sparse_buf = arrs.pop("sparse_buffer", None)
+                if sparse_buf is not None:
+                    b.attach_buffer(sparse_buf, arrs.pop("sparse_pool_offsets"))
+                raw_stats["sparse"] = (b.n_rows, b.nbytes)
+                if has_baseline["sparse"]:
+                    batches["sparse"], batch_orig_rows["sparse"] = b, None
+                else:
+                    batches["sparse"], batch_orig_rows["sparse"] = b.compact(
+                        _union_keep(vt_union_filters["sparse"], keeps, n_rows)
+                    )
+                    if sparse_buf is not None:
+                        # The compacted batch has arrays of its own.
+                        sparse_buf.release()
+                sparse_buf = None
+            # This frame's raw table and uncompacted vectors are dropped now, so a
+            # reader may start another download. When an unfiltered search shares
+            # a vector type (`has_baseline`), its batch is the whole file and is
+            # not compacted; such files are then bounded by `window` alone.
+            arrs = b = mv_offsets = mv_flat = None
+            sp_offsets = sp_idx = sp_val = sp_norms = sp_gate = None
+            if release_uncompacted is not None:
+                release_uncompacted()
+            # `filter_secs` includes both filter evaluation and compaction, but not
+            # the time the file waited for a build thread.
+            t2 = time.perf_counter()
 
-                    # Normalize declared datetime columns before any filter reads them.
-                    ts = time.perf_counter()
-                    if table is not None:
-                        table = convert_table_date_columns(table, corpus_date_fmts)
-                    if rt is not None:
-                        rt["dates"] = time.perf_counter() - ts
+            fq.put((gidx, batches, batch_orig_rows, raw_stats, ids, keeps, leaf_arrays,
+                    n_rows, rsec, t2 - t1, file_live))
+            arrs = batches = batch_orig_rows = raw_stats = None
+            keeps = leaf_arrays = ids = b = union = file_live = None
 
-                    # Decode each vector type once per file and share it across its specs.
-                    arrs: dict[str, object] = {}
-                    ts = time.perf_counter()
-                    if "dense" in vts_needed:
-                        arrs["dense"] = (native_dense if native_dense is not None
-                                         else dense_to_2d(table[dense_col]))
-                    native_dense = None
-                    if rt is not None:
-                        # Recorded only when the stage RAN
-                        if "dense" in vts_needed:
-                            rt["dense_cast"] = time.perf_counter() - ts
-                        ts = time.perf_counter()
-                    if "multivector" in vts_needed:
-                        arrs["multivector"] = multivector_to_ragged(table[multivector_col])
-                        if rt is not None:
-                            rt["multivector_cast"] = time.perf_counter() - ts
-                    if rt is not None:
-                        ts = time.perf_counter()
-                    if "sparse" in vts_needed:
-                        # Time sparse decode, norms/gate, and vocab remap separately.
-                        sp_offsets, sp_idx, sp_val = sparse_to_coo_parts(table[sparse_col])
-                        if rt is not None:
-                            rt["sparse_decode"] = time.perf_counter() - ts
-                            ts = time.perf_counter()
-                        # Norms/gate use the original, unremapped sparse values.
-                        sp_norms = _sparse_file_norms(sp_offsets, sp_idx, sp_val) if need_sparse_norms else None
-                        if rt is not None:
-                            rt["sparse_norms"] = time.perf_counter() - ts
-                            ts = time.perf_counter()
-                        sp_gate = _zero_gate_file_ok(sp_val, sparse_q_nonneg, sparse_q_min_pos)
-                        if rt is not None:
-                            rt["sparse_gate"] = time.perf_counter() - ts
-                            ts = time.perf_counter()
-                        sp_offsets, sp_idx, sp_val = _remap_sparse_file(
-                            sp_offsets, sp_idx, sp_val, query_vocab, query_vocab_lut
-                        )
-                        arrs["sparse"] = (sp_offsets, sp_idx, sp_val, sp_norms, sp_gate)
-                        if rt is not None:
-                            rt["sparse_remap"] = time.perf_counter() - ts
-                    if rt is not None:
-                        ts = time.perf_counter()
+        gates = _ReadGates(io_workers, rd.read_ahead)
+        readers_lock = Lock()
+        readers_left = [gates.threads]
 
-                    # Keep IDs contiguous and aligned with `arrs`.
-                    ids = table[id_col].combine_chunks() if id_col else None
-                    if rt is not None:
-                        rt["ids"] = time.perf_counter() - ts
+        def reader(i):
+            try:
+                _read_files(i)
+            finally:
+                # The LAST reader to finish, however it finished, queues one end
+                # marker per build thread. Markers then come after every file, so
+                # all build threads stay busy until the queue is drained, rather
+                # than idle ones leaving while the last files are still queued.
+                if build_q is not None:
+                    with readers_lock:
+                        readers_left[0] -= 1
+                        last = readers_left[0] == 0
+                    if last:
+                        for _ in range(io_workers):
+                            build_q.put(None)
 
-                    # Keep only filter columns; vector/ID data is already retained elsewhere.
-                    # `table` is None only on the native path with no other
-                    # columns to read (no ids, filters or other vector types).
-                    n_rows_file = len(table) if table is not None else int(arrs["dense"].shape[0])
-                    ts = time.perf_counter()
-                    if filter_cols:
-                        table = table.select(filter_cols)
-                    if rt is not None:
-                        rt["select"] = time.perf_counter() - ts
-                    t1 = time.perf_counter()
-                    if rt is not None:
-                        rt["rows"] = n_rows_file
-                        rt["total"] = t1 - t0
-                        profiling.read_split_add({k: v for k, v in rt.items()
-                                         if k not in ("rows",)})
-                        mb = rt["bytes"] / 1e6
-
-                        # Build stage logging from the shared field list so instrumentation stays
-                        # in sync when stages are added or split.
-                        stages = " ".join(
-                            f"{k}={rt[k]:.3f}s" for k in profiling.READ_SPLIT_FIELDS
-                            if k in rt
-                        )
-                        logger.info(
-                            "read-split file=%s rows=%d MB=%.0f total=%.3fs "
-                            "(includes the per-column-group RE-READS below, which "
-                            "is why the stages do not sum to it) | fetch %s | %s | "
-                            "group re-reads: %s",
-                            f.key.rsplit("/", 1)[-1], n_rows_file, mb, rt["total"],
-                            ("ranged" if rt.get("fetch_mode")
-                             else "single-stream") + f" {mb / max(rt['fetch'], 1e-9):.0f} MB/s",
-                            stages,
-                            " ".join(
-                                f"{k[len('decode_parquet_'):]}={v:.3f}s"
-                                for k, v in sorted(rt.items())
-                                if k.startswith("decode_parquet_")
-                            ) or "none",
-                        )
-                    # Evaluate each distinct filter once per file. With the lazy combine on,
-                    # every per-query filter comes back as a `FilterPlan` for the GPU; legacy
-                    # routing gives `PackedRowMask`s, and GPU-eligible filters there keep only
-                    # a row-union mask here when compaction needs one.
-                    n_rows = n_rows_file
-                    if n_rows > MAX_ROWS_PER_FILE:
-                        raise ValueError(
-                            f"{f.key} has {n_rows} rows, exceeding MAX_ROWS_PER_FILE="
-                            f"{MAX_ROWS_PER_FILE}; encoded row ids (gidx * MAX_ROWS_PER_FILE "
-                            f"+ row) would collide with the next file's rows"
-                        )
-                    keeps: dict[Filter | None, np.ndarray | None] = {}
-                    leaf_arrays: dict[FilterCondition, np.ndarray] = {}
-
-                    # CPU-fallback filters can run concurrently. Use a private outer pool so tasks
-                    # waiting on the shared scan pool cannot deadlock that same pool.
-                    # With the lazy combine on, EVERY filter goes through `evaluate`
-                    # (per-query ones come back as a `FilterPlan` / `TextPart`
-                    # for the GPU); off, GPU-eligible filters keep `_gpu_evaluate`.
-                    cpu_fallback_filters = [
-                        f for f in distinct_filters
-                        if f is not None and (use_combo or not filter_is_gpu_eligible[f])
-                    ]
-                    # one mask per static condition per file, shared by all filters
-                    static_cache: dict = {}
-                    if len(cpu_fallback_filters) > 1:
-                        with ThreadPoolExecutor(max_workers=len(cpu_fallback_filters)) as pool:
-                            masks = list(pool.map(
-                                lambda f: evaluate(f, table, filter_query_vals[f],
-                                                   filter_pool, filter_text_prep.get(f),
-                                                   combo=use_combo, static_cache=static_cache,
-                                                   parts_budget=cfg.params.combo_parts_max_bytes),
-                                cpu_fallback_filters,
-                            ))
-                    else:
-                        masks = [evaluate(f, table, filter_query_vals[f], filter_pool,
-                                          filter_text_prep.get(f), combo=use_combo,
-                                          static_cache=static_cache,
-                                          parts_budget=cfg.params.combo_parts_max_bytes)
-                                 for f in cpu_fallback_filters]
-                    for f, mask in zip(cpu_fallback_filters, masks):
-                        # Warm each plan's text-part row union here, on the reader:
-                        # the GPU thread then skips empty slices on the host
-                        # without a sync.
-                        if isinstance(mask, FilterPlan):
-                            for part in mask.masks():
-                                part.union_packed()
-                        keeps[f] = mask
-
-                    # GPU-eligible filters share/deduplicate corpus leaf arrays.
-                    for f in distinct_filters:
-                        if f is None:
-                            keeps[f] = None
-                        elif isinstance(keeps.get(f), FilterPlan):
-                            # its per-query structured conditions run on the GPU
-                            plan = keeps[f]
-                            for cond in f.all_conditions():
-                                if _is_pq_struct(cond) and cond not in leaf_arrays:
-                                    leaf_arrays[cond] = _corpus_leaf_array(
-                                        cond, table, gpu_vocabs.get(cond),
-                                        gpu_vocab_luts.get(cond),
-                                    )
-                            if f in filters_needing_row_union:
-                                # superset of what the structured must side admits
-                                # (static rows are already in the plan)
-                                plan.struct_union = _row_union_from_gpu_leaves(
-                                    f, leaf_arrays, query_filter_vals, n_rows, include_static=False)
-                        elif filter_is_gpu_eligible[f]:
-                            for cond in f.all_conditions():
-                                if cond not in leaf_arrays:
-                                    leaf_arrays[cond] = _corpus_leaf_array(
-                                        cond, table, gpu_vocabs.get(cond),
-                                        gpu_vocab_luts.get(cond),
-                                    )
-                            if f in filters_needing_row_union:
-                                union = _row_union_from_gpu_leaves(f, leaf_arrays, query_filter_vals, n_rows)
-                                keeps[f] = union if union is not None else np.ones(n_rows, dtype=bool)
-
-                    # Drop raw table references before compaction/next-file blocking.
-                    table = masks = mask = None
-
-                    # Build per-vector-type batches and compact filtered-only types in reader
-                    # threads. `raw_stats` records pre-compaction work; `batch_orig_rows` maps
-                    # compacted rows back to true file rows.
-                    batches: dict[str, object] = {}
-                    raw_stats: dict[str, tuple[int, int]] = {}
-                    batch_orig_rows: dict[str, np.ndarray | None] = {}
-                    if "dense" in vts_needed:
-                        b = DenseCorpusBatch(arrs["dense"])
-                        # Report float32-equivalent bytes because scoring always uses float32.
-                        raw_stats["dense"] = (
-                            b.n_rows, int(b.arr.shape[0]) * int(b.arr.shape[1]) * 4,
-                        )
-                        if has_baseline["dense"]:
-                            batches["dense"], batch_orig_rows["dense"] = b, None
-                        else:
-                            batches["dense"], batch_orig_rows["dense"] = b.compact(
-                                _union_keep(vt_union_filters["dense"], keeps, n_rows)
-                            )
-                    if "multivector" in vts_needed:
-                        mv_offsets, mv_flat = arrs["multivector"]
-                        b = MultiVectorCorpusBatch(mv_offsets, mv_flat)
-                        raw_stats["multivector"] = (b.n_rows, b.nbytes)
-                        if has_baseline["multivector"]:
-                            batches["multivector"], batch_orig_rows["multivector"] = b, None
-                        else:
-                            batches["multivector"], batch_orig_rows["multivector"] = b.compact(
-                                _union_keep(vt_union_filters["multivector"], keeps, n_rows)
-                            )
-                    if "sparse" in vts_needed:
-                        sp_offsets, sp_idx, sp_val, sp_norms, sp_gate = arrs["sparse"]
-                        b = SparseCorpusBatch(
-                            sp_offsets, sp_idx, sp_val, sp_norms, query_vocab, need_sparse_norms,
-                            sp_gate, sparse_q_cache,
-                        )
-                        raw_stats["sparse"] = (b.n_rows, b.nbytes)
-                        if has_baseline["sparse"]:
-                            batches["sparse"], batch_orig_rows["sparse"] = b, None
-                        else:
-                            batches["sparse"], batch_orig_rows["sparse"] = b.compact(
-                                _union_keep(vt_union_filters["sparse"], keeps, n_rows)
-                            )
-                    # `filter_secs` includes both filter evaluation and reader-side compaction.
-                    t2 = time.perf_counter()
-                    
-                    fq.put((gidx, batches, batch_orig_rows, raw_stats, ids, keeps, leaf_arrays,
-                            n_rows, t1 - t0, t2 - t1))
-                    arrs = batches = batch_orig_rows = raw_stats = None
-                    keeps = leaf_arrays = ids = b = union = None
+        def builder():
+            while True:
+                state = build_q.get()
+                if state is None:
+                    return
+                release = _release_once(uncompacted)
+                try:
+                    _build_file(state, release)
                 except Exception as exc:
-                    # Keep the permit held so surviving readers cannot race ahead after failure.
+                    # As in `reader`: the failed file keeps its `window` permit.
+                    # Its `uncompacted` permit goes back so no reader hangs on it.
+                    release()
                     fq.put(exc)
                     return
 
-        for _ in range(io_workers):
-            Thread(target=reader, daemon=True).start()
+        def _read_files(i):
+            while True:
+                dl = gates.take(i)
+                try:
+                    if not _read_one(dl):
+                        return
+                finally:
+                    if dl is not None:
+                        dl.finish()
 
-        # Run-wide timing diagnostics. `io_wait` is consumer time blocked waiting for
-        # reader output; `gpu_secs` measures CPU enqueue time only, not CUDA execution.
-        # `read_secs` sums per-file read latency across readers; `filter_secs` sums
-        # filter evaluation and reader-side compaction.
+        def _read_one(downloads) -> bool:
+            """Claim, read and hand off one file; False when no file is left or
+            the read failed (the thread then stops)."""
+            item = sr.claim()
+            if item is None:
+                return False
+            gidx, f = item
+            # Taken after `window`, before the download (and its clock)
+            # starts; the build stage owns it from the hand-off on.
+            handed_off = False
+            if uncompacted is not None:
+                uncompacted.acquire()
+            # Propagate reader failures through the queue so the consumer does not block
+            # forever waiting for a file whose reader thread exited.
+            try:
+                state = _read_corpus_file(rd, gidx, f, downloads=downloads)
+                # Hand the file to the filter-build stage. With filters it runs
+                # on a build thread, so this reader can start its next download
+                # now; this file keeps its `window` permit until consumed.
+                if build_q is None:
+                    _build_file(state)
+                else:
+                    build_q.put(state)
+                    handed_off = True
+                state = None
+            except Exception as exc:
+                # Keep the `window` permit held so surviving readers cannot race
+                # ahead after failure; the `uncompacted` one is released.
+                if uncompacted is not None and not handed_off:
+                    uncompacted.release()
+                fq.put(exc)
+                return False
+            return True
+
+        for i in range(gates.threads):
+            Thread(target=reader, args=(i,), name="bf-read", daemon=True).start()
+        if build_q is not None:
+            for _ in range(io_workers):
+                Thread(target=builder, name="bf-build", daemon=True).start()
+
+        # Run-wide timing diagnostics:
+        # io_wait: time waiting for reader output.
+        # compute_stage_secs: scan-thread time spent uploading slices,
+        #   launching kernels, and performing host work (not GPU-busy time).
+        # read_secs: cumulative read time across reader threads.
+        # filter_secs: cumulative filter evaluation and compaction time.
+        # sync_secs: end-of-file bookkeeping and final GPU drain, primarily
+        # waiting for previously queued GPU work to complete.
         any_filter = any(s.filter is not None for s in specs)
-        io_wait = gpu_secs = read_secs = filter_secs = 0.0
+        io_wait = compute_stage_secs = read_secs = filter_secs = sync_secs = 0.0
         live_seen_prev: dict[int, tuple[int, int]] = {}
         rows_seen = 0
         # Decoded-byte accounting used for throughput metrics. Dense bytes are
@@ -7678,19 +11559,10 @@ def run_compute(
         bytes_seen = 0
         wall0 = time.perf_counter()
 
-        def _fetch_or_raise() -> tuple:
-            it = fq.get()
-            if isinstance(it, Exception):
-                raise RuntimeError(
-                    "a reader thread failed while reading/decoding/filtering a corpus file"
-                ) from it
-            return it
-
-        # Restore deterministic file order after concurrent readers. `pending` is
-        # bounded by the end-to-end `window` semaphore, not by `fq` alone.
-        pending: dict[int, tuple] = {}
-
-        # Reset the process-wide prune tallies FIRST, and unconditionally
+        # Reset the process-wide prune tallies FIRST, and unconditionally.
+        # A disable left by an earlier run's failed audit survives the reset
+        # (by design); remember it so the manifest can say it was inherited.
+        mv_inherited_disable = mv_fp16.audit_disabled()
         _MV_PRUNE.update({k: (0.0 if isinstance(v, float) else 0)
                           for k, v in _MV_PRUNE.items()})
         mv_fp16.reset_gate_stats()
@@ -7720,35 +11592,43 @@ def run_compute(
             mv_prune = Fp16State(
                 min_prune_rate=cfg.params.multivector_min_prune_rate)
 
-        # Per-vector-type buffers for coalescing compacted file batches into larger
+        # Per-batch-group buffers for coalescing compacted file batches into larger
         # `_process_shared_batch` calls. Flush when accumulated rows reach the target,
         # with a final flush for any remainder.
-        coalesce_buf: dict[str, list[tuple]] = {vt: [] for vt in coalesce_eligible_vts}
-        coalesce_rows: dict[str, int] = {vt: 0 for vt in coalesce_eligible_vts}
+        coalesce_buf: dict[str, list[tuple]] = {grp: [] for grp in coalesce_eligible_vts}
+        coalesce_rows: dict[str, int] = {grp: 0 for grp in coalesce_eligible_vts}
 
-        def _flush_coalesce_group(vt: str) -> float:
-            buf = coalesce_buf[vt]
+        def _flush_coalesce_group(grp: str) -> float:
+            vt = _group_vt(grp)
+            buf = coalesce_buf[grp]
             # A file contributing no rows — an empty shard, or every row dropped by
             # the union filter — must be dropped BEFORE concatenating.
             buf = [e for e in buf if e[1].n_rows]
             if not buf:
-                coalesce_buf[vt] = []
-                coalesce_rows[vt] = 0
+                coalesce_buf[grp] = []
+                coalesce_rows[grp] = 0
                 return 0.0
             concat = {
                 "dense": _concat_dense_batches,
                 "sparse": _concat_sparse_batches,
                 "multivector": _concat_multivector_batches,
             }[vt]
+            # A group of one file (common when every file alone fills a batch)
+            # has nothing to join: the batch and the per-row arrays below are
+            # used as they are rather than copied by a one-element concatenate.
             combined_batch = concat([entry[1] for entry in buf])
-            encoded_ids = np.concatenate([
+
+            def _join(parts):
+                return parts[0] if len(parts) == 1 else np.concatenate(parts)
+
+            encoded_ids = _join([
                 file_gidx * MAX_ROWS_PER_FILE + orig_rows
                 for file_gidx, _, orig_rows, _, _, _ in buf
             ])
 
             # Build tie-break ordinals in the same concatenated row order as the coalesced
             # batch. Each file needs its own ordinal mapping/base.
-            ordinal_ids = np.concatenate([
+            ordinal_ids = _join([
                 (f_ord[orig_rows] if f_ord is not None else f_base + orig_rows)
                 for _, _, orig_rows, _, f_base, f_ord in buf
             ]).astype(np.int64, copy=False)
@@ -7756,21 +11636,21 @@ def run_compute(
             # Rebuild uniform keep masks in the coalesced batch's row order so downstream
             # selection can use identity indexing (`orig_rows=None`).
             combined_keeps = {
-                f: np.concatenate([
+                f: _join([
                     file_keeps[f][orig_rows] for _, _, orig_rows, file_keeps, _, _ in buf
                 ])
-                for f in vt_union_filters[vt]
+                for f in vt_union_filters[grp]
             }
             elapsed = _process_shared_batch(
-                combined_batch, vt_spec_idxs[vt], specs, spec_Q, spec_q_norms,
+                combined_batch, vt_spec_idxs[grp], specs, spec_Q, spec_q_norms,
                 spec_top_key, spec_top_enc, spec_thr,
                 combined_keeps, filter_is_per_query, filter_is_gpu_eligible, {}, gpu_query_by_filter,
                 filter_share_count, vt_batch_size[vt], 0, device, orig_rows=None,
                 encoded_row_ids=encoded_ids, ordinal_row_ids=ordinal_ids,
                 spec_qsel=spec_qsel, spec_qrows=spec_qrows, filter_n_q=filter_n_q,
                 spec_cos_scale=spec_cos_scale,
-                multivector_token_budget=(
-                    cfg.params.multivector_token_budget if vt == "multivector" else None
+                multivector_budget_elements=(
+                    mv_budget_elements if vt == "multivector" else None
                 ),
                 multivector_double_buffer=(
                     cfg.params.multivector_double_buffer if vt == "multivector" else False
@@ -7779,8 +11659,8 @@ def run_compute(
                 mv_prune=mv_prune if vt == "multivector" else None,
                 spec_thr_ext=spec_thr_ext,
             )
-            coalesce_buf[vt] = []
-            coalesce_rows[vt] = 0
+            coalesce_buf[grp] = []
+            coalesce_rows[grp] = 0
             return elapsed
 
         prof_window = profiling.configure()
@@ -7791,27 +11671,33 @@ def run_compute(
                 "live-heavy first files.",
                 profiling.PROFILE_FILES, *prof_window,
             )
-        prev_t, prev_gpu, prev_io = wall0, gpu_secs, io_wait
+        prev_t, prev_compute, prev_io = wall0, compute_stage_secs, io_wait
+        prev_sync = sync_secs
         # `twopass.stats()` is cumulative for the whole run, and the per-file
         # line reports DELTAS, so the previous reading has to be carried the
-        # same way `prev_gpu` is.
+        # same way `prev_compute` is.
         prev_tp = {"tile_pairs_full": 0, "tile_pairs_live": 0,
                    "slices_twopass": 0, "slices_plain": 0, "rows_full": 0,
                    "rows_live": 0, "rows_padded": 0}
         with tqdm(total=len(mine), unit="file", dynamic_ncols=True, desc="bf") as bar:
             for want_gidx, _f in mine:
                 w0 = time.perf_counter()
-                gidx, batches, batch_orig_rows, raw_stats, ids, keeps, leaf_arrays, file_rows, rsec, fsec = _next_in_order(
-                    want_gidx, pending, _fetch_or_raise
-                )
-                window.release()  # file consumed — a reader may start another
+                # In file order; the file's window permit goes back, so a reader
+                # may start another.
+                (gidx, batches, batch_orig_rows, raw_stats, ids, keeps, leaf_arrays, file_rows,
+                 rsec, fsec, file_live) = sr.take(want_gidx)
                 io_wait += time.perf_counter() - w0
+                # For `per-file-extra`: files already read and waiting behind
+                # this one, and rows per vector type before and after the filter.
+                ready_ahead = len(sr.pending) + sr.fq.qsize()
+                rows_kept = {vt: getattr(b, "n_rows", None) for vt, b in batches.items()}
+                rows_in = {vt: st[0] for vt, st in raw_stats.items()}
                 read_secs += rsec
                 filter_secs += fsec
                 bar.update(1)
                 profiling.start(bar.n)
 
-                # Reader threads already wrapped and, when needed, union-compacted each batch.
+                # The build stage already wrapped and, when needed, union-compacted each batch.
 
                 # Transfer GPU-eligible filter leaf arrays once per file; payload filters are
                 # independent of vector type.
@@ -7849,47 +11735,152 @@ def run_compute(
                     rows_seen += raw_rows
                     bytes_seen += raw_bytes
 
-                for vt in vts_needed:
-                    if vt in coalesce_eligible_vts:
-                        coalesce_buf[vt].append((
-                            gidx, batches[vt], batch_orig_rows[vt],
-                            {f: keeps[f] for f in vt_union_filters[vt]},
+                def _group_compaction(grp):
+                    """File-level dead-query skip: the group's queries that
+                    can match this file (see `_compact_group`), None for
+                    all of them, or `_ALL_DEAD`."""
+                    if not (file_live and _group_vt(grp) == "dense"
+                            and isinstance(batches[grp], DenseCorpusBatch)
+                            and batches[grp].n_rows
+                            and any(specs[m].filter in file_live
+                                    for m in vt_spec_idxs[grp])):
+                        return None
+                    return _compact_group(
+                        vt_spec_idxs[grp], specs, file_live, fskip_qsel_np,
+                        fskip_qrows_np, spec_Q, spec_q_norms, spec_top_key,
+                        spec_top_enc, spec_thr, spec_thr_ext, spec_cos_scale,
+                        spec_qsel, spec_qrows, keeps, gpu_query_by_filter,
+                        filter_n_q, filter_is_gpu_eligible, device, fskip_cut,
+                        two_pass=cfg.params.two_pass == "auto")
+
+                def _group_score(grp, g, defer=False):
+                    """Score (or, with `defer`, set up) one group on this
+                    file's batch, `g` its compaction or None."""
+                    vt = _group_vt(grp)
+                    return _process_shared_batch(
+                        batches[grp], vt_spec_idxs[grp] if g is None else g.members,
+                        specs, spec_Q if g is None else g.spec_Q,
+                        spec_q_norms if g is None else g.spec_q_norms,
+                        spec_top_key if g is None else g.top_key,
+                        spec_top_enc if g is None else g.top_enc,
+                        spec_thr if g is None else g.thr,
+                        keeps if g is None else g.keeps,
+                        filter_is_per_query, filter_is_gpu_eligible, leaf_gpu,
+                        gpu_query_by_filter if g is None else g.query_gpu_by_filter,
+                        filter_share_count, vt_batch_size[vt], gidx, device,
+                        orig_rows=batch_orig_rows[grp],
+                        ordinal_base=ordinal_base,
+                        ordinal_row_ids=(
+                            None if file_ordinals is None
+                            else (
+                                file_ordinals if batch_orig_rows[grp] is None
+                                else file_ordinals[batch_orig_rows[grp]]
+                            )
+                        ),
+                        spec_qsel=spec_qsel if g is None else g.qsel,
+                        spec_qrows=spec_qrows if g is None else g.qrows,
+                        filter_n_q=filter_n_q if g is None else g.filter_n_q,
+                        spec_cos_scale=spec_cos_scale if g is None else g.cos_scale,
+                        multivector_budget_elements=(
+                            mv_budget_elements if vt == "multivector" else None),
+                        multivector_double_buffer=(
+                            cfg.params.multivector_double_buffer
+                            if vt == "multivector" else False),
+                        two_pass=cfg.params.two_pass == "auto",
+                        mv_prune=mv_prune if vt == "multivector" else None,
+                        spec_thr_ext=spec_thr_ext if g is None else g.thr_ext,
+                        group_config=None if g is None else g.config,
+                        defer=defer,
+                    )
+
+                def _group_done(g) -> None:
+                    if g is not None:
+                        g.scatter(spec_top_key, spec_top_enc, spec_thr)
+                        g.release()
+
+                # Dense groups over the same rows of this file (a filtered
+                # group none of whose rows its filters drop) score each
+                # device slice together (`_drive_dense_groups`).
+                together = [grp for grp in dense_groups
+                            if grp not in coalesce_eligible_vts
+                            and batches[grp].rows_shared_with(batches[dense_groups[0]])]
+                if len(together) < 2:
+                    together = []
+                for grp in groups:
+                    vt = _group_vt(grp)
+                    if grp in coalesce_eligible_vts:
+                        coalesce_buf[grp].append((
+                            gidx, batches[grp], batch_orig_rows[grp],
+                            {f: keeps[f] for f in vt_union_filters[grp]},
                             ordinal_base, file_ordinals,
                         ))
-                        coalesce_rows[vt] += batches[vt].n_rows
-                        if coalesce_rows[vt] >= vt_batch_size[vt]:
-                            gpu_secs += _flush_coalesce_group(vt)
+                        coalesce_rows[grp] += batches[grp].n_rows
+                        if coalesce_rows[grp] >= vt_batch_size[vt]:
+                            compute_stage_secs += _flush_coalesce_group(grp)
+                    elif grp in together:
+                        if grp != together[0]:
+                            continue        # scored with the first
+                        live_cps = [(h, cp) for h in together
+                                    for cp in (_group_compaction(h),)
+                                    if cp is not _ALL_DEAD]
+                        if len(live_cps) == 1:
+                            compute_stage_secs += _group_score(*live_cps[0])
+                        elif live_cps:
+                            handles = [_group_score(h, cp, defer=True)
+                                       for h, cp in live_cps]
+                            empty = [hd is None for hd in handles]
+                            if any(empty) and not all(empty):
+                                # Only an empty batch defers to None, and
+                                # these groups share one batch's rows.
+                                raise RuntimeError(
+                                    "dense batch groups scored together: one "
+                                    "group has rows to score and another none")
+                            if not any(empty):
+                                compute_stage_secs += _drive_dense_groups(
+                                    handles, device)
+                            handles = empty = None
+                        for _, cp in live_cps:
+                            _group_done(cp)
+                        live_cps = cp = None
                     else:
-                        gpu_secs += _process_shared_batch(
-                            batches[vt], vt_spec_idxs[vt], specs, spec_Q, spec_q_norms,
-                            spec_top_key, spec_top_enc, spec_thr,
-                            keeps, filter_is_per_query, filter_is_gpu_eligible, leaf_gpu, gpu_query_by_filter,
-                            filter_share_count, vt_batch_size[vt], gidx, device, orig_rows=batch_orig_rows[vt],
-                            ordinal_base=ordinal_base,
-                            ordinal_row_ids=(
-                                None if file_ordinals is None
-                                else (
-                                    file_ordinals if batch_orig_rows[vt] is None
-                                    else file_ordinals[batch_orig_rows[vt]]
-                                )
-                            ),
-                            spec_qsel=spec_qsel, spec_qrows=spec_qrows,
-                            filter_n_q=filter_n_q, spec_cos_scale=spec_cos_scale,
-                            multivector_token_budget=(
-                                cfg.params.multivector_token_budget
-                                if vt == "multivector"
-                                else None
-                            ),
-                            multivector_double_buffer=(
-                                cfg.params.multivector_double_buffer
-                                if vt == "multivector"
-                                else False
-                            ),
-                            two_pass=cfg.params.two_pass == "auto",
-                            mv_prune=(
-                                mv_prune if vt == "multivector" else None),
-                            spec_thr_ext=spec_thr_ext,
-                        )
+                        cp = _group_compaction(grp)
+                        if cp is _ALL_DEAD:
+                            continue
+                        compute_stage_secs += _group_score(grp, cp)
+                        _group_done(cp)
+                        cp = None
+
+                t_book = time.perf_counter()
+                # This file's dense rows are done with: a coalesced batch still
+                # waiting for later files takes a copy of its own, and the pool
+                # buffer goes back, to be reused once every GPU copy recorded
+                # on it has run.
+                # With two dense groups the filtered one may hold its
+                # compacted rows in a buffer of its own (`compact_pool`).
+                file_bufs = list({id(b.buffer): b.buffer for grp in dense_groups
+                                  for b in (batches.get(grp),)
+                                  if getattr(b, "buffer", None) is not None}.values())
+                if file_bufs:
+                    for grp in dense_groups:
+                        if grp in coalesce_buf:
+                            coalesce_buf[grp] = [
+                                (e[0], e[1].detached(), *e[2:])
+                                if any(e[1].buffer is fb for fb in file_bufs) else e
+                                for e in coalesce_buf[grp]
+                            ]
+                    for fb in file_bufs:
+                        fb.release()
+                file_bufs = None
+                # The same for this file's sparse pool buffer.
+                file_buf = getattr(batches.get("sparse"), "buffer", None)
+                if file_buf is not None:
+                    if "sparse" in coalesce_buf:
+                        coalesce_buf["sparse"] = [
+                            (e[0], e[1].detached(), *e[2:]) if e[1].buffer is file_buf else e
+                            for e in coalesce_buf["sparse"]
+                        ]
+                    file_buf.release()
+                    file_buf = None
 
                 # This file's slices are all enqueued: return its lazy masks'
                 # resident `parts` buffers to the pool and drop their index
@@ -7919,19 +11910,29 @@ def run_compute(
                                 f"{specs[m].name}={d_live / d_rows:.4f}"
                             )
                     live_seen_prev = live_seen
+                sync_secs += time.perf_counter() - t_book
 
                 # Log per-file deltas so startup and steady-state behavior can be separated.
-                # `dgpu` is CPU enqueue time, not CUDA device execution time.
+                # `dgpu` is this file's compute-stage time (see `compute_stage_secs`),
+                # not CUDA device execution time; `dsync` is its end-of-file
+                # bookkeeping (see `sync_secs`).
                 now = time.perf_counter()
                 logger.info(
                     "per-file file=%d n=%d/%d t=%.2f dwall=%.2f dgpu=%.2f "
-                    "dio_wait=%.2f read=%.2f filter=%.2f rows=%d%s",
+                    "dio_wait=%.2f read=%.2f filter=%.2f rows=%d dsync=%.2f%s",
                     gidx, bar.n, len(mine), now - wall0, now - prev_t,
-                    gpu_secs - prev_gpu, io_wait - prev_io, rsec, fsec, file_rows,
+                    compute_stage_secs - prev_compute, io_wait - prev_io, rsec, fsec, file_rows,
+                    sync_secs - prev_sync,
                     (" " + " ".join(parts_log)) if parts_log else "",
                 )
-                prev_t, prev_gpu, prev_io = now, gpu_secs, io_wait
+                prev_t, prev_compute, prev_io = now, compute_stage_secs, io_wait
+                prev_sync = sync_secs
+                logger.info("per-file-extra %s", fstats.line(
+                    gidx, ready_ahead, rows_in, rows_kept, file_live, spec_thr))
                 profiling.stop(bar.n)
+                # NOVA_BF_STRICT_NO_COMPILE: a kernel compiled during this file
+                # ends the run here, outside any kernel wrapper's fallback.
+                _precompile.check()
 
                 # Report this file's two-pass behavior from per-file stat deltas.
                 tp = twopass.stats()
@@ -7955,22 +11956,28 @@ def run_compute(
                 prev_tp = {k: tp[k] for k in prev_tp}
 
                 if bar.n % 200 == 0:
-                    postfix = f"io_wait={io_wait:.0f}s gpu={gpu_secs:.0f}s"
+                    postfix = f"io_wait={io_wait:.0f}s compute={compute_stage_secs:.0f}s"
                     if any_filter:
                         postfix += f" filter={filter_secs:.0f}s"
                     bar.set_postfix_str(postfix, refresh=False)
 
         # Flush any coalesced tail that never reached its target batch size.
         # This happens after file-scoped profiling, so tail GPU work is not traced.
-        tail_gpu = 0.0
+        tail_compute = 0.0
         for vt in coalesce_eligible_vts:
-            tail_gpu += _flush_coalesce_group(vt)
-        gpu_secs += tail_gpu
+            tail_compute += _flush_coalesce_group(vt)
+        compute_stage_secs += tail_compute
+        # The last scoring is done: put every reordered search's state back in
+        # file row order, ONCE. From here on (final publish/apply, the applied
+        # threshold, trim, sort, write) everything is file order, as before.
+        _canonicalize_state()
         if thr_exchange is not None:
             # Final publish (so late-starting peers inherit this worker's fully
             # converged thresholds) and stop the exchange threads.
-            _publish_thresholds()
+            _publish_thresholds(force=True)
             thr_exchange.close(final=True)
+            if thr_snapshots is not None:
+                thr_exchange.stats["snapshots"] = dict(thr_snapshots.stats)
             if cfg.params.trim_partials:
                 # Final, synchronous refresh on this thread (the poller has
                 # stopped; the changed peer files are still fetched
@@ -7987,7 +11994,7 @@ def run_compute(
                     folded = 0
                     logger.warning("threshold exchange: final refresh failed (%s); "
                                    "trimming against the last known thresholds", exc)
-                _apply_external_thresholds(None)
+                _apply_external_thresholds(None, force=True)
                 thr_exchange.stats["final_refresh"] = {
                     "peer_files_folded": int(folded),
                     "seconds": round(time.perf_counter() - t_ref, 3),
@@ -8004,7 +12011,7 @@ def run_compute(
                     if spec_thr_ext[m] is not None
                     else np.full(int(spec_thr[m].shape[0]), -np.inf, dtype=np.float32)
                 )
-        if prof_window is not None and tail_gpu > 0.0:
+        if prof_window is not None and tail_compute > 0.0:
             logger.warning(
                 "%.2fs of GPU work ran in the trailing coalesce flush, which is "
                 "AFTER the per-file loop and therefore outside the %s=%d:%d window "
@@ -8012,68 +12019,97 @@ def run_compute(
                 "buffer until `*_batch_size` rows; if a type never reaches it, all "
                 "of its work lands here. Lower the batch size for that type, or "
                 "profile a run with enough files to fill a group.",
-                tail_gpu, profiling.PROFILE_FILES, *prof_window,
+                tail_compute, profiling.PROFILE_FILES, *prof_window,
                 ", ".join(sorted(coalesce_eligible_vts)) or "none",
             )
+        scan_ok = True
     finally:
-        if thr_exchange is not None:
-            # No final publish from a failed scan; just stop the threads.
-            thr_exchange.close(final=False)
-        # A scan failure must not make the daemon coordinator fetch the rest
-        # of this rank's ids. Active reads are not interruptible, but queued
-        # reads are cancelled and no failure path joins the coordinator.
-        with id_rank_lock:
-            id_rank_cancel.set()
-            rank_pool = id_rank.get("pool")
-        if rank_pool is not None:
-            rank_pool.shutdown(wait=False, cancel_futures=True)
-        # No more filter work can be submitted after this point.
+        # The dense host pool is handled last and on every exit, even when
+        # an earlier cleanup step raises, so its page-locked buffers are
+        # always either kept for the next scan or closed.
         try:
-            filter_pool.shutdown()
-        finally:
-            # Release run-local two-pass device caches, including on failure.
+            if fstats is not None:
+                fstats.close()
+            # Stop counting kernel builds and restore Triton's hooks, on every exit.
+            _precompile.finish()
+            if thr_snapshots is not None:
+                # Stop the background snapshot first, so it cannot hand
+                # over a publish after the exchange is closed.
+                thr_snapshots.close(timeout=_THR_SNAPSHOT_DRAIN_S)
+            if thr_exchange is not None:
+                # No final publish from a failed scan; just stop the threads.
+                thr_exchange.close(final=False)
+            # A scan failure must not make the daemon coordinator fetch the rest
+            # of this rank's ids. Active reads are not interruptible, but queued
+            # reads are cancelled and no failure path joins the coordinator.
+            with id_rank_lock:
+                id_rank_cancel.set()
+                rank_pool = id_rank.get("pool")
+            if rank_pool is not None:
+                rank_pool.shutdown(wait=False, cancel_futures=True)
+            # No more filter work can be submitted after this point.
             try:
-                twopass.release()
+                filter_pool.shutdown()
             finally:
-                # Join the run-scoped dense staging helper on every exit path.
+                # Release run-local two-pass device caches, including on failure.
                 try:
-                    _close_dense_staging()
+                    twopass.release()
                 finally:
                     _close_resident_pools()
+        except BaseException:
+            # A failed cleanup counts as a failed scan: the pool is closed.
+            scan_ok = False
+            raise
+        finally:
+            try:
+                if sparse_pool is not None:
+                    sparse_host_pool.finish_pool(sparse_pool, scan_ok, _device_sync(device))
+            finally:
+                try:
+                    if compact_pool is not None:
+                        compact_pool.close(sync=_device_sync(device))
+                finally:
+                    if dense_pool is not None:
+                        _finish_dense_host_pool(dense_pool, dense_pool_key, scan_ok,
+                                                device)
 
+    # NOVA_BF_STRICT_NO_COMPILE: a compile in the scan's last file ends the run.
+    _precompile.check()
+
+    # Wait for GPU work to finish so search timing includes execution,
+    # not just kernel launches. The final sort would wait anyway.
+    if str(getattr(device, "type", device)).startswith("cuda") and torch.cuda.is_available():
+        t_drain = time.perf_counter()
+        torch.cuda.synchronize()
+        sync_secs += time.perf_counter() - t_drain
     wall = time.perf_counter() - wall0
     gb = bytes_seen / 1e9
     wall_mbps = bytes_seen / 1e6 / max(wall, 1e-9)         # effective aggregate S3 throughput
     stream_mbps = bytes_seen / 1e6 / max(read_secs, 1e-9)  # avg single-connection throughput
     logger.info(
-        "timing: %d files / %d rows / %.2f GB in %.1fs | consumer io_wait=%.1fs gpu=%.1fs | "
+        "timing: %d files / %d rows / %.2f GB in %.1fs | consumer io_wait=%.1fs compute_stage=%.1fs "
+        "sync=%.1fs | "
         "read latency avg=%.3fs/file (summed %.0fs over %d threads)%s",
-        len(mine), rows_seen, gb, wall, io_wait, gpu_secs,
+        len(mine), rows_seen, gb, wall, io_wait, compute_stage_secs, sync_secs,
         read_secs / max(1, len(mine)), read_secs, io_workers,
         f" | filter eval avg={filter_secs / max(1, len(mine)):.3f}s/file "
         f"(summed {filter_secs:.0f}s over {io_workers} threads)" if any_filter else "",
     )
-    # One machine-parseable line per run — for sweeping io_workers and plotting.
-    # `wall_mbps` is the effective aggregate download rate; compare it to the
-    # instance's *sustained* NIC baseline (g5.xlarge ≈ 310 MB/s) to tell whether
-    # you're NIC-bound (plateaus there) or still latency-bound (keeps rising).
-    # `filter_s` is 0.0 when unfiltered — always present so the line's schema
-    # stays stable for scripts parsing it across both filtered and plain runs.
-    # `read_secs`/`filter_secs` are summed across the `io_workers` reader threads
-    # that run concurrently, so divide by io_workers for a wall-clock-comparable
-    # figure. Readers do read -> filter -> compact SERIALLY per file, so the
-    # consumer's `io_wait` (starvation) is driven by BOTH — it is NOT "waiting on
-    # IO" alone. Splitting the reader wall into its read vs filter halves is what
-    # tells IO-bound from filter-bound.
+    # Emit one machine-parseable line per run with a stable schema.
+    # `wall_mbps` measures aggregate download throughput; compare it against
+    # sustained NIC bandwidth to identify saturation.
+    # Read and filter times are summed across threads; divide by io_workers
+    # to estimate wall time. Since the stages overlap, `io_wait` can reflect
+    # either a download or filtering bottleneck.
     read_wall = read_secs / max(1, io_workers)
     filter_wall = filter_secs / max(1, io_workers)
     logger.info(
         "bf-bench io_workers=%d cpu_threads=%d files=%d rows=%d gb=%.3f wall_s=%.1f "
-        "wall_mbps=%.1f stream_mbps=%.1f io_wait_s=%.1f gpu_s=%.1f filter_s=%.1f "
-        "read_wall_s=%.1f filter_wall_s=%.1f",
+        "wall_mbps=%.1f stream_mbps=%.1f io_wait_s=%.1f compute_stage_s=%.1f filter_s=%.1f "
+        "read_wall_s=%.1f filter_wall_s=%.1f setup_s=%.1f sync_s=%.1f",
         io_workers, cpu_n, len(mine), rows_seen, gb, wall,
-        wall_mbps, stream_mbps, io_wait, gpu_secs, filter_secs,
-        read_wall, filter_wall,
+        wall_mbps, stream_mbps, io_wait, compute_stage_secs, filter_secs,
+        read_wall, filter_wall, setup_secs, sync_secs,
     )
     _log_mv_prune_summary()
 
@@ -8115,17 +12151,18 @@ def run_compute(
                 " ".join(f"{k}={v:.1f}s" for k, v in sorted(by_group.items())),
             )
     # Diagnose WHY the consumer starved (io_wait high), distinguishing the two
-    # reader-side costs — raising io_workers only helps when reads, not filtering,
-    # are the reader bottleneck. Comparing io_wait against gpu_secs alone (as this
-    # once did) mislabels a filter-bound run "IO-bound" and wrongly advises more
-    # readers.
-    if io_wait > 3 * max(gpu_secs, 1e-6):
+    # pipeline stages. `io_workers` sets both the reader and the build-thread
+    # count, but more readers only help when reads are the bottleneck. Comparing
+    # io_wait against the compute stage alone would mislabel a filter-bound run "IO-bound"
+    # and wrongly advise more readers.
+    if io_wait > 3 * max(compute_stage_secs, 1e-6):
         if filter_wall > read_wall:
             logger.info(
-                "FILTER-bound: readers spend more wall filtering (~%.0fs) than on IO "
-                "(~%.0fs); io_wait=%.0fs is filter-driven, not slow IO (aggregate read "
-                "%.0f MB/s). Raising params.io_workers (currently %d) won't help — reduce "
-                "filter cost or add ranks.",
+                "FILTER-bound: build threads spend more wall filtering (~%.0fs) than "
+                "readers spend on IO (~%.0fs); io_wait=%.0fs is filter-driven, not slow IO "
+                "(aggregate read %.0f MB/s). params.io_workers (currently %d) also sets the "
+                "build-thread count, but raising it adds downloads and RAM too — prefer "
+                "reducing filter cost or adding ranks.",
                 filter_wall, read_wall, io_wait, wall_mbps, io_workers,
             )
         else:
@@ -8134,7 +12171,7 @@ def run_compute(
                 "and the consumer idles %.0f%% waiting — raise params.io_workers "
                 "(currently %d).",
                 read_wall, filter_wall,
-                100 * io_wait / max(io_wait + gpu_secs, 1e-9), io_workers,
+                100 * io_wait / max(io_wait + compute_stage_secs, 1e-9), io_workers,
             )
 
     # 4. decode each spec's final top-K into hit ids and write its own output.
@@ -8233,7 +12270,7 @@ def run_compute(
             logger.debug("could not read queries dtype for provenance: %s", exc)
         return out
 
-    out = Store(cfg.output.path)
+    out = Store(cfg.output.path, s3=cfg.output.s3)
     results: dict[str, str] = {}
     # Per-search rows for the run manifest, filled as each output is written.
     manifest_searches: list[dict] = []
@@ -8277,15 +12314,48 @@ def run_compute(
         max_workers=min(32, max(1, len(specs))), thread_name_prefix="bf-write"
     )
 
+    # Write timing. Each search's parquet is written on a `bf-write` thread, so
+    # a write can run while later searches are still being sorted and built.
+    # Two different numbers follow from that:
+    #   write_secs_summed  each write's own duration (open -> parquet encode ->
+    #                      close/commit), summed over searches. Writes overlap
+    #                      each other and the main thread, so this is NOT a
+    #                      share of the run's wall time.
+    #   write_wait_secs    time the main thread sat blocked waiting for writes
+    #                      to finish: the part of writing that does add to the
+    #                      run's wall time.
+    # `result_build_secs` is the main thread's own per-search work between the
+    # sort and handing the table to a writer (ids, payload, Arrow table).
+    write_secs_summed = 0.0
+    write_wait_secs = 0.0
+    result_build_secs = 0.0
+
+    def _timed_write(name_w: str, table_w) -> tuple[str, float]:
+        t0 = time.perf_counter()
+        path_w = out.write(name_w, table_w)
+        return path_w, time.perf_counter() - t0
+
     def _collect_write(item: tuple[SearchSpec, int, str, int, dict, object]) -> None:
+        nonlocal write_secs_summed, write_wait_secs
         s_w, _i_w, _name_w, out_n_w, entry_w, future = item
-        path = future.result()
-        logger.info("search=%r wrote %s (%d queries)", s_w.name, path, out_n_w)
+        wait_t0 = time.perf_counter()
+        path, secs = future.result()
+        write_wait_secs += time.perf_counter() - wait_t0
+        write_secs_summed += secs
+        logger.info("search=%r wrote %s (%d queries) write_s=%.3f",
+                    s_w.name, path, out_n_w, secs)
         results[s_w.name] = path
         entry_w["output_path"] = path
+        entry_w.setdefault("timing", {})["write_seconds"] = round(secs, 3)
 
+    # Wall time of the final per-search top-K sort and its copy to the host
+    # (below). It follows the scan, so `scan_seconds` excludes it; an engine
+    # that returns its sorted top-K to the host inside its timed pass has paid
+    # this, so `search_seconds` (= scan + this) is the comparable figure.
+    result_sort_secs = 0.0
     try:
         for i, s in enumerate(specs):
+            sort_t0 = time.perf_counter()
             # Sort the final top-K by packed key so ties follow deterministic tie-break
             # order. Process query rows in chunks to bound peak GPU memory during sorting.
             h_i = spec_top_key[i].shape[0]
@@ -8310,6 +12380,11 @@ def run_compute(
             del enc_parts, sc_parts
             # Release this search's GPU state before decoding results on the CPU.
             spec_top_key[i] = spec_top_enc[i] = None
+            # The `.cpu()` copies above waited for the device, so this interval
+            # also covers any scan work still queued when `wall` was taken.
+            result_sort_secs += time.perf_counter() - sort_t0
+            hooks.pause()  # timing hook: this search's decode + write follow
+            build_t0 = time.perf_counter()
             valid = sc > float("-inf")
             nan_hits = np.isnan(sc).sum(axis=1).astype(np.int32) if num_jobs is not None else None
             if trim_key is not None:
@@ -8380,14 +12455,10 @@ def run_compute(
                     offsets, raw_taken.cast(pa.large_string()).fill_null("None")
                 )
             else:
-                # make_point_id is an md5 per hit and cannot be vectorized into
-                # Arrow
-                keys = [f.key for f in all_files]
-                hit_ids = pa.ListArray.from_arrays(offsets, pa.array(
-                    [make_point_id(keys[int(e) // MAX_ROWS_PER_FILE],
-                                   int(e) % MAX_ROWS_PER_FILE) for e in flat_enc],
-                    type=pa.large_string(),   # 1e8 x 36-byte UUIDs = 3.6 GB > 2 GiB
-                ))
+                # make_point_id is an md5 per hit; point_ids_array computes them
+                # in bulk (natively when the extension is installed).
+                hit_ids = pa.ListArray.from_arrays(offsets, point_ids_array(
+                    [f.key for f in all_files], flat_enc, MAX_ROWS_PER_FILE))
 
             hit_tie = None
             if want_tie_column:
@@ -8457,17 +12528,40 @@ def run_compute(
                 # On a partial, "fewer than k hits" is the normal state of a stride
                 # slice, so reporting it would read as a defect that isn't one.
                 entry["queries_short_of_k"] = short_i
+            build_secs = time.perf_counter() - build_t0
+            result_build_secs += build_secs
+            entry["timing"] = {"build_seconds": round(build_secs, 3)}
             manifest_searches.append(entry)
             pending_writes.append((
-                s, i, name, out_n, entry, write_pool.submit(out.write, name, table)
+                s, i, name, out_n, entry, write_pool.submit(_timed_write, name, table)
             ))
             del table
             if len(pending_writes) >= 32:
                 _collect_write(pending_writes.pop(0))
+            hooks.resume()  # timing hook
+        hooks.done()  # timing hook: every search's sorted top-K is on the host
         for item in pending_writes:
             _collect_write(item)
     finally:
         write_pool.shutdown(wait=True, cancel_futures=True)
+
+    # The comparable figure as a log line too (the manifest's
+    # `timing.search_seconds`), for scripts that read the log rather than the
+    # manifest (which may live on S3): reads + filters + scoring + top-K
+    # through the sorted top-K on the host; query load, setup and result
+    # writing excluded, as in a streaming baseline's timed pass.
+    logger.info(
+        "bf-bench-search search_s=%.2f scan_s=%.2f result_sort_s=%.3f setup_s=%.3f",
+        wall + result_sort_secs, wall, result_sort_secs, setup_secs,
+    )
+    # Result writing, on its own line so the `bf-bench-search` fields stay as
+    # they are. `write_wait_s` is what writing added to wall time;
+    # `write_s_summed` is the writes' own durations added up, and they overlap
+    # (see `_collect_write`). The run manifest's own write is not included.
+    logger.info(
+        "bf-bench-write searches=%d result_build_s=%.3f write_wait_s=%.3f write_s_summed=%.3f",
+        len(specs), result_build_secs, write_wait_secs, write_secs_summed,
+    )
 
     # The run manifest — written LAST, so it only ever describes outputs that
     # actually landed, and best-effort, so it cannot fail a run that produced
@@ -8482,6 +12576,13 @@ def run_compute(
     doc = run_manifest.base_manifest(cfg, "compute", device=device)
     doc["compute"].update(run_manifest.gpu_peak(device))
     doc["compute"].update(run_manifest.host_peak())
+    doc["compute"].update(run_manifest.loaded_cuda_libraries(device))
+    if doc["compute"].get("cuda_library_duplicates"):
+        # mapped lazily, after the start-of-run refusal: the outputs have landed,
+        # so recorded (every copy in the manifest), not raised
+        logger.error("two copies of a CUDA library were mapped during the run: %s "
+                     "(see the manifest's compute.cuda_library_duplicates)",
+                     sorted(doc["compute"]["cuda_library_duplicates"]))
     if "sparse" in vts_needed:
         doc["params"]["sparse_branches"] = dict(_SPARSE_BRANCHES)
     # Which corpus, as an ordered file list — the ids depend on that order.
@@ -8491,45 +12592,92 @@ def run_compute(
     doc["source"]["corpus"]["fingerprint"] = corpus_fp
     # `params` records what RAN, so the CLI overrides and the sizes resolved at
     # runtime replace the configured values (which are `null` whenever a knob
-    # was left to be derived — see `_resolve_vt_batch_size` and the
-    # multivector token-budget derivation).
+    # was left to be derived — see `_resolve_vt_batch_size`); the multivector
+    # tile shape is always derived from `multivector_budget_mib`.
     doc["params"].update({
         "io_workers": io_workers,
+        # RESOLVED (NOVA_BF_IO_READ_AHEAD over the configured value; "auto"
+        # resolved from the first file's footer): on or off, then the setting
+        # it came from and why
+        "io_read_ahead": (_READ_AHEAD_CFG["resolved"] or {}).get("on"),
+        "io_read_ahead_setting": (_READ_AHEAD_CFG["resolved"] or {}).get("setting"),
+        "io_read_ahead_why": (_READ_AHEAD_CFG["resolved"] or {}).get("why"),
+        # RESOLVED: the columns' fetch beside the dense read (auto follows
+        # io_read_ahead); `rust_fetch.overlap` below is its setting
+        "rust_fetch_overlap": (_READ_AHEAD_CFG["resolved"] or {}).get("overlap"),
         "io_thread_count": itc,
         # RESOLVED, not configured
         "cpu_thread_count": cpu_n,
+        # RESOLVED: Torch's CPU pool (NOVA_BF_TORCH_THREADS, else cpu_thread_count)
+        "torch_thread_count": torch.get_num_threads(),
         "batch_size_by_vector_type": vt_batch_size,
-        "multivector_batch_size": mv_batch_size,
-        "multivector_query_block": mv_query_block,
-        # Dense H2D policy and actual use: 0 is pageable, 2 uses pinned memory
-        # with one-slice copy-stream overlap. `prefetch_inline` records
-        # NOVA_BF_PREFETCH_INLINE: mode-2 staging on the GPU-feeding thread
-        # (true) or on its helper thread (false, the default). Like `mode`, it
-        # is the resolved POLICY. It only had an effect if the pinned path ran,
-        # i.e. `pinned_slices > 0`. A CPU or pageable run records it unused.
+        # Per vector type, record whether query rows kept file order, were
+        # reordered to make each search contiguous, or fell back with a reason.
+        # Results are always written in file order.
+        "query_row_layout": row_layout,
+        # Multivector: the configured MiB is recorded with `params` above;
+        # these are what it RESOLVED to (all null without a multivector
+        # search). Docs/queries are the even split's item caps, not settings.
+        "multivector_budget_elements": mv_budget_elements,
+        "multivector_derived_docs_per_slice": mv_docs_per_slice,
+        "multivector_derived_queries_per_tile": mv_queries_per_tile,
+        # Dense H2D policy and actual use: 0 is pageable, 2 page-locks the
+        # host buffer pool and copies slices from it on the copy stream, one
+        # slice ahead. `mode` is the resolved POLICY: `pinned_slices` counts
+        # slices actually copied from page-locked memory (0 on a CPU or
+        # pageable run), `copy_stream_slices` those copied one ahead.
         "dense_transfer": dense_transfer_usage(),
+        # The host buffers native dense reads decoded into (`nova_bf.host_pool`):
+        # buffers allowed and created, page-locked or not, bytes held at the
+        # end, and created/grown/reused counts and reader wait seconds. Empty
+        # when no dense file was read natively.
+        "dense_host_pool": dict(_DENSE_POOL_USAGE),
+        "sparse_host_pool": _sparse_host_pool_usage(),
+        "sparse_native_remap": _native_remap_usage(),
+        "sparse_remap_nnz": _remap_nnz_usage(),
         # RESOLVED pass-one pipelining (NOVA_BF_PIPELINE_PASS_ONE over the
         # config); `kernels.twopass.pipeline_*` says what it actually did.
         "pipeline_pass_one": twopass.pipeline_pass_one(),
-        # RESOLVED native I/O settings (NOVA_BF_RUST_FETCH_* over the config).
-        # Per-file fallbacks to pyarrow are logged, not counted here.
-        "rust_fetch": rust_fetch_settings(),
+        # RESOLVED native I/O settings (NOVA_BF_RUST_FETCH_* over the config),
+        # and `decode_stats`: the process's rust_fetch decode counters at the
+        # end of the run (cumulative per client; see rust_fetch_decode_stats).
+        # `fetch_stats` its download counters (stalls, retries, timeouts; see
+        # rust_fetch_fetch_stats). Per-file fallbacks to pyarrow are logged, not counted here.
+        "rust_fetch": {**rust_fetch_settings(), "decode_stats": rust_fetch_decode_stats(),
+                       "fetch_stats": rust_fetch_fetch_stats()},
         # Per-query text combine: lazy `TextPart` combined on the device
         # (permitted unless NOVA_BF_NO_GPU_COMBO) and what actually ran.
         "text_filter_combine": {**filters_mod.combo_usage(), "permitted": use_combo},
+        # File-level dead-query skip (NOVA_BF_FILE_SKIP). `pairs_total` counts
+        # the (query, file) pairs of dense, non-coalesced groups that got a
+        # verdict; `pairs_live` those that could match; `pairs_skipped` those
+        # actually left unscored (a group left whole scores its dead pairs
+        # too); `rows_padded` the padding rows compacted matrices scored. Per
+        # file and vector type: whether the group was compacted (with its
+        # padded height), skipped as all dead, or left whole and why.
+        "file_skip": file_skip.usage(),
         # Snapshot exchange statistics to avoid concurrent updates during serialization.
         "threshold_exchange_stats": dict(thr_exchange_stats),
 
         # Record whether partial-result trimming was enabled with an active exchange.
         "trim_partials_effective": bool(thr_exchange is not None and cfg.params.trim_partials),
+        # Kernel versions compiled before the scan, and any the scan still had
+        # to compile (`nova_bf.precompile`).
+        "precompile": _precompile.stats(),
         # What actually RAN, not what the kill switches permitted.
         "kernels": run_manifest.kernel_usage(
             _PRUNE_APPLIED["count"],
-            # Keyed by SEARCH NAME, not member index
+            # Keyed by SEARCH NAME, not member index. Rows of a group compacted
+            # by the file-level skip count its live queries only.
             {specs[m].name: st for m, st in live_fractions().items()},
             two_pass_policy=cfg.params.two_pass,
         ),
     })
+    # Only a run with a multivector search gets the block, like
+    # `sparse_branches` above; per rank, not carried by `merge`.
+    if "multivector" in vts_needed:
+        doc["params"]["kernels"]["multivector_prune"] = _mv_prune_usage(
+            cfg.params.multivector_prune, mv_prune, mv_inherited_disable)
     doc.update({
         "started_at": started_at.isoformat(),
         "sharding": {
@@ -8558,14 +12706,38 @@ def run_compute(
             "corpus_bytes_decoded": bytes_seen,
         },
         # `elapsed_seconds` is the whole invocation; `scan_seconds` and the four
-        # splits below cover the corpus pass only (see the bf-bench log line).
+        # splits below cover the corpus pass only (see the bf-bench log line);
+        # `search_seconds` adds the final result sort + copy-back to the scan.
         # read/filter seconds are SUMMED across io_workers reader threads, so
         # divide by io_workers to compare either with wall time.
         "timing": {
             "elapsed_seconds": round(time.perf_counter() - run_t0, 2),
+            # The setup phase before the scan (kernel precompilation, see
+            # `params.precompile`); not part of `scan_seconds` or `search_seconds`.
+            "setup_seconds": round(setup_secs, 3),
             "scan_seconds": round(wall, 2),
+            # Final top-K sort + device-to-host copy, all searches (after the
+            # scan), and the scan plus it: the figure to compare with an engine
+            # whose timed pass ends with sorted results on the host.
+            "result_sort_seconds": round(result_sort_secs, 3),
+            "search_seconds": round(wall + result_sort_secs, 2),
+            # Result output, all searches (outside `search_seconds`; the run
+            # manifest's own write is not included). `result_build_seconds`:
+            # main-thread time turning each sorted top-K into its output
+            # table. `write_wait_seconds`: main-thread time blocked waiting
+            # for parquet writes, which run on background threads; this is
+            # what writing adds to wall time. `write_seconds_summed`: the
+            # writes' own durations added up; they overlap each other and the
+            # main thread, so it can exceed `write_wait_seconds`. Each
+            # search's own figures are in `searches[].timing`.
+            "result_build_seconds": round(result_build_secs, 3),
+            "write_wait_seconds": round(write_wait_secs, 3),
+            "write_seconds_summed": round(write_secs_summed, 3),
             "io_wait_seconds": round(io_wait, 2),
-            "gpu_seconds": round(gpu_secs, 2),
+            # the scan thread's compute-stage wall time, not GPU-busy time
+            "compute_stage_seconds": round(compute_stage_secs, 2),
+            # end-of-file bookkeeping, mostly waiting for queued GPU work
+            "sync_seconds": round(sync_secs, 2),
             "read_seconds_summed": round(read_secs, 2),
             "filter_seconds_summed": round(filter_secs, 2),
             "rows_per_second": round(rows_seen / wall, 1) if wall > 0 else 0,
@@ -8584,4 +12756,10 @@ def run_compute(
         "output_files": [e["output_file"] for e in manifest_searches],
     })
     run_manifest.write(out, run_manifest.manifest_name(cfg, "compute", job_rank, num_jobs), doc)
+    # After `done` and the manifest: readies the kept dense host pool for the
+    # process's next scan without touching any timed section.
+    _prepare_idle_dense_host_pool()
+    from nova_bf import sparse_host_pool as _shp_idle
+
+    _shp_idle.prepare_idle()
     return results

@@ -2,13 +2,13 @@
 //! retries, and write every part straight into its slice of one destination
 //! buffer. No Python here -- `python.rs` wraps this and releases the GIL.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
-use object_store::aws::{resolve_bucket_region, AmazonS3Builder};
+use object_store::aws::{resolve_bucket_region, AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use object_store::{
@@ -32,6 +32,38 @@ pub enum FetchError {
     /// Stopped by the caller (a Python signal) before finishing.
     #[error("cancelled")]
     Cancelled,
+}
+
+/// A one-shot flag a read raises once every one of its column chunks has
+/// downloaded ("landed": its bytes are in memory and its download slot is
+/// free), while decodes may still be running. Raised from a tokio thread
+/// without the GIL; a Python thread waits for it with the GIL released.
+/// Never lowered.
+#[derive(Debug, Default)]
+pub struct Landed {
+    set: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Landed {
+    pub fn set(&self) {
+        let mut g = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        if !*g {
+            *g = true;
+            self.cv.notify_all();
+        }
+    }
+
+    pub fn is_set(&self) -> bool {
+        *self.set.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait up to `d` for the flag; returns whether it is raised.
+    pub fn wait_for(&self, d: Duration) -> bool {
+        let g = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, _) = self.cv.wait_timeout_while(g, d, |s| !*s).unwrap_or_else(|e| e.into_inner());
+        *g
+    }
 }
 
 /// Per-call options shared by every part of one read.
@@ -85,12 +117,106 @@ impl Location {
     }
 }
 
+/// How S3 requests are authenticated.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum S3Auth {
+    /// The standard AWS_* env vars / instance profile (the default).
+    #[default]
+    Env,
+    /// Unsigned requests (public buckets). No credentials are looked up, so
+    /// none in the environment can leak into this client.
+    Anonymous,
+    /// These credentials only. The env's AWS_ACCESS_KEY_ID /
+    /// AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN are ignored, so an env
+    /// session token can never be paired with these keys.
+    Static { key_id: String, secret: String, token: Option<String> },
+}
+
+impl S3Auth {
+    /// The auth for a client's constructor arguments: nothing set = env,
+    /// `anonymous` alone, or a key + secret (+ optional token). Every other
+    /// combination, and any empty/blank value, is an error (pyarrow treats
+    /// blank keys as unsigned while object_store would sign with them).
+    pub fn from_args(
+        anonymous: bool,
+        key_id: Option<String>,
+        secret: Option<String>,
+        token: Option<String>,
+    ) -> std::result::Result<Self, String> {
+        for (name, v) in [("access_key_id", &key_id), ("secret_access_key", &secret), ("session_token", &token)] {
+            if v.as_deref().is_some_and(|v| v.trim().is_empty()) {
+                return Err(format!("{name} is empty"));
+            }
+        }
+        match (anonymous, key_id, secret, token) {
+            (false, None, None, None) => Ok(S3Auth::Env),
+            (true, None, None, None) => Ok(S3Auth::Anonymous),
+            (false, Some(key_id), Some(secret), token) => Ok(S3Auth::Static { key_id, secret, token }),
+            (true, ..) => Err("anonymous=True cannot be combined with credentials".into()),
+            _ => Err("access_key_id and secret_access_key must be given together (session_token needs both)".into()),
+        }
+    }
+
+    pub fn mode(&self) -> &'static str {
+        match self {
+            S3Auth::Env => "env",
+            S3Auth::Anonymous => "anonymous",
+            S3Auth::Static { .. } => "static",
+        }
+    }
+}
+
+// Never print secrets (S3Settings is Debug).
+impl std::fmt::Debug for S3Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.mode())
+    }
+}
+
 /// Settings for the S3 backend; `None` means "from the environment".
 #[derive(Debug, Clone, Default)]
 pub struct S3Settings {
     pub region: Option<String>,
     pub endpoint: Option<String>,
     pub allow_http: Option<bool>,
+    pub auth: S3Auth,
+}
+
+/// An S3 builder configured from `env` (AWS_* pairs, as `from_env` reads
+/// them) and `auth`. Pure in `env`, so tests need not touch the process env.
+fn s3_builder<I>(auth: &S3Auth, env: I) -> AmazonS3Builder
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut b = AmazonS3Builder::new();
+    for (k, v) in env {
+        if !k.starts_with("AWS_") {
+            continue;
+        }
+        let Ok(key) = k.to_ascii_lowercase().parse::<AmazonS3ConfigKey>() else { continue };
+        let is_cred = matches!(
+            key,
+            AmazonS3ConfigKey::AccessKeyId
+                | AmazonS3ConfigKey::SecretAccessKey
+                | AmazonS3ConfigKey::Token
+                | AmazonS3ConfigKey::SkipSignature
+        );
+        if is_cred && *auth != S3Auth::Env {
+            continue;
+        }
+        b = b.with_config(key, v);
+    }
+    match auth {
+        S3Auth::Env => b,
+        S3Auth::Anonymous => b.with_skip_signature(true),
+        S3Auth::Static { key_id, secret, token } => {
+            let b = b.with_skip_signature(false).with_access_key_id(key_id).with_secret_access_key(secret);
+            match token {
+                Some(t) => b.with_token(t),
+                None => b,
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -102,9 +228,32 @@ pub struct FetchConfig {
     pub retries: u32,
     /// Wall-clock cap on one attempt of one part (request + body).
     pub part_timeout: Duration,
+    /// Longest an attempt may go without progress: waiting for the response
+    /// to start, or for the next piece of its body. A connection that stops
+    /// delivering mid-body is abandoned and the part retried after this,
+    /// rather than holding its read until `part_timeout`.
+    pub stall_timeout: Duration,
+    /// The slow-attempt rule: an attempt still running after
+    /// max(`slow_min`, `slow_factor` x the typical time of recent comparable
+    /// parts) is abandoned and the part retried, once enough parts that
+    /// started after it have already finished (see `RecentParts`). Bytes may
+    /// still be arriving, so `stall_timeout` would not fire. 0 (the default)
+    /// disables it: under a saturated link a cut re-downloads its part from
+    /// the start without freeing capacity, so the rule is opt-in.
+    pub slow_factor: f64,
+    /// No attempt is cut as slow before this much time.
+    pub slow_min: Duration,
     pub connect_timeout: Duration,
     pub backoff_base: Duration,
     pub backoff_max: Duration,
+    /// Most bytes of idle staging buffers the fetcher keeps between reads
+    /// (see `StagingPool`); 0 keeps none.
+    pub staging_pool_bytes: u64,
+    /// Maximum concurrent column-chunk decodes across all reads.
+    pub decode_threads: usize,
+    /// Maximum downloaded bytes awaiting decoding across all reads.
+    /// Downloads wait when this limit is reached.
+    pub decode_backlog_bytes: u64,
 }
 
 impl Default for FetchConfig {
@@ -114,10 +263,105 @@ impl Default for FetchConfig {
             part_size: 16 << 20,
             retries: 5,
             part_timeout: Duration::from_secs(60),
+            stall_timeout: Duration::from_secs(10),
+            slow_factor: DEFAULT_SLOW_FACTOR,
+            slow_min: DEFAULT_SLOW_MIN,
             connect_timeout: Duration::from_secs(5),
             backoff_base: Duration::from_millis(100),
             backoff_max: Duration::from_secs(5),
+            staging_pool_bytes: DEFAULT_STAGING_POOL_BYTES,
+            decode_threads: default_decode_threads(None),
+            decode_backlog_bytes: DEFAULT_DECODE_BACKLOG_BYTES,
         }
+    }
+}
+
+/// Default `FetchConfig::slow_factor`.
+pub const DEFAULT_SLOW_FACTOR: f64 = 0.0;
+
+/// Default `FetchConfig::slow_min`.
+pub const DEFAULT_SLOW_MIN: Duration = Duration::from_secs(2);
+
+/// Default cap on retained staging buffers (1 GiB).
+pub const DEFAULT_STAGING_POOL_BYTES: u64 = 1 << 30;
+
+/// Default cap on downloaded-but-not-yet-decoded chunk bytes (1 GiB).
+pub const DEFAULT_DECODE_BACKLOG_BYTES: u64 = 1 << 30;
+
+/// Decode threads for a standalone reader: usable CPUs minus network
+/// threads, with a minimum of half the usable CPUs.
+pub fn default_decode_threads(net_threads: Option<usize>) -> usize {
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    cpus.saturating_sub(net_threads.unwrap_or(0)).max(cpus / 2).max(1)
+}
+
+/// Backlog accounting is in KiB so a chunk's share fits one `acquire_many`.
+const BACKLOG_UNIT: u64 = 1 << 10;
+
+/// Reusable download buffers that avoid repeated allocation and page faults.
+///
+/// Buffers are exclusively owned between `take` and `give` and may contain
+/// stale data. Callers must overwrite bytes before reading them.
+/// Returned buffers are freed if retaining them would exceed `cap`.
+/// The cap can be raised as chunk sizes become known.
+pub struct StagingPool {
+    cap: AtomicU64,
+    idle: Mutex<Vec<Vec<u8>>>,
+}
+
+impl StagingPool {
+    pub fn new(cap: u64) -> Self {
+        Self { cap: AtomicU64::new(cap), idle: Mutex::new(Vec::new()) }
+    }
+
+    /// Return a buffer of at least `need` bytes, owned until `give`.
+    /// Reuse the smallest fitting buffer or grow the largest available.
+    /// Only newly added bytes are zero-filled.
+    pub fn take(&self, need: usize) -> Vec<u8> {
+        let picked = {
+            let mut idle = self.idle.lock().unwrap();
+            let fit = idle.iter().enumerate().filter(|(_, b)| b.len() >= need).min_by_key(|(_, b)| b.len());
+            let i = fit.or_else(|| idle.iter().enumerate().max_by_key(|(_, b)| b.len())).map(|(i, _)| i);
+            i.map(|i| idle.swap_remove(i))
+        };
+        let mut buf = picked.unwrap_or_default();
+        if buf.len() < need {
+            buf.reserve_exact(need - buf.len());
+            buf.resize(need, 0);
+        }
+        // Test builds hand out buffers full of a marker byte, so any read of
+        // bytes the caller did not write (stale or never fetched) shows up.
+        #[cfg(any(test, feature = "pool-poison"))]
+        buf.fill(0xAA);
+        buf
+    }
+
+    /// Return a buffer taken with `take`. Freed (outside the lock) when
+    /// keeping it would put the idle total over the cap.
+    pub fn give(&self, buf: Vec<u8>) {
+        let mut idle = self.idle.lock().unwrap();
+        let held: u64 = idle.iter().map(|b| b.capacity() as u64).sum();
+        if held + buf.capacity() as u64 <= self.cap.load(Ordering::Relaxed) {
+            idle.push(buf);
+        } else {
+            drop(idle);
+            drop(buf);
+        }
+    }
+
+    /// (idle buffers, their total capacity in bytes).
+    pub fn retained(&self) -> (usize, u64) {
+        let idle = self.idle.lock().unwrap();
+        (idle.len(), idle.iter().map(|b| b.capacity() as u64).sum())
+    }
+
+    pub fn cap(&self) -> u64 {
+        self.cap.load(Ordering::Relaxed)
+    }
+
+    /// Raise the cap to at least `n` (never lowers it); returns the cap now.
+    pub fn raise_cap(&self, n: u64) -> u64 {
+        self.cap.fetch_max(n, Ordering::Relaxed).max(n)
     }
 }
 
@@ -182,6 +426,10 @@ pub fn plan_parts(spans: &[Span], dest_len: u64, part_size: u64) -> Result<Vec<S
 enum PartErr {
     Fatal(FetchError),
     Retryable(String),
+    /// No progress for `stall_timeout` (retryable).
+    Stalled(String),
+    /// Far slower than comparable recent parts (retryable; see `slow_watch`).
+    Slow(String),
 }
 
 fn classify(e: object_store::Error) -> PartErr {
@@ -241,6 +489,7 @@ async fn fetch_part_once(
     part: Span,
     dest: Dest,
     if_match: Option<String>,
+    stall: Duration,
 ) -> std::result::Result<Option<LocalRead>, PartErr> {
     let want_etag = if_match.clone();
     let opts = GetOptions {
@@ -248,7 +497,17 @@ async fn fetch_part_once(
         if_match,
         ..Default::default()
     };
-    let res = store.get_opts(path, opts).await.map_err(classify)?;
+    let stalled = |what: &str| {
+        PartErr::Stalled(format!(
+            "no {what} for [{}, {}) within {stall:?}",
+            part.src,
+            part.src + part.len
+        ))
+    };
+    let res = tokio::time::timeout(stall, store.get_opts(path, opts))
+        .await
+        .map_err(|_| stalled("response"))?
+        .map_err(classify)?;
     if let (Some(want), Some(got)) = (&want_etag, &res.meta.e_tag) {
         if want != got {
             return Err(PartErr::Fatal(FetchError::Changed(format!("etag {got} != {want}"))));
@@ -273,7 +532,9 @@ async fn fetch_part_once(
             // Writes happen synchronously between awaits, so cancelling this
             // future (timeout) can never leave a write in flight.
             let mut written: u64 = 0;
-            while let Some(chunk) = stream.next().await {
+            while let Some(chunk) =
+                tokio::time::timeout(stall, stream.next()).await.map_err(|_| stalled("body bytes"))?
+            {
                 let chunk = chunk.map_err(classify)?;
                 let n = chunk.len() as u64;
                 if written + n > part.len {
@@ -333,6 +594,73 @@ fn jitter(max: Duration) -> Duration {
     Duration::from_nanos((nanos as u64).wrapping_mul(2654435761) % m)
 }
 
+/// Window of recent completed S3 attempts.
+const SLOW_WINDOW: usize = 64;
+/// Minimum samples required to detect slow requests.
+const SLOW_MIN_SAMPLES: usize = 8;
+/// Minimum later-started requests that must finish before flagging a slow request.
+const SLOW_MIN_OVERTAKERS: usize = 4;
+
+/// Recent completed S3 part attempts, stored as (start, seconds per byte).
+/// Only parts at least half the configured part size are tracked, since
+/// shorter requests are dominated by request latency.
+#[derive(Debug, Default)]
+pub struct RecentParts {
+    q: Mutex<VecDeque<(tokio::time::Instant, f64)>>,
+}
+
+impl RecentParts {
+    fn comparable(cfg: &FetchConfig, len: u64) -> bool {
+        len > 0 && len.saturating_mul(2) >= cfg.part_size
+    }
+
+    fn record(&self, cfg: &FetchConfig, started: tokio::time::Instant, len: u64, took: Duration) {
+        if cfg.slow_factor <= 0.0 || !Self::comparable(cfg, len) {
+            return;
+        }
+        let mut q = self.q.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() == SLOW_WINDOW {
+            q.pop_front();
+        }
+        q.push_back((started, took.as_secs_f64() / len as f64));
+    }
+
+    /// How long an attempt of `len` bytes started at `started` may run
+    /// before it counts as slow: `factor` x the median recent time for that
+    /// many bytes. None while the window has too few samples, or too few of
+    /// them started after this attempt.
+    fn limit(&self, started: tokio::time::Instant, len: u64, factor: f64) -> Option<Duration> {
+        let q = self.q.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < SLOW_MIN_SAMPLES || q.iter().filter(|(s, _)| *s >= started).count() < SLOW_MIN_OVERTAKERS {
+            return None;
+        }
+        let mut v: Vec<f64> = q.iter().map(|&(_, r)| r).collect();
+        drop(q);
+        let mid = v.len() / 2;
+        let (_, m, _) = v.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+        Duration::try_from_secs_f64(*m * len as f64 * factor).ok()
+    }
+}
+
+/// Resolves when an attempt of `len` bytes started at `started` has run
+/// past the slow limit (see `FetchConfig::slow_factor`); never resolves when
+/// the rule is off, for the last attempt, or for a part too short to compare.
+async fn slow_watch(cfg: &FetchConfig, recent: &RecentParts, len: u64, started: tokio::time::Instant, last: bool) {
+    if last || cfg.slow_factor <= 0.0 || !RecentParts::comparable(cfg, len) {
+        return std::future::pending().await;
+    }
+    tokio::time::sleep_until(started + cfg.slow_min).await;
+    let tick = (cfg.slow_min / 4).clamp(Duration::from_millis(20), Duration::from_millis(250));
+    loop {
+        if let Some(limit) = recent.limit(started, len, cfg.slow_factor) {
+            if started.elapsed() >= limit.max(cfg.slow_min) {
+                return;
+            }
+        }
+        tokio::time::sleep(tick).await;
+    }
+}
+
 async fn fetch_part(
     store: Arc<dyn ObjectStore>,
     path: Path,
@@ -341,14 +669,20 @@ async fn fetch_part(
     cfg: Arc<FetchConfig>,
     sem: Arc<Semaphore>,
     opts: ReadOpts,
+    stats: Arc<FetchStats>,
 ) -> Result<()> {
     let stop = &opts.stop;
     let mut last = String::new();
+    // A part cut as slow keeps its GET permit and retries without backoff:
+    // the permit queue is FIFO, so giving it up would put the retry behind
+    // every part already waiting, while this part is the one holding up its
+    // file. Other failures back off and queue again as usual.
+    let mut kept: Option<tokio::sync::OwnedSemaphorePermit> = None;
     for attempt in 0..=cfg.retries {
         if stop.load(Ordering::Relaxed) {
             return Err(FetchError::Cancelled);
         }
-        if attempt > 0 {
+        if attempt > 0 && kept.is_none() {
             let exp = cfg.backoff_base.saturating_mul(1u32 << (attempt - 1).min(16));
             let d = exp.min(cfg.backoff_max);
             tokio::select! {
@@ -356,44 +690,87 @@ async fn fetch_part(
                 _ = stopped(stop) => return Err(FetchError::Cancelled),
             }
         }
-        let outcome = {
-            let _permit = tokio::select! {
-                p = sem.acquire() => p.map_err(|_| FetchError::Io("fetcher closed".into()))?,
-                _ = stopped(stop) => return Err(FetchError::Cancelled),
+        let (outcome, permit) = {
+            let permit = match kept.take() {
+                Some(p) => p,
+                None => tokio::select! {
+                    p = sem.clone().acquire_owned() => p.map_err(|_| FetchError::Io("fetcher closed".into()))?,
+                    _ = stopped(stop) => return Err(FetchError::Cancelled),
+                },
             };
             // Re-check after waiting for a slot: parts queued behind a
             // failure must not each go on to issue a GET.
             if stop.load(Ordering::Relaxed) {
                 return Err(FetchError::Cancelled);
             }
+            FetchStats::add(&stats.gets, 1);
+            if attempt > 0 {
+                FetchStats::add(&stats.retries, 1);
+            }
             // Race the attempt against the stop flag. Cancelling is safe at
             // any await point: a stream part writes only synchronously
             // between awaits, and a local part spawns its pread and returns
             // the handle within one poll -- that handle is then awaited
             // below, outside the race, to completion.
-            let attempt = tokio::time::timeout(
+            // The slow rule races the attempt the same way; the last attempt
+            // is never cut as slow, so the rule can delay a part but never
+            // fail it.
+            let started = tokio::time::Instant::now();
+            let attempt_fut = tokio::time::timeout(
                 cfg.part_timeout,
-                fetch_part_once(&store, &path, part, dest, opts.if_match.clone()),
+                fetch_part_once(&store, &path, part, dest, opts.if_match.clone(), cfg.stall_timeout),
             );
             let attempt = tokio::select! {
-                r = attempt => r,
+                r = attempt_fut => r,
+                _ = slow_watch(&cfg, &stats.recent, part.len, started, attempt == cfg.retries) => {
+                    Ok(Err(PartErr::Slow(format!(
+                        "[{}, {}) far slower than recent parts after {:?}",
+                        part.src,
+                        part.src + part.len,
+                        started.elapsed()
+                    ))))
+                }
                 _ = stopped(stop) => return Err(FetchError::Cancelled),
             };
-            match attempt {
+            let outcome = match attempt {
                 // The local read is awaited to completion, never abandoned.
                 Ok(Ok(Some(local))) => Ok(finish_local(local, part).await),
-                Ok(Ok(None)) => Ok(Ok(())),
+                Ok(Ok(None)) => {
+                    stats.recent.record(&cfg, started, part.len, started.elapsed());
+                    Ok(Ok(()))
+                }
                 Ok(Err(e)) => Ok(Err(e)),
                 Err(elapsed) => Err(elapsed),
-            }
+            };
+            (outcome, permit)
         };
+        if matches!(outcome, Ok(Err(PartErr::Slow(_)))) {
+            kept = Some(permit);
+        } else {
+            drop(permit);
+        }
         match outcome {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(PartErr::Fatal(e))) => return Err(e),
-            Ok(Err(PartErr::Retryable(msg))) => last = msg,
-            Err(_) => last = format!("attempt timed out after {:?}", cfg.part_timeout),
+            Ok(Err(PartErr::Retryable(msg))) => {
+                FetchStats::add(&stats.errors, 1);
+                last = msg
+            }
+            Ok(Err(PartErr::Stalled(msg))) => {
+                FetchStats::add(&stats.stalls, 1);
+                last = msg
+            }
+            Ok(Err(PartErr::Slow(msg))) => {
+                FetchStats::add(&stats.slow_retries, 1);
+                last = msg
+            }
+            Err(_) => {
+                FetchStats::add(&stats.part_timeouts, 1);
+                last = format!("attempt timed out after {:?}", cfg.part_timeout)
+            }
         }
     }
+    FetchStats::add(&stats.failed_parts, 1);
     Err(FetchError::Io(format!(
         "bytes [{}, {}) failed after {} attempts: {}",
         part.src,
@@ -415,6 +792,7 @@ pub async fn fetch_spans(
     cfg: Arc<FetchConfig>,
     sem: Arc<Semaphore>,
     opts: ReadOpts,
+    stats: Arc<FetchStats>,
 ) -> Result<u64> {
     let parts = plan_parts(spans, dest.len, cfg.part_size)?;
     let total: u64 = parts.iter().map(|p| p.len).sum();
@@ -428,7 +806,16 @@ pub async fn fetch_spans(
     loop {
         while set.len() < window && !stop.load(Ordering::Relaxed) {
             let Some(part) = pending.next() else { break };
-            set.spawn(fetch_part(store.clone(), path.clone(), part, dest, cfg.clone(), sem.clone(), opts.clone()));
+            set.spawn(fetch_part(
+                store.clone(),
+                path.clone(),
+                part,
+                dest,
+                cfg.clone(),
+                sem.clone(),
+                opts.clone(),
+                stats.clone(),
+            ));
         }
         let Some(joined) = set.join_next().await else { break };
         let r = joined.unwrap_or_else(|e| Err(FetchError::Io(format!("part task panicked: {e}"))));
@@ -447,13 +834,141 @@ pub async fn fetch_spans(
     }
 }
 
-/// Long-lived fetcher: config, a shared GET semaphore, and a cache of object
-/// stores (one per bucket; each owns a reqwest connection pool).
+/// Long-lived fetcher: config, a shared GET semaphore, a cache of object
+/// stores (one per bucket; each owns a reqwest connection pool), and the
+/// staging buffers dense reads reuse.
 pub struct Fetcher {
     pub cfg: Arc<FetchConfig>,
     pub s3: S3Settings,
     sem: Arc<Semaphore>,
     stores: Mutex<HashMap<String, Arc<dyn ObjectStore>>>,
+    /// Staging buffers reused across this fetcher's dense reads.
+    pub staging: StagingPool,
+    /// `cfg.decode_threads` permits: one per running chunk decode.
+    pub(crate) decode: Arc<Semaphore>,
+    /// `cfg.decode_backlog_bytes` in KiB permits (see `backlog_units`).
+    pub(crate) backlog: Arc<Semaphore>,
+    backlog_cap: u32,
+    /// Decompression scratch buffers reused by chunk decodes (at most one per
+    /// decode thread is kept), so pages do not each allocate and fault in
+    /// fresh memory.
+    scratch: Mutex<Vec<Vec<u8>>>,
+    /// Running counters of this fetcher's decode work.
+    pub stats: DecodeStats,
+    /// Running counters of this fetcher's requests.
+    pub fetch_stats: Arc<FetchStats>,
+}
+
+/// Cumulative counters of a fetcher's requests, for diagnostics (relaxed
+/// atomics, read only as a snapshot). Every failed attempt is counted once,
+/// under the reason it failed.
+#[derive(Debug, Default)]
+pub struct FetchStats {
+    /// GET attempts issued, retries included.
+    pub gets: AtomicU64,
+    /// GET attempts that were retries of a part.
+    pub retries: AtomicU64,
+    /// Attempts abandoned for no progress within `stall_timeout`.
+    pub stalls: AtomicU64,
+    /// Attempts abandoned at `part_timeout`.
+    pub part_timeouts: AtomicU64,
+    /// Attempts abandoned for running far slower than recent comparable
+    /// parts (`FetchConfig::slow_factor`).
+    pub slow_retries: AtomicU64,
+    /// Attempts that failed with any other retryable error.
+    pub errors: AtomicU64,
+    /// Parts that failed every attempt.
+    pub failed_parts: AtomicU64,
+    /// HEAD attempts that failed and were retried, or timed out.
+    pub head_failures: AtomicU64,
+    /// Recent completed parts, for the slow rule (not a counter).
+    pub(crate) recent: RecentParts,
+}
+
+impl FetchStats {
+    #[inline]
+    pub(crate) fn add(c: &AtomicU64, n: u64) {
+        c.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Every counter by name.
+    pub fn snapshot(&self) -> Vec<(&'static str, u64)> {
+        let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        vec![
+            ("gets", g(&self.gets)),
+            ("retries", g(&self.retries)),
+            ("stalls", g(&self.stalls)),
+            ("part_timeouts", g(&self.part_timeouts)),
+            ("slow_retries", g(&self.slow_retries)),
+            ("errors", g(&self.errors)),
+            ("failed_parts", g(&self.failed_parts)),
+            ("head_failures", g(&self.head_failures)),
+        ]
+    }
+}
+
+/// Cumulative counters of a fetcher's decode work, for diagnostics (relaxed
+/// atomics: cheap, and only ever read as a snapshot).
+#[derive(Debug, Default)]
+pub struct DecodeStats {
+    /// Dense and multivector data pages whose PLAIN values were decompressed straight into
+    /// the output.
+    pub pages_in_place: AtomicU64,
+    /// Dense and multivector data pages decompressed into a scratch buffer first.
+    pub pages_via_scratch: AtomicU64,
+    /// Dense and multivector data pages of an uncompressed chunk, read straight from its bytes.
+    pub pages_uncompressed: AtomicU64,
+    /// Dense and multivector dictionary-encoded data pages, and the values in them.
+    pub dict_pages: AtomicU64,
+    pub dict_values: AtomicU64,
+    /// Chunk decodes running now, and the most ever running at once.
+    pub(crate) decodes_running: AtomicU64,
+    pub peak_decodes: AtomicU64,
+    /// Most backlog bytes (landed chunks waiting to start decoding) ever
+    /// reserved at once.
+    pub peak_backlog_bytes: AtomicU64,
+    /// Multivector data pages decoded, and those of them holding a null or
+    /// empty document (decoded through the general level walk).
+    pub mv_pages: AtomicU64,
+    pub mv_pages_general: AtomicU64,
+    /// Multivector page groups decoding now, and the most ever at once (one
+    /// column chunk's page groups decode on several threads).
+    pub(crate) page_decodes_running: AtomicU64,
+    pub peak_page_decodes: AtomicU64,
+    /// Dense finite check (`read_dense(.., check_finite=true)`)
+    pub finite_pages_scanned: AtomicU64,
+    pub finite_values_scanned: AtomicU64,
+    pub finite_dict_pages_skipped: AtomicU64,
+    pub finite_dicts_nonfinite: AtomicU64,
+}
+
+impl DecodeStats {
+    /// Add `n` to counter `c`.
+    #[inline]
+    pub(crate) fn add(c: &AtomicU64, n: u64) {
+        c.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Every counter by name.
+    pub fn snapshot(&self) -> Vec<(&'static str, u64)> {
+        let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        vec![
+            ("pages_in_place", g(&self.pages_in_place)),
+            ("pages_via_scratch", g(&self.pages_via_scratch)),
+            ("pages_uncompressed", g(&self.pages_uncompressed)),
+            ("dict_pages", g(&self.dict_pages)),
+            ("dict_values", g(&self.dict_values)),
+            ("peak_decodes", g(&self.peak_decodes)),
+            ("peak_backlog_bytes", g(&self.peak_backlog_bytes)),
+            ("mv_pages", g(&self.mv_pages)),
+            ("mv_pages_general", g(&self.mv_pages_general)),
+            ("peak_page_decodes", g(&self.peak_page_decodes)),
+            ("finite_pages_scanned", g(&self.finite_pages_scanned)),
+            ("finite_values_scanned", g(&self.finite_values_scanned)),
+            ("finite_dict_pages_skipped", g(&self.finite_dict_pages_skipped)),
+            ("finite_dicts_nonfinite", g(&self.finite_dicts_nonfinite)),
+        ]
+    }
 }
 
 impl Fetcher {
@@ -464,12 +979,56 @@ impl Fetcher {
         if cfg.part_size == 0 {
             return Err(FetchError::Invalid("part_size must be > 0".into()));
         }
+        if cfg.decode_threads == 0 {
+            return Err(FetchError::Invalid("decode_threads must be > 0".into()));
+        }
+        let backlog_cap = cfg.decode_backlog_bytes.div_ceil(BACKLOG_UNIT).clamp(1, u32::MAX as u64) as u32;
         Ok(Self {
             sem: Arc::new(Semaphore::new(cfg.concurrency)),
+            staging: StagingPool::new(cfg.staging_pool_bytes),
+            decode: Arc::new(Semaphore::new(cfg.decode_threads)),
+            backlog: Arc::new(Semaphore::new(backlog_cap as usize)),
+            backlog_cap,
+            scratch: Mutex::new(Vec::new()),
+            stats: DecodeStats::default(),
+            fetch_stats: Arc::default(),
             cfg: Arc::new(cfg),
             s3,
             stores: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Backlog permits a downloaded chunk of `len` bytes holds until it
+    /// starts decoding. A chunk larger than the whole backlog takes all of
+    /// it, so it still runs instead of waiting forever.
+    pub(crate) fn backlog_units(&self, len: u64) -> u32 {
+        len.div_ceil(BACKLOG_UNIT).min(self.backlog_cap as u64) as u32
+    }
+
+    /// Backlog permits in use right now (tests and diagnostics).
+    pub fn backlog_in_use(&self) -> u64 {
+        (self.backlog_cap as u64 - self.backlog.available_permits() as u64) * BACKLOG_UNIT
+    }
+
+    /// Tests: serve local paths from `store` instead of the filesystem.
+    #[cfg(test)]
+    pub(crate) fn set_local_store(&self, store: Arc<dyn ObjectStore>) {
+        self.stores.lock().unwrap().insert("file://".into(), store);
+    }
+
+    /// A scratch buffer for one decode; hand it back with `give_scratch`.
+    pub(crate) fn take_scratch(&self) -> Vec<u8> {
+        self.scratch.lock().unwrap().pop().unwrap_or_default()
+    }
+
+    /// Keep `v` for the next decode, unless enough are kept already or it
+    /// grew unusually large (one odd file must not pin that memory).
+    pub(crate) fn give_scratch(&self, v: Vec<u8>) {
+        const KEEP_MAX: usize = 64 << 20;
+        let mut kept = self.scratch.lock().unwrap();
+        if kept.len() < self.cfg.decode_threads && v.capacity() <= KEEP_MAX {
+            kept.push(v);
+        }
     }
 
     fn client_options(&self) -> ClientOptions {
@@ -486,12 +1045,13 @@ impl Fetcher {
         o
     }
 
-    async fn s3_store(&self, bucket: &str) -> Result<Arc<dyn ObjectStore>> {
-        let key = format!("s3://{bucket}");
-        if let Some(s) = self.stores.lock().unwrap().get(&key) {
-            return Ok(s.clone());
-        }
-        let mut b = AmazonS3Builder::from_env()
+    /// Everything about a bucket's store except region resolution; pure in
+    /// `env` so tests can check that this fetcher's auth is what is applied.
+    fn s3_base_builder<I>(&self, bucket: &str, env: I) -> AmazonS3Builder
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        let mut b = s3_builder(&self.s3.auth, env)
             .with_bucket_name(bucket)
             .with_client_options(self.client_options())
             // Retries are ours (per part, covering the body too).
@@ -502,6 +1062,16 @@ impl Fetcher {
         if let Some(h) = self.s3.allow_http {
             b = b.with_allow_http(h);
         }
+        b
+    }
+
+    async fn s3_store(&self, bucket: &str) -> Result<Arc<dyn ObjectStore>> {
+        let key = format!("s3://{bucket}");
+        if let Some(s) = self.stores.lock().unwrap().get(&key) {
+            return Ok(s.clone());
+        }
+        let env = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+        let mut b = self.s3_base_builder(bucket, env);
         let env_region = std::env::var("AWS_REGION").ok().or_else(|| std::env::var("AWS_DEFAULT_REGION").ok());
         let env_endpoint = std::env::var("AWS_ENDPOINT_URL").ok().or_else(|| std::env::var("AWS_ENDPOINT").ok());
         if let Some(r) = &self.s3.region {
@@ -551,15 +1121,18 @@ impl Fetcher {
             if attempt > 0 {
                 tokio::time::sleep(self.cfg.backoff_base.saturating_mul(1u32 << (attempt - 1).min(16)).min(self.cfg.backoff_max)).await;
             }
-            match tokio::time::timeout(self.cfg.part_timeout, store.head(&path)).await {
+            // A HEAD has no body: no response within the stall limit is a stall.
+            let limit = self.cfg.part_timeout.min(self.cfg.stall_timeout);
+            match tokio::time::timeout(limit, store.head(&path)).await {
                 Ok(Ok(meta)) => return Ok((meta.size, meta.e_tag)),
                 Ok(Err(e)) => match classify(e) {
                     PartErr::Fatal(FetchError::NotFound(_)) => return Err(FetchError::NotFound(url.to_string())),
                     PartErr::Fatal(e) => return Err(FetchError::Io(format!("{url}: {e}"))),
-                    PartErr::Retryable(m) => last = m,
+                    PartErr::Retryable(m) | PartErr::Stalled(m) | PartErr::Slow(m) => last = m,
                 },
-                Err(_) => last = "HEAD timed out".into(),
+                Err(_) => last = format!("HEAD timed out after {limit:?}"),
             }
+            FetchStats::add(&self.fetch_stats.head_failures, 1);
         }
         Err(FetchError::Io(format!("{url}: HEAD failed after {} attempts: {last}", self.cfg.retries + 1)))
     }
@@ -575,7 +1148,7 @@ impl Fetcher {
             r = self.resolve(url) => r?,
             _ = stopped(&opts.stop) => return Err(FetchError::Cancelled),
         };
-        fetch_spans(store, path, spans, dest, self.cfg.clone(), self.sem.clone(), opts)
+        fetch_spans(store, path, spans, dest, self.cfg.clone(), self.sem.clone(), opts, self.fetch_stats.clone())
             .await
             .map_err(|e| match e {
                 FetchError::NotFound(_) => FetchError::NotFound(url.to_string()),
@@ -590,6 +1163,111 @@ mod tests {
     use super::*;
     use object_store::memory::InMemory;
     use object_store::PutPayload;
+
+    fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    const ENV_CREDS: &[(&str, &str)] = &[
+        ("AWS_ACCESS_KEY_ID", "ENVKEY"),
+        ("AWS_SECRET_ACCESS_KEY", "ENVSECRET"),
+        ("AWS_SESSION_TOKEN", "ENVTOKEN"),
+        ("AWS_REGION", "eu-west-2"),
+        ("HOME", "/x"),
+    ];
+
+    #[test]
+    fn s3_auth_env_keeps_env_credentials() {
+        let mut e = env(ENV_CREDS);
+        e.push(("AWS_SKIP_SIGNATURE".into(), "true".into()));
+        let b = s3_builder(&S3Auth::Env, e);
+        assert_eq!(b.get_config_value(&AmazonS3ConfigKey::AccessKeyId).as_deref(), Some("ENVKEY"));
+        assert_eq!(b.get_config_value(&AmazonS3ConfigKey::SecretAccessKey).as_deref(), Some("ENVSECRET"));
+        assert_eq!(b.get_config_value(&AmazonS3ConfigKey::Token).as_deref(), Some("ENVTOKEN"));
+        assert_eq!(b.get_config_value(&AmazonS3ConfigKey::Region).as_deref(), Some("eu-west-2"));
+        // Env mode is from_env: an env AWS_SKIP_SIGNATURE is honoured as before.
+        assert_eq!(b.get_config_value(&AmazonS3ConfigKey::SkipSignature).as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn s3_auth_static_never_pairs_with_env_token() {
+        let auth = S3Auth::Static { key_id: "K".into(), secret: "S".into(), token: None };
+        let mut e = env(ENV_CREDS);
+        e.push(("AWS_SKIP_SIGNATURE".into(), "true".into()));
+        let b = s3_builder(&auth, e);
+        assert_eq!(b.get_config_value(&AmazonS3ConfigKey::AccessKeyId).as_deref(), Some("K"));
+        assert_eq!(b.get_config_value(&AmazonS3ConfigKey::SecretAccessKey).as_deref(), Some("S"));
+        assert_eq!(b.get_config_value(&AmazonS3ConfigKey::Token), None);
+        assert_eq!(b.get_config_value(&AmazonS3ConfigKey::SkipSignature).as_deref(), Some("false"));
+        // Non-credential env settings still apply.
+        assert_eq!(b.get_config_value(&AmazonS3ConfigKey::Region).as_deref(), Some("eu-west-2"));
+        let auth = S3Auth::Static { key_id: "K".into(), secret: "S".into(), token: Some("T".into()) };
+        let b = s3_builder(&auth, env(ENV_CREDS));
+        assert_eq!(b.get_config_value(&AmazonS3ConfigKey::Token).as_deref(), Some("T"));
+    }
+
+    #[test]
+    fn s3_auth_anonymous_skips_signing_and_drops_env_keys() {
+        let mut e = env(ENV_CREDS);
+        e.push(("AWS_TOKEN".into(), "ALIASTOKEN".into()));
+        let b = s3_builder(&S3Auth::Anonymous, e);
+        assert_eq!(b.get_config_value(&AmazonS3ConfigKey::SkipSignature).as_deref(), Some("true"));
+        assert_eq!(b.get_config_value(&AmazonS3ConfigKey::AccessKeyId), None);
+        assert_eq!(b.get_config_value(&AmazonS3ConfigKey::SecretAccessKey), None);
+        assert_eq!(b.get_config_value(&AmazonS3ConfigKey::Token), None);
+        // An env secret alone must not break build() (MissingAccessKeyId).
+        let b = s3_builder(&S3Auth::Anonymous, env(&[("AWS_SECRET_ACCESS_KEY", "X"), ("AWS_REGION", "us-east-1")]));
+        b.with_bucket_name("b").build().expect("anonymous build with an env secret");
+    }
+
+    #[test]
+    fn s3_auth_from_args() {
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(S3Auth::from_args(false, None, None, None), Ok(S3Auth::Env));
+        assert_eq!(S3Auth::from_args(true, None, None, None), Ok(S3Auth::Anonymous));
+        assert_eq!(
+            S3Auth::from_args(false, s("K"), s("S"), s("T")),
+            Ok(S3Auth::Static { key_id: "K".into(), secret: "S".into(), token: s("T") })
+        );
+        assert_eq!(
+            S3Auth::from_args(false, s("K"), s("S"), None),
+            Ok(S3Auth::Static { key_id: "K".into(), secret: "S".into(), token: None })
+        );
+        for bad in [
+            (true, s("K"), s("S"), None),
+            (true, None, None, s("T")),
+            (false, s("K"), None, None),
+            (false, None, s("S"), None),
+            (false, None, None, s("T")),
+            (false, s(""), s("S"), None),
+            (false, s("K"), s("  "), None),
+            (false, s("K"), s("S"), s("")),
+        ] {
+            assert!(S3Auth::from_args(bad.0, bad.1.clone(), bad.2.clone(), bad.3.clone()).is_err(), "{:?}", bad.0);
+        }
+    }
+
+    #[test]
+    fn fetcher_applies_its_own_auth_to_bucket_stores() {
+        let mk = |auth| Fetcher::new(FetchConfig::default(), S3Settings { auth, ..Default::default() }).unwrap();
+        let get = |f: &Fetcher, k| f.s3_base_builder("b", env(ENV_CREDS)).get_config_value(&k);
+        let anon = mk(S3Auth::Anonymous);
+        assert_eq!(get(&anon, AmazonS3ConfigKey::SkipSignature).as_deref(), Some("true"));
+        assert_eq!(get(&anon, AmazonS3ConfigKey::AccessKeyId), None);
+        let st = mk(S3Auth::Static { key_id: "K".into(), secret: "S".into(), token: None });
+        assert_eq!(get(&st, AmazonS3ConfigKey::AccessKeyId).as_deref(), Some("K"));
+        assert_eq!(get(&st, AmazonS3ConfigKey::Token), None);
+        let envf = mk(S3Auth::Env);
+        assert_eq!(get(&envf, AmazonS3ConfigKey::AccessKeyId).as_deref(), Some("ENVKEY"));
+        assert_eq!(get(&envf, AmazonS3ConfigKey::Bucket).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn s3_auth_debug_hides_secrets() {
+        let auth = S3Auth::Static { key_id: "K".into(), secret: "SECRET".into(), token: Some("TOK".into()) };
+        let s = format!("{:?}", S3Settings { auth, ..Default::default() });
+        assert!(!s.contains("SECRET") && !s.contains("TOK"), "{s}");
+    }
 
     fn data(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect()
@@ -653,7 +1331,7 @@ mod tests {
                 let mut out = vec![0u8; 1000];
                 let (c, s) = cfg(part, conc);
                 let n = fetch_spans(store.clone(), path.clone(), &[Span { src: 777, len: 1000, dst: 0 }],
-                    Dest { addr: out.as_mut_ptr() as usize, len: 1000 }, c, s, ReadOpts::default()).await.unwrap();
+                    Dest { addr: out.as_mut_ptr() as usize, len: 1000 }, c, s, ReadOpts::default(), Default::default()).await.unwrap();
                 assert_eq!(n, 1000);
                 assert_eq!(&out[..], &src[777..1777]);
                 continue;
@@ -661,7 +1339,7 @@ mod tests {
             let mut out = vec![0u8; src.len()];
             let (c, s) = cfg(part, conc);
             let n = fetch_spans(store.clone(), path.clone(), &[Span { src: 0, len: src.len() as u64, dst: 0 }],
-                Dest { addr: out.as_mut_ptr() as usize, len: out.len() as u64 }, c.clone(), s.clone(), ReadOpts::default()).await.unwrap();
+                Dest { addr: out.as_mut_ptr() as usize, len: out.len() as u64 }, c.clone(), s.clone(), ReadOpts::default(), Default::default()).await.unwrap();
             assert_eq!(n as usize, src.len());
             assert_eq!(out, src, "part={part} conc={conc}");
             // Multiple spans scattered into one buffer.
@@ -672,7 +1350,7 @@ mod tests {
             ];
             let mut out = vec![0xAAu8; 80_000];
             fetch_spans(store.clone(), path.clone(), &spans,
-                Dest { addr: out.as_mut_ptr() as usize, len: out.len() as u64 }, c, s, ReadOpts::default()).await.unwrap();
+                Dest { addr: out.as_mut_ptr() as usize, len: out.len() as u64 }, c, s, ReadOpts::default(), Default::default()).await.unwrap();
             assert_eq!(&out[..1003], &src[999_000..]);
             assert_eq!(out[1003], src[500_000]);
             assert!(out[1004..2000].iter().all(|&b| b == 0xAA));
@@ -688,10 +1366,10 @@ mod tests {
         let (c, s) = cfg(300, 4);
         let mut out = vec![0u8; 2000];
         let e = fetch_spans(store.clone(), path.clone(), &[Span { src: 0, len: 1500, dst: 0 }],
-            Dest { addr: out.as_mut_ptr() as usize, len: 2000 }, c.clone(), s.clone(), ReadOpts::default()).await;
+            Dest { addr: out.as_mut_ptr() as usize, len: 2000 }, c.clone(), s.clone(), ReadOpts::default(), Default::default()).await;
         assert!(e.is_err(), "reading past EOF must fail, got {e:?}");
         let e = fetch_spans(store.clone(), Path::from("nope"), &[Span { src: 0, len: 10, dst: 0 }],
-            Dest { addr: out.as_mut_ptr() as usize, len: 2000 }, c, s, ReadOpts::default()).await;
+            Dest { addr: out.as_mut_ptr() as usize, len: 2000 }, c, s, ReadOpts::default(), Default::default()).await;
         assert!(matches!(e, Err(FetchError::NotFound(_))), "{e:?}");
     }
 
@@ -704,6 +1382,12 @@ mod tests {
         fail_first: std::sync::atomic::AtomicUsize,
         break_streams: std::sync::atomic::AtomicUsize,
         delay_first: std::sync::atomic::AtomicUsize,
+        /// Bodies that deliver their first half, then never another byte.
+        stall_streams: std::sync::atomic::AtomicUsize,
+        /// Bodies delivered in 16 pieces, `trickle_step_ms` apart: bytes keep
+        /// arriving, slowly.
+        trickle_streams: std::sync::atomic::AtomicUsize,
+        trickle_step_ms: std::sync::atomic::AtomicU64,
     }
 
     impl std::fmt::Display for Flaky {
@@ -743,6 +1427,26 @@ mod tests {
                     Err(object_store::Error::Generic { store: "flaky", source: "connection reset".into() }),
                 ];
                 r.payload = GetResultPayload::Stream(futures::stream::iter(items).boxed());
+            } else if take(&self.stall_streams) {
+                let GetResultPayload::Stream(s) = r.payload else { unreachable!() };
+                let all: Vec<u8> = s.map(|c| c.unwrap()).collect::<Vec<_>>().await.concat();
+                let half = bytes::Bytes::from(all[..all.len() / 2].to_vec());
+                let head = futures::stream::iter(vec![Ok(half)]);
+                r.payload = GetResultPayload::Stream(head.chain(futures::stream::pending()).boxed());
+            } else if take(&self.trickle_streams) {
+                let GetResultPayload::Stream(s) = r.payload else { unreachable!() };
+                let all: Vec<u8> = s.map(|c| c.unwrap()).collect::<Vec<_>>().await.concat();
+                let step = Duration::from_millis(self.trickle_step_ms.load(std::sync::atomic::Ordering::SeqCst));
+                let pieces: Vec<bytes::Bytes> =
+                    all.chunks(all.len().div_ceil(16).max(1)).map(bytes::Bytes::copy_from_slice).collect();
+                r.payload = GetResultPayload::Stream(
+                    futures::stream::iter(pieces)
+                        .then(move |b| async move {
+                            tokio::time::sleep(step).await;
+                            Ok(b)
+                        })
+                        .boxed(),
+                );
             }
             Ok(r)
         }
@@ -755,7 +1459,153 @@ mod tests {
 
     fn flaky(fail: usize, brk: usize, delay: usize) -> Flaky {
         use std::sync::atomic::AtomicUsize;
-        Flaky { inner: InMemory::new(), fail_first: AtomicUsize::new(fail), break_streams: AtomicUsize::new(brk), delay_first: AtomicUsize::new(delay) }
+        Flaky {
+            inner: InMemory::new(),
+            fail_first: AtomicUsize::new(fail),
+            break_streams: AtomicUsize::new(brk),
+            delay_first: AtomicUsize::new(delay),
+            stall_streams: AtomicUsize::new(0),
+            trickle_streams: AtomicUsize::new(0),
+            trickle_step_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Reads `n_parts` parts of 64 KiB through a store whose first `trickle`
+    /// GETs deliver their body in 16 pieces `step_ms` apart; returns the
+    /// stats and the wall time. Checks the bytes and the byte count.
+    async fn read_with_trickle(
+        n_parts: usize, trickle: usize, step_ms: u64, retries: u32, slow_min: Duration,
+    ) -> (HashMap<&'static str, u64>, Duration) {
+        read_with_trickle_backoff(n_parts, trickle, step_ms, retries, slow_min, Duration::from_millis(1)).await
+    }
+
+    async fn read_with_trickle_backoff(
+        n_parts: usize, trickle: usize, step_ms: u64, retries: u32, slow_min: Duration, backoff: Duration,
+    ) -> (HashMap<&'static str, u64>, Duration) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let part = 64 << 10;
+        let src = data(n_parts * part);
+        let f = flaky(0, 0, 0);
+        let p = Path::from("x");
+        f.inner.put(&p, PutPayload::from(src.clone())).await.unwrap();
+        let etag = f.inner.head(&p).await.unwrap().e_tag;
+        f.trickle_streams.store(trickle, SeqCst);
+        f.trickle_step_ms.store(step_ms, SeqCst);
+        let store: Arc<dyn ObjectStore> = Arc::new(f);
+        let c = Arc::new(FetchConfig {
+            part_size: part as u64, concurrency: 4, retries,
+            part_timeout: Duration::from_secs(3600), stall_timeout: Duration::from_secs(5),
+            slow_factor: 4.0, slow_min, backoff_base: backoff, backoff_max: backoff,
+            ..Default::default()
+        });
+        let stats = Arc::new(FetchStats::default());
+        let mut out = vec![0u8; src.len()];
+        let t0 = std::time::Instant::now();
+        let n = fetch_spans(store, p, &[Span { src: 0, len: src.len() as u64, dst: 0 }],
+            Dest { addr: out.as_mut_ptr() as usize, len: out.len() as u64 }, c, Arc::new(Semaphore::new(4)),
+            ReadOpts { if_match: etag, ..Default::default() }, stats.clone()).await.unwrap();
+        let took = t0.elapsed();
+        assert_eq!(n as usize, src.len(), "bytes are counted once, not per attempt");
+        assert_eq!(out, src);
+        (stats.snapshot().into_iter().collect(), took)
+    }
+
+    /// A part whose bytes keep coming, far slower than its peers, is cut
+    /// and retried once peers that started after it have finished, instead
+    /// of riding out its slow transfer (16 s here).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_trickling_part_is_retried_as_slow() {
+        let (snap, took) = read_with_trickle(64, 1, 1000, 3, Duration::from_millis(200)).await;
+        assert!(took < Duration::from_secs(5), "slow part waited {took:?}");
+        assert_eq!(snap["slow_retries"], 1, "{snap:?}");
+        assert_eq!(snap["retries"], 1, "{snap:?}");
+        assert_eq!(snap["gets"], 64 + 1, "{snap:?}");
+        assert_eq!((snap["stalls"], snap["part_timeouts"], snap["errors"]), (0, 0, 0), "{snap:?}");
+    }
+
+    /// A part cut as slow retries at once, keeping its GET permit: with a
+    /// backoff far longer than the whole read, the read still finishes fast.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_slow_cut_retries_without_backoff() {
+        let (snap, took) = read_with_trickle_backoff(
+            64, 1, 1000, 3, Duration::from_millis(200), Duration::from_secs(30)).await;
+        assert!(took < Duration::from_secs(5), "slow retry waited {took:?}");
+        assert_eq!((snap["slow_retries"], snap["retries"]), (1, 1), "{snap:?}");
+    }
+
+    /// When every part is equally slow (a slow link), none is cut as slow.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn uniformly_slow_parts_are_not_retried() {
+        let (snap, _) = read_with_trickle(24, 1000, 15, 3, Duration::from_millis(50)).await;
+        assert_eq!((snap["slow_retries"], snap["retries"]), (0, 0), "{snap:?}");
+    }
+
+    /// The last attempt is never cut as slow: with no retries left the slow
+    /// part completes, late.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_last_attempt_is_never_cut_as_slow() {
+        let (snap, took) = read_with_trickle(32, 1, 50, 0, Duration::from_millis(100)).await;
+        assert!(took >= Duration::from_millis(800), "{took:?}");
+        assert_eq!((snap["slow_retries"], snap["retries"], snap["failed_parts"]), (0, 0, 0), "{snap:?}");
+    }
+
+    /// A body that stops mid-transfer, and a response that never starts, are
+    /// each retried after `stall_timeout` instead of waiting out
+    /// `part_timeout`; each stalled attempt is counted once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stalled_attempts_retry_after_stall_timeout() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let src = data(100_000);
+        let f = flaky(0, 0, 0);
+        let p = Path::from("x");
+        f.inner.put(&p, PutPayload::from(src.clone())).await.unwrap();
+        let etag = f.inner.head(&p).await.unwrap().e_tag;
+        f.stall_streams.store(2, SeqCst);
+        f.delay_first.store(1, SeqCst);
+        let store: Arc<dyn ObjectStore> = Arc::new(f);
+        let c = Arc::new(FetchConfig {
+            part_size: 10_000, concurrency: 4, retries: 3,
+            part_timeout: Duration::from_secs(3600), stall_timeout: Duration::from_millis(200),
+            backoff_base: Duration::from_millis(1),
+            ..Default::default()
+        });
+        let stats = Arc::new(FetchStats::default());
+        let mut out = vec![0u8; src.len()];
+        let t0 = std::time::Instant::now();
+        let n = fetch_spans(store, p, &[Span { src: 0, len: src.len() as u64, dst: 0 }],
+            Dest { addr: out.as_mut_ptr() as usize, len: out.len() as u64 }, c, Arc::new(Semaphore::new(4)),
+            ReadOpts { if_match: etag, ..Default::default() }, stats.clone()).await.unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(30), "stalls waited {:?}", t0.elapsed());
+        assert_eq!(n as usize, src.len(), "bytes are counted once, not per attempt");
+        assert_eq!(out, src);
+        let snap: HashMap<_, _> = stats.snapshot().into_iter().collect();
+        assert_eq!(snap["stalls"], 3, "{snap:?}");
+        assert_eq!(snap["retries"], 3, "{snap:?}");
+        assert_eq!(snap["gets"], 10 + 3, "{snap:?}");
+        assert_eq!((snap["part_timeouts"], snap["errors"], snap["failed_parts"]), (0, 0, 0), "{snap:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_part_that_always_stalls_fails_and_is_counted() {
+        let f = flaky(0, 0, 0);
+        let p = Path::from("x");
+        f.inner.put(&p, PutPayload::from(data(1000))).await.unwrap();
+        f.stall_streams.store(1000, std::sync::atomic::Ordering::SeqCst);
+        let store: Arc<dyn ObjectStore> = Arc::new(f);
+        let c = Arc::new(FetchConfig {
+            part_size: 1000, concurrency: 1, retries: 2,
+            stall_timeout: Duration::from_millis(50), backoff_base: Duration::from_millis(1),
+            ..Default::default()
+        });
+        let stats = Arc::new(FetchStats::default());
+        let mut out = vec![0u8; 1000];
+        let e = fetch_spans(store, p, &[Span { src: 0, len: 1000, dst: 0 }],
+            Dest { addr: out.as_mut_ptr() as usize, len: 1000 }, c, Arc::new(Semaphore::new(1)),
+            ReadOpts::default(), stats.clone()).await.unwrap_err();
+        let m = e.to_string();
+        assert!(m.contains("failed after 3 attempts") && m.contains("no body bytes"), "{m}");
+        let snap: HashMap<_, _> = stats.snapshot().into_iter().collect();
+        assert_eq!((snap["stalls"], snap["failed_parts"], snap["gets"]), (3, 1, 3), "{snap:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -775,7 +1625,7 @@ mod tests {
         });
         let mut out = vec![0u8; src.len()];
         let n = fetch_spans(store, p, &[Span { src: 0, len: src.len() as u64, dst: 0 }],
-            Dest { addr: out.as_mut_ptr() as usize, len: out.len() as u64 }, c, Arc::new(Semaphore::new(4)), ReadOpts::default()).await.unwrap();
+            Dest { addr: out.as_mut_ptr() as usize, len: out.len() as u64 }, c, Arc::new(Semaphore::new(4)), ReadOpts::default(), Default::default()).await.unwrap();
         assert_eq!(n as usize, src.len());
         assert_eq!(out, src);
     }
@@ -789,7 +1639,7 @@ mod tests {
         let c = Arc::new(FetchConfig { part_size: 100, concurrency: 2, retries: 2, backoff_base: Duration::from_millis(1), ..Default::default() });
         let mut out = vec![0u8; 1000];
         let e = fetch_spans(store, p, &[Span { src: 0, len: 1000, dst: 0 }],
-            Dest { addr: out.as_mut_ptr() as usize, len: 1000 }, c, Arc::new(Semaphore::new(2)), ReadOpts::default()).await.unwrap_err();
+            Dest { addr: out.as_mut_ptr() as usize, len: 1000 }, c, Arc::new(Semaphore::new(2)), ReadOpts::default(), Default::default()).await.unwrap_err();
         let m = e.to_string();
         assert!(m.contains("failed after 3 attempts") && m.contains("injected 503"), "{m}");
     }
@@ -837,7 +1687,7 @@ mod tests {
         let mut out = vec![0u8; 100 * 16];
         let e = fetch_spans(store.clone(), p, &[Span { src: 0, len: 1600, dst: 0 }],
             Dest { addr: out.as_mut_ptr() as usize, len: 1600 }, cfg, Arc::new(Semaphore::new(1)),
-            ReadOpts::default()).await.unwrap_err();
+            ReadOpts::default(), Default::default()).await.unwrap_err();
         assert!(matches!(e, FetchError::Io(_)), "{e:?}");
         let gets = store.gets.load(std::sync::atomic::Ordering::SeqCst);
         assert!(gets <= 2, "{gets} GETs issued after a fatal error on the first");
@@ -852,13 +1702,13 @@ mod tests {
         let mut out = vec![0u8; 64];
         let opts = ReadOpts { if_match: Some("\"not-the-etag\"".into()), ..Default::default() };
         let e = fetch_spans(store.clone(), p.clone(), &[Span { src: 0, len: 64, dst: 0 }],
-            Dest { addr: out.as_mut_ptr() as usize, len: 64 }, cfg.clone(), Arc::new(Semaphore::new(4)), opts)
+            Dest { addr: out.as_mut_ptr() as usize, len: 64 }, cfg.clone(), Arc::new(Semaphore::new(4)), opts, Default::default())
             .await.unwrap_err();
         assert!(matches!(e, FetchError::Changed(_)), "{e:?}");
         let etag = store.head(&p).await.unwrap().e_tag;
         let ok = ReadOpts { if_match: etag, ..Default::default() };
         fetch_spans(store, p, &[Span { src: 0, len: 64, dst: 0 }],
-            Dest { addr: out.as_mut_ptr() as usize, len: 64 }, cfg, Arc::new(Semaphore::new(4)), ok)
+            Dest { addr: out.as_mut_ptr() as usize, len: 64 }, cfg, Arc::new(Semaphore::new(4)), ok, Default::default())
             .await.unwrap();
         assert_eq!(out, vec![1u8; 64]);
     }
@@ -873,8 +1723,45 @@ mod tests {
         let mut out = vec![0u8; 64];
         let e = fetch_spans(store, p, &[Span { src: 0, len: 64, dst: 0 }],
             Dest { addr: out.as_mut_ptr() as usize, len: 64 }, Arc::new(FetchConfig::default()),
-            Arc::new(Semaphore::new(4)), opts).await.unwrap_err();
+            Arc::new(Semaphore::new(4)), opts, Default::default()).await.unwrap_err();
         assert!(matches!(e, FetchError::Cancelled), "{e:?}");
     }
 
+    #[test]
+    fn staging_pool_best_fit_growth_and_cap() {
+        let p = StagingPool::new(1000);
+        let a = p.take(100);
+        assert_eq!((a.len(), a.capacity()), (100, 100));
+        assert!(a.iter().all(|&b| b == 0xAA), "test builds poison every buffer handed out");
+        let b = p.take(300);
+        p.give(a);
+        p.give(b);
+        assert_eq!(p.retained(), (2, 400));
+        // Smallest that fits.
+        let c = p.take(50);
+        assert_eq!(c.len(), 100);
+        p.give(c);
+        // None fits: the largest grows, exactly.
+        let d = p.take(500);
+        assert_eq!((d.len(), d.capacity()), (500, 500));
+        assert_eq!(p.retained(), (1, 100));
+        p.give(d);
+        assert_eq!(p.retained(), (2, 600));
+        // Over the cap: freed, the idle set unchanged.
+        p.give(vec![0u8; 401]);
+        assert_eq!(p.retained(), (2, 600));
+        p.give(vec![0u8; 400]);
+        assert_eq!(p.retained(), (3, 1000));
+        // Bigger than the cap on its own: never kept.
+        let q = StagingPool::new(10);
+        q.give(vec![0u8; 11]);
+        assert_eq!(q.retained(), (0, 0));
+        // Raising the cap keeps what it used to free; lowering is a no-op.
+        assert_eq!(q.raise_cap(11), 11);
+        assert_eq!(q.raise_cap(5), 11);
+        assert_eq!(q.cap(), 11);
+        q.give(vec![0u8; 11]);
+        assert_eq!(q.retained(), (1, 11));
+        assert_eq!(StagingPool::new(0).take(0).len(), 0);
+    }
 }

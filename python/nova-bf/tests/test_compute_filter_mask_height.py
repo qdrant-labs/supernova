@@ -135,6 +135,25 @@ def _rows_of(path):
     return {q: (h, s) for q, h, s in zip(t["query_id"], t["hit_ids"], t["hit_scores"])}
 
 
+def _assert_hits_close(a, b, label, ulps=2):
+    """Two `(hit_ids, hit_scores)` lists of one query: scores rank by rank
+    within `ulps` float32 ULPs, and any id in only one list scores within
+    that of the other list's last (k-th) score, i.e. it was swapped at a
+    near-tie."""
+    (ia, sa), (ib, sb) = a, b
+    assert len(ia) == len(ib), label
+
+    def close(x, y):
+        x, y = np.float32(x), np.float32(y)
+        return abs(x - y) <= ulps * np.spacing(max(abs(x), abs(y)))
+    for r, (x, y) in enumerate(zip(sa, sb)):
+        assert close(x, y), (label, r, x, y)
+    for ids, scores, other_scores, others in ((ia, sa, sb, set(ib)), (ib, sb, sa, set(ia))):
+        own = dict(zip(ids, scores))
+        for h in set(ids) - others:
+            assert close(own[h], other_scores[-1]), (label, h, own[h], other_scores[-1])
+
+
 def _force_full_height(monkeypatch):
     """Restore the pre-change behavior for the FILTER-keyed call only, leaving
     the vector_type call (string keys) alone so matrix shapes don't move."""
@@ -1503,17 +1522,40 @@ def test_randomized_differential_narrowed_vs_full_height(tmp_path, monkeypatch, 
 
     Only the mask height differs between the two runs — the query and score
     matrices keep identical shapes — so f32 accumulation order is unchanged
-    and exact equality is the right bar, ties included.
+    and exact equality is the right bar, ties included. The exception is a
+    case whose two arms compact files to different row unions (see below).
     """
     rng = np.random.default_rng(seed)
     cfg = _random_case(rng, tmp_path, f"s{seed}")
 
+    unions = {"narrow": [], "full": []}
+    arm = ["narrow"]
+    real_union_keep = compute_mod._union_keep
+
+    def union_keep(filters, keeps, n_rows):
+        keep = real_union_keep(filters, keeps, n_rows)
+        unions[arm[0]].append(np.asarray(keep).tobytes())
+        return keep
+    monkeypatch.setattr(compute_mod, "_union_keep", union_keep)
     narrowed = {n: _rows_of(p) for n, p in run_compute(cfg(f"narrow_{seed}")).items()}
+    arm[0] = "full"
     _force_full_height(monkeypatch)
     full = {n: _rows_of(p) for n, p in run_compute(cfg(f"full_{seed}")).items()}
     monkeypatch.undo()
 
     assert set(narrowed) == set(full)
+    if sorted(unions["narrow"]) != sorted(unions["full"]):
+        # The arms compacted files to different row unions: a filtered batch
+        # group (also one beside unfiltered searches) is compacted to its
+        # filters' row union, and a per-query mask's union follows its
+        # height. They then score different corpus slices, so scores may
+        # move by a ULP and near-ties may swap; compare within that.
+        for name in narrowed:
+            assert set(narrowed[name]) == set(full[name]), f"seed {seed}, {name}"
+            for q in narrowed[name]:
+                _assert_hits_close(narrowed[name][q], full[name][q],
+                                   f"seed {seed}, {name}/{q}")
+        return
     for name in narrowed:
         assert set(narrowed[name]) == set(full[name]), f"seed {seed}, {name}: query set"
         for q in narrowed[name]:

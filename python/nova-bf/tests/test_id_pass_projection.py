@@ -55,6 +55,7 @@ def _pyarrow_read_path(monkeypatch):
     looks exactly like an id-pass read. Pin the pyarrow path."""
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "0")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_SPARSE", "0")
 
 @pytest.fixture
 def corpus_and_queries(tmp_path):

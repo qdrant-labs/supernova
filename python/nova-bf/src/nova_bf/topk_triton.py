@@ -50,12 +50,43 @@ try:
     def _cutfill(S, NRM, CNRM, RANK, ORD, ENC, OUTK, OUTI, THR, LIVE, stride_s, n_cols, k,
                  BLOCK: _tl.constexpr, RBITS: _tl.constexpr,
                  HAS_NRM: _tl.constexpr, HAS_CNRM: _tl.constexpr,
-                 HAS_THR: _tl.constexpr, HAS_ENC: _tl.constexpr):
+                 HAS_THR: _tl.constexpr, HAS_ENC: _tl.constexpr,
+                 HAS_SEL: _tl.constexpr, HAS_LM: _tl.constexpr = False,
+                 LSUB: _tl.constexpr = 1, LMASK=None, ROWANY=None, n_sub_l=1,
+                 HAS_BM: _tl.constexpr = False, BM=None, bm_stride=0):
+        # LMASK / ROWANY / n_sub_l / HAS_LM / LSUB: sparse block skipping.
+        # BM / bm_stride / HAS_BM: packed per-query filter masks, with one
+        # bit per cell (MSB-first). A clear bit excludes the cell.
         row = _tl.program_id(0)
         offs = _tl.arange(0, BLOCK)
         m = offs < n_cols
 
-        s = _tl.load(S + row * stride_s + offs, mask=m, other=float("-inf"))
+        if HAS_LM:
+            # Sparse block skip (`sparse_block_skip`, requires HAS_THR): lanes of
+            # sub-blocks the bound proved dead were never written; they load as
+            # -inf, exactly the value an unelided skip kernel stores there, so
+            # every later step sees the same row. A row with no live sub-block
+            # issues no score load at all (and is then dead below: thr > -inf
+            # whenever anything was proven dead).
+            # Explicit booleans throughout (an int8 flag never feeds a mask
+            # directly; triton 3.9's interpreter rejects that). The row flag is
+            # compared on a full-width tensor rather than compared as a scalar
+            # and broadcast: under 3.9's interpreter `m & broadcast(scalar
+            # bool)` comes out int32-typed, which a load's mask also rejects.
+            ra_live = (_tl.zeros([BLOCK], dtype=_tl.int8)
+                       + _tl.load(ROWANY + row)) != 0
+            lm = m & (_tl.load(LMASK + row * n_sub_l + offs // LSUB,
+                               mask=m & ra_live, other=0) != 0)
+            s = _tl.load(S + row * stride_s + offs, mask=lm, other=float("-inf"))
+        elif HAS_BM:
+            # Excluded cells are never read: they load as -inf, the value a
+            # -inf fill of the score matrix would give them here.
+            bm_byte = _tl.load(BM + row * bm_stride + (offs >> 3), mask=m,
+                               other=0).to(_tl.int32)
+            bm_keep = m & (((bm_byte >> (7 - (offs & 7))) & 1) != 0)
+            s = _tl.load(S + row * stride_s + offs, mask=bm_keep, other=float("-inf"))
+        else:
+            s = _tl.load(S + row * stride_s + offs, mask=m, other=float("-inf"))
         if HAS_CNRM:
             # Fuse cosine's per-CORPUS-ROW norm divide into the score load.
             #
@@ -67,7 +98,12 @@ try:
             # This must be a DIVIDE, never a multiply by a precomputed
             # reciprocal: x * (1/n) != x / n, which would change the exact fp32
             # path the two-pass bound is defined against.
-            s = _tl.math.div_rn(s, _tl.load(CNRM + offs, mask=m, other=1.0))
+            if HAS_BM:
+                # Divide excluded cells by 1.0 to preserve -inf even with non-finite norms.
+                cn = _tl.load(CNRM + offs, mask=bm_keep, other=1.0)
+            else:
+                cn = _tl.load(CNRM + offs, mask=m, other=1.0)
+            s = _tl.math.div_rn(s, cn)
         if HAS_NRM:
             # Fuse cosine's per-query norm divide into the score load, avoiding a
             # separate read/write pass over the score matrix.
@@ -100,12 +136,57 @@ try:
             # "any lane >= thr_u" == "row max >= thr_u", using the same
             # masked-compare-and-sum idiom as the descents below. Pad lanes
             # sit at u == 0 and are excluded by `m` regardless.
-            alive = _tl.sum((m & (u >= thr_u)).to(_tl.int32)) > 0
+            ge = m & (u >= thr_u)
+            n_ge = _tl.sum(ge.to(_tl.int32))
+            alive = n_ge > 0
             _tl.store(LIVE + row, alive.to(_tl.uint8))
             if alive == 0:
                 # Dead rows write nothing; their outputs are undefined. Downstream folds
                 # gate on `live` and never read them; dead-row poisoning tests enforce this.
                 return
+            if HAS_BM:
+                # Pad fully excluded rows instead of selecting -inf candidates,
+                # which cannot improve the running top-K. Preserve LIVE to reflect
+                # threshold pruning independently of filtering.
+                blocks = bm_keep | (m & (s != float("-inf")))
+                if _tl.sum(blocks.to(_tl.int32)) == 0:
+                    pad = offs < k
+                    _tl.store(OUTK + row * k + offs,
+                              _tl.full([BLOCK], -9223372036854775807, _tl.int64) - 1,
+                              mask=pad)
+                    if HAS_ENC:
+                        _tl.store(OUTI + row * k + offs,
+                                  _tl.zeros([BLOCK], dtype=_tl.int64), mask=pad)
+                    else:
+                        _tl.store(OUTI + row * k + offs,
+                                  _tl.zeros([BLOCK], dtype=_tl.int32), mask=pad)
+                    return
+            if HAS_SEL:
+                if n_ge <= k:
+                    # Keep only candidates at or above the running top-k threshold
+                    # (or a stronger peer threshold). Lower scores cannot reach the
+                    # final top-k, so skip full selection and pad with NEUTRAL_KEY.
+                    # Peer thresholds may leave fewer than k local results, but the
+                    # final merged top-k is unchanged.
+                    pos = _tl.cumsum(ge.to(_tl.int32)) - 1
+                    ordv = _tl.load(ORD + offs, mask=m, other=0)
+                    key32 = (u ^ 0x80000000).to(_tl.int32, bitcast=True)
+                    packed = key32.to(_tl.int64) * 4294967296 + (0xFFFFFFFF - ordv)
+                    _tl.store(OUTK + row * k + pos, packed, mask=ge)
+                    pad = (offs >= n_ge) & (offs < k)
+                    _tl.store(OUTK + row * k + offs,
+                              _tl.full([BLOCK], -9223372036854775807, _tl.int64) - 1,
+                              mask=pad)
+                    if HAS_ENC:
+                        _tl.store(OUTI + row * k + pos,
+                                  _tl.load(ENC + offs, mask=m, other=0), mask=ge)
+                        _tl.store(OUTI + row * k + offs,
+                                  _tl.zeros([BLOCK], dtype=_tl.int64), mask=pad)
+                    else:
+                        _tl.store(OUTI + row * k + pos, offs.to(_tl.int32), mask=ge)
+                        _tl.store(OUTI + row * k + offs,
+                                  _tl.zeros([BLOCK], dtype=_tl.int32), mask=pad)
+                    return
 
         prefix = _tl.zeros([], dtype=_tl.uint32)
         for i in _tl.static_range(32):
@@ -212,12 +293,45 @@ def usage() -> dict:
         "permitted": not os.environ.get("NOVA_BF_NO_TOPK_KERNEL"),
         "launches": _LAUNCHES,
         "unavailable": _UNAVAILABLE,
+        # launches compiled with the threshold-select fast path
+        "select_launches": _SEL_LAUNCHES,
+        # launches that read a per-query filter as packed bits (`bmask`), and
+        # why that variant was turned off, if it was
+        "bitmask_launches": _BM_LAUNCHES,
+        "bitmask_unavailable": _BM_UNAVAILABLE,
     }
 
 
 def reset_usage() -> None:
-    global _LAUNCHES
+    global _LAUNCHES, _SEL_LAUNCHES, _BM_LAUNCHES
     _LAUNCHES = 0
+    _SEL_LAUNCHES = 0
+    _BM_LAUNCHES = 0
+
+
+# The packed-bit filter variant (`topk(bmask=)`): launch count, and the reason
+# it was switched off after a failure (None while it is usable).
+_BM_LAUNCHES = 0
+_BM_UNAVAILABLE: str | None = None
+
+
+def bmask_enabled() -> bool:
+    """Whether the packed-bit filter variant may still be launched."""
+    return _BM_UNAVAILABLE is None
+
+
+def disable_bmask(why: str) -> None:
+    """Stop using the packed-bit filter variant for the rest of the process.
+
+    Only that variant: the plain kernel stays on. Callers then apply the
+    filter themselves, which gives the same answer."""
+    global _BM_UNAVAILABLE
+    if _BM_UNAVAILABLE is None:
+        logger.warning("tie-break top-K: the packed filter-mask variant is off for "
+                       "the rest of this process (%s); per-query filter masks "
+                       "are now filled into the scores before the plain top-K "
+                       "kernel (NOVA_BF_PQ_MASK=nosync from the next slice)", why)
+    _BM_UNAVAILABLE = why
 
 
 _INT32_MAX = (1 << 31) - 1
@@ -454,21 +568,106 @@ def rank_of(ordinal):
     return rank
 
 
-def topk(scores, ordinal, k, scale=None, thr=None, enc=None, rank=None, cscale=None):
-    """Select top-K packed `(score, ordinal)` keys per query row.
+_SEL_LAUNCHES = 0
 
-    Returns `(keys, values, live)`. `values` contains `enc[column]` when
-    provided, otherwise column indices. `scale` applies a per-query divisor,
-    `cscale` a per-COLUMN (corpus-row) divisor applied BEFORE `scale`, and
-    `thr` enables pruning.
 
-    Dead rows have undefined outputs when pruning; callers must gate on `live`.
-    `rank` may provide a precomputed `rank_of(ordinal)` for reuse.
+def _select_on() -> bool:
+    """Threshold select (live rows with at most k lanes at or above their
+    threshold skip the radix descents). `NOVA_BF_NO_TOPK_SELECT` turns it off."""
+    return not os.environ.get("NOVA_BF_NO_TOPK_SELECT")
 
-    `rank` is `rank_of(ordinal)`; pass it to share one computation across the
-    members of a slice, which all see the same ordinal vector.
 
-    Requires unique ordinals in `[0, 0xFFFFFFFF]`.
+def _check_lmask(lmask, scores, thr, scale, cscale) -> None:
+    """The skip mask's contract with `_cutfill` (see `sparse_block_skip`)."""
+    import torch
+
+    n_q, n_cols = scores.shape
+    lv = lmask.klive
+    if not (thr is not None and scale is None and cscale is None
+            and lv.dtype is torch.int8 and lv.ndim == 2 and lv.shape[0] == n_q
+            and lv.is_contiguous() and lv.device == scores.device
+            and lv.shape[1] * lmask.sub >= n_cols and lmask.n_rows == n_cols
+            and lmask.rowany.numel() == n_q and lmask.rowany.dtype is torch.int8
+            and n_q * lv.shape[1] <= _INT32_MAX):
+        raise ValueError("block-skip mask does not fit this top-k call")
+
+
+def _check_bmask(bmask, scores) -> None:
+    """The packed filter mask's contract with `_cutfill` (see `topk`)."""
+    import torch
+
+    n_q, n_cols = scores.shape
+    b = bmask.bits
+    if not (b.dtype is torch.uint8 and b.ndim == 2 and b.shape[0] == n_q
+            and b.shape[1] * 8 >= n_cols and int(bmask.n_cols) == n_cols
+            and b.stride(1) == 1 and b.device == scores.device
+            and (n_q - 1) * b.stride(0) + b.shape[1] <= _INT32_MAX):
+        raise ValueError("packed filter mask does not fit this top-k call")
+
+
+def cutfill_call(scores, ordinal, k, outk, outi, *, scale=None, cscale=None,
+                 rank=None, enc=None, thr=None, live=None, use_sel=False, lmask=None,
+                 bmask=None):
+    """`(grid, args, kwargs)` of one `_cutfill` launch.
+
+    The single place the launch is assembled: `topk` launches with it and
+    `nova_bf.precompile` compiles with it (passing stand-in tensors that carry
+    only shape, dtype and alignment), so the version compiled ahead of the
+    scan is exactly the one the scan asks for. It reads tensor metadata only.
+    """
+    n_q, n_cols = int(scores.shape[0]), int(scores.shape[1])
+    block = _triton.next_power_of_2(n_cols)
+    args = (
+        # `scores` doubles as the NRM placeholder when unscaled, as the
+        # THR/LIVE placeholders when unpruned, and as ENC when the caller
+        # wants column indices back.
+        scores, scale if scale is not None else scores,
+        cscale if cscale is not None else scores,
+        rank, ordinal.contiguous(),
+        enc if enc is not None else scores,
+        outk, outi,
+        thr if thr is not None else scores,
+        live if live is not None else scores,
+        scores.stride(0), n_cols, k,
+    )
+    kwargs = dict(
+        BLOCK=block,
+        RBITS=max(1, int(n_cols).bit_length()),   # w lands in [1, n_cols]
+        HAS_NRM=scale is not None,
+        HAS_CNRM=cscale is not None,
+        HAS_THR=thr is not None,
+        HAS_ENC=enc is not None,
+        HAS_SEL=use_sel,
+        **({"HAS_LM": True, "LSUB": lmask.sub, "LMASK": lmask.klive,
+            "ROWANY": lmask.rowany, "n_sub_l": lmask.klive.shape[1]}
+           if lmask is not None else {}),
+        **({"HAS_BM": True, "BM": bmask.bits, "bm_stride": bmask.bits.stride(0)}
+           if bmask is not None else {}),
+        num_warps=_warps_for(block),  # 4 spills at BLOCK=8192; 8 does not.
+    )
+    return (n_q,), args, kwargs
+
+
+def topk(scores, ordinal, k, scale=None, thr=None, enc=None, rank=None, cscale=None,
+         lmask=None, bmask=None):
+    """Select top-K packed (score, ordinal) keys per query row.
+
+    Returns (keys, values, live), where values are `enc[column]` if
+    provided, otherwise column indices. `cscale` applies a per-column
+    divisor before the per-query divisor `scale`.
+
+    `thr` enables pruning. Dead rows have undefined outputs, and live
+    rows may contain NEUTRAL_KEY padding. These outputs are intended
+    for merging, not standalone top-K results.
+
+    `rank` optionally provides precomputed ordinal ranks for reuse.
+    `bmask` provides packed per-query filter bits. Excluded cells enter
+    as -inf and skip the corpus divide but not the query divide.
+    With pruning, fully excluded rows that remain -inf are padded
+    without changing liveness or merged results.
+    Cannot combine `bmask` with `lmask`.
+
+    Requires unique ordinals in [0, 0xFFFFFFFF].
     """
     import torch
 
@@ -484,7 +683,6 @@ def topk(scores, ordinal, k, scale=None, thr=None, enc=None, rank=None, cscale=N
             f"shape={tuple(rank.shape)} device={rank.device}"
         )
 
-    _block = _triton.next_power_of_2(n_cols)
     outk = torch.empty((n_q, k), dtype=torch.int64, device=scores.device)
     outi = torch.empty((n_q, k),
                        dtype=torch.int64 if enc is not None else torch.int32,
@@ -495,28 +693,30 @@ def topk(scores, ordinal, k, scale=None, thr=None, enc=None, rank=None, cscale=N
         outk.fill_(POISON_KEY)
         outi.fill_(POISON_ID if enc is not None else 0x7FFFFFFF)
 
+    use_sel = thr is not None and _select_on()
+    if lmask is not None:
+        _check_lmask(lmask, scores, thr, scale, cscale)
+    if bmask is not None:
+        if lmask is not None:
+            raise ValueError("topk takes a block-skip mask or a filter mask, not both")
+        _check_bmask(bmask, scores)
+
     # Launch on the tensors' CUDA device, not the process's current device.
-    global _LAUNCHES
+    global _LAUNCHES, _SEL_LAUNCHES, _BM_LAUNCHES
     _LAUNCHES += 1
-    with torch.cuda.device(scores.device):
-        _cutfill[(n_q,)](
-            # `scores` doubles as the NRM placeholder when unscaled, as the
-            # THR/LIVE placeholders when unpruned, and as ENC when the caller
-            # wants column indices back.
-            scores, scale if scale is not None else scores,
-            cscale if cscale is not None else scores,
-            rank, ordinal.contiguous(),
-            enc if enc is not None else scores,
-            outk, outi,
-            thr if thr is not None else scores,
-            live if live is not None else scores,
-            scores.stride(0), n_cols, k,
-            BLOCK=_block,
-            RBITS=max(1, int(n_cols).bit_length()),   # w lands in [1, n_cols]
-            HAS_NRM=scale is not None,
-            HAS_CNRM=cscale is not None,
-            HAS_THR=thr is not None,
-            HAS_ENC=enc is not None,
-            num_warps=_warps_for(_block),  # 4 spills at BLOCK=8192; 8 does not.
-        )
+    import contextlib
+
+    grid, args, kwargs = cutfill_call(scores, ordinal, k, outk, outi, scale=scale,
+                                      cscale=cscale, rank=rank, enc=enc, thr=thr,
+                                      live=live, use_sel=use_sel, lmask=lmask,
+                                      bmask=bmask)
+    # (CPU tensors only reach here under the Triton interpreter, in tests.)
+    with (torch.cuda.device(scores.device) if scores.is_cuda
+          else contextlib.nullcontext()):
+        _cutfill[grid](*args, **kwargs)
+    _SEL_LAUNCHES += int(use_sel)
+    if bmask is not None:
+        _BM_LAUNCHES += 1
+    if lmask is not None:
+        lmask.note_masked()          # counted only once the masked launch succeeded
     return outk, outi if enc is not None else outi.to(torch.int64), live

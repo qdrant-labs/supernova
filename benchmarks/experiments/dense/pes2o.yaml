@@ -1,0 +1,53 @@
+# Pes2o-VE dense, exact top-1000 cosine: nova-bf vs FAISS vs cuVS 
+name: dense_pes2o
+modality: dense
+corpus:
+  path: ${READ}/
+  column: embedding
+  recursive: false                                               # flat: 216 objects
+  region: us-east-1                                              # the bucket's region
+queries:
+  path: ~/data/queries_22723.parquet
+  column: query
+  nq: 22723                                                      # every labelled query
+search: {k: 1000, metric: cosine}
+io:
+  files_in_flight: 4
+  gets: 512
+  part_mib: 16
+  read_mode: native
+  range_scope: total
+  window_per_reader: 1 # harness ring slots per reader (nova-bf's window is its own)
+  read_ahead: auto     # the default: on, unless filter columns are large (no filters here)
+threads: 32          # one per vCPU of the g5.8xlarge, for every leg
+copies:              # pinned and overlapped both ways, for every GPU baseline
+  h2d: pinned
+  h2d_overlap: true
+  d2h: pinned
+  d2h_overlap: true
+search_name: pes2o   # legs are pes2o__<system>__r<N>
+systems:             # round-1 order
+  novabf:
+    system: novabf
+    # stock nova-bf: no NOVABF_RANGED_CONC override
+    config: ../novabf/pes2o_ve_k1000.yaml
+  # faiss.knn_gpu with a 512 MiB temp memory stack: the fastest temp memory measured
+  faiss: {system: faiss, preset: stock, temp_mem: 536870912, gpu_events: "on",
+          gpu_memory_guard: "on"}
+  # stock cuVS brute force in a 1GiB RMM pool, each file's results merged on the host (the
+  # faster merge measured).
+  cuvs: {system: cuvs, preset: stock, cuvs_merge: host, cuvs_rmm_pool: 1GiB, gpu_events: "on",
+         gpu_memory_guard: "on"}
+# legs write <this>/<run id>/<tag>
+novabf_output: ${WRITE}
+protocol: {rounds: 3}                       # the reported value is the median of 3 rotated rounds
+# checks: left at the default, mode light (light_ulps 128): unset, so
+# `--set checks.exact_scan=true` still turns on the exhaustive check
+
+prep:
+  stage:
+    - {key: PES2O_QUERIES, path: data/labelled_queries.parquet,
+       source: ../pes2o_sample/labelled_queries.parquet, how: copy}
+  queries:
+    script: bench/prep/prep_queries_pes2o.py
+    args: [data/labelled_queries.parquet, ~/data, 22723]

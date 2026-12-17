@@ -212,28 +212,37 @@ def fused_ragged_maxsim_reduce(
         raise ValueError(
             f"fused ragged reduction: a {tuple(similarity.shape)} similarity "
             f"tile makes the kernel's int32 pointer arithmetic overflow "
-            f"(> {_INT32_MAX} elements). Lower params.multivector_token_budget "
-            "(it sizes this matrix directly), or set params.multivector_kernel="
+            f"(> {_INT32_MAX} elements). Lower params.multivector_budget_mib "
+            "(it sizes this matrix), or set params.multivector_kernel="
             "'torch', whose reference path has no such limit."
         )
 
-    _fused_ragged_reduce_kernel[(n_queries * n_documents,)](
-        similarity,
-        query_offsets,
-        document_offsets,
-        out,
-        query_start,
-        query_token_base,
-        similarity.stride(0),
-        n_queries,
-        n_documents,
-        out.stride(0),
-        BLOCK_QUERY=block_query,
-        BLOCK_DOCUMENT=block_document,
-        num_warps=num_warps,
-        num_stages=2,
-    )
+    grid, args, kwargs = ragged_reduce_call(
+        similarity, query_offsets, document_offsets, out, query_start=query_start,
+        query_token_base=query_token_base, n_queries=n_queries,
+        block_query=block_query, block_document=block_document, num_warps=num_warps)
+    _fused_ragged_reduce_kernel[grid](*args, **kwargs)
     return out
+
+
+def ragged_reduce_call(similarity, query_offsets, document_offsets, out, *,
+                       query_start: int, query_token_base: int, n_queries: int,
+                       block_query: int = 8, block_document: int = 128,
+                       num_warps: int = 4):
+    """`(grid, args, kwargs)` of one `_fused_ragged_reduce_kernel` launch.
+
+    The single place the launch is assembled: `fused_ragged_maxsim_reduce`
+    launches with it and `nova_bf.precompile` compiles with it, so the version
+    compiled ahead of the scan is exactly the one the scan asks for. Tensor
+    metadata only.
+    """
+    n_documents = document_offsets.numel() - 1
+    args = (similarity, query_offsets, document_offsets, out, query_start,
+            query_token_base, similarity.stride(0), n_queries, n_documents,
+            out.stride(0))
+    kwargs = dict(BLOCK_QUERY=block_query, BLOCK_DOCUMENT=block_document,
+                  num_warps=num_warps, num_stages=2)
+    return (n_queries * n_documents,), args, kwargs
 
 # ---------------------------------------------------------------------------
 # Fused float16 pass one for multivector pruning.
@@ -376,13 +385,24 @@ def fused_fp16_token_maxima(
             or not token_rows_fit_int32(padded_m, int(out.stride(0)))):
         return None
 
-    grid = (triton.cdiv(M, block_m) * n_documents,)
-    _gemm_ragged_maxsim[grid](
-        q_half, c_half, document_offsets, out,
-        M, K, n_documents,
-        q_half.stride(0), c_half.stride(0), out.stride(0),
-        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
-        EVEN_K=(K % block_k == 0),
-        num_warps=num_warps, num_stages=num_stages,
-    )
+    grid, args, kwargs = gemm_ragged_call(q_half, c_half, document_offsets, out,
+                                          block_m=block_m, block_n=block_n,
+                                          block_k=block_k, num_warps=num_warps,
+                                          num_stages=num_stages)
+    _gemm_ragged_maxsim[grid](*args, **kwargs)
     return out
+
+
+def gemm_ragged_call(q_half, c_half, document_offsets, out, *, block_m: int = 128,
+                     block_n: int = 64, block_k: int = 64, num_warps: int = 4,
+                     num_stages: int = 3):
+    """`(grid, args, kwargs)` of one `_gemm_ragged_maxsim` launch. Shared by
+    `fused_fp16_token_maxima` and `nova_bf.precompile`; tensor metadata only."""
+    M, K = int(q_half.shape[0]), int(q_half.shape[1])
+    n_documents = int(document_offsets.numel()) - 1
+    grid = (triton.cdiv(M, block_m) * n_documents,)
+    args = (q_half, c_half, document_offsets, out, M, K, n_documents,
+            q_half.stride(0), c_half.stride(0), out.stride(0))
+    kwargs = dict(BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
+                  EVEN_K=(K % block_k == 0), num_warps=num_warps, num_stages=num_stages)
+    return grid, args, kwargs

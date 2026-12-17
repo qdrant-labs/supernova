@@ -1,9 +1,11 @@
-"""Tie-aware result comparison for tiles-mode pass two.
+"""Tie-aware result comparison for the pass-two modes that are not
+byte-identical to one-pass scoring.
 
 Tiles mode (`params.two_pass_rescore: tiles`) sums exact scores in a
-different order from the one-pass GEMM. Each side is an fp32 dot within
-`gamma_d * sum_i |q_i c_i|` of the real value (Higham's order-free bound,
-(R2) in the two-pass proof), so the two can differ by up to
+different order from the one-pass GEMM, and so can `slice` mode, whose GEMM
+runs at the live height (cuBLAS may pick another kernel for it). Each side is an fp32 dot within
+`gamma_d * sum_i |q_i c_i|` of the real value (Higham's order-free bound
+for IEEE binary32 round-to-nearest), so the two can differ by up to
 
     tol = 2 * gamma_d * B  (+ a few ulp of the score for the divides)
 
@@ -23,7 +25,7 @@ result tables (or `to_pydict()` dicts) of the same search:
   * an id at a different POSITION is allowed only where the two scores at
     that position are themselves within `tol` (a reordered near-tie).
 
-`slice` mode keeps the byte-identity assertion (`Table.equals`);
+`slice-padded` mode keeps the byte-identity assertion (`Table.equals`);
 `assert_same(mode, a, b)` picks between them.
 """
 
@@ -31,7 +33,12 @@ from __future__ import annotations
 
 import numpy as np
 
-HIT_COLUMNS = ("hit_ids", "hit_scores")
+# Per-hit columns: they move with the hits, so a near-tie swap changes them.
+# `hit_tie` (a sharded partial's tie-break ordinate) runs parallel to
+# `hit_ids` and is checked per hit id below.
+HIT_COLUMNS = ("hit_ids", "hit_scores", "hit_tie")
+# Pass-two modes compared within the bound instead of byte for byte.
+BOUNDED_MODES = ("slice", "tiles")
 U = 2.0 ** -24
 
 
@@ -86,6 +93,16 @@ def assert_same_results(got, want, *, abs_tol: float, label: str = "") -> int:
         where = f"{label}: query {qi}"
         assert len(set(ia)) == len(ia), f"{where}: a hit id repeats in {ia}"
         assert len(set(ib)) == len(ib), f"{where}: a hit id repeats in {ib}"
+        if "hit_tie" in a:
+            # The tie-break ordinate belongs to the hit: a hit on both sides
+            # must carry the same one, wherever it sits in the list.
+            ta, tb = a["hit_tie"][qi], b["hit_tie"][qi]
+            assert len(ta) == len(ia) and len(tb) == len(ib), (
+                f"{where}: hit_tie is not parallel to hit_ids")
+            tia, tib = dict(zip(ia, ta)), dict(zip(ib, tb))
+            for hid in set(ia) & set(ib):
+                assert tia[hid] == tib[hid], (
+                    f"{where}: hit {hid!r} has hit_tie {tia[hid]} vs {tib[hid]}")
         if ia == ib and sa == sb:
             continue
         n_diff += 1
@@ -115,9 +132,10 @@ def assert_same_results(got, want, *, abs_tol: float, label: str = "") -> int:
 
 def assert_same(mode: str, got, want, label: str = "", *,
                 abs_tol: float | None = None) -> None:
-    """Byte identity in slice mode; near-tie-aware equality in tiles mode."""
-    if mode == "tiles":
-        assert abs_tol is not None, "tiles mode needs a bound-based abs_tol"
+    """Byte identity in `slice-padded` mode (and for one-pass, "off");
+    near-tie-aware equality in `slice` and `tiles` modes."""
+    if mode in BOUNDED_MODES:
+        assert abs_tol is not None, f"{mode} mode needs a bound-based abs_tol"
         assert_same_results(got, want, abs_tol=abs_tol, label=label)
     else:
         assert got.equals(want), f"{label} differs"

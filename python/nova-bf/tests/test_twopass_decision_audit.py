@@ -28,7 +28,7 @@ import torch
 from nova_bf import twopass
 
 
-@pytest.fixture(autouse=True, params=["slice", "tiles"])
+@pytest.fixture(autouse=True, params=["slice", "slice-padded", "tiles"])
 def _clean(request, monkeypatch):
     # Both pass-two modes: the audits and the `_twopass_prepare` call sites
     # below must behave the same whichever granularity decides liveness.
@@ -1025,7 +1025,7 @@ def test_the_streak_is_cleared_by_a_conclusive_certification(monkeypatch):
 def test_no_unmeasured_generation_can_prune():
     """Every admitted capability must have a committed probe result ON DISK.
 
-    Theorem 1 is conditional on (R5). A capability in `_R5_GENERATIONS` that no
+    The bound assumes the tensor-core accumulation model. A capability in `_R5_GENERATIONS` that no
     probe has run on is an assumption about silicon we have never touched, and
     the two-pass would prune on it in production. The T4 is why this is not
     paranoia: it measured (8,1) where the published Turing row says (4,0), so
@@ -1244,7 +1244,7 @@ def test_the_dot_scale_reuses_the_bounds_own_query_norms(monkeypatch):
     real = twopass.query_side
 
     def spy(Q_, row_scale=None):
-        before = twopass._QCACHE.get(id(Q_))
+        before = twopass._QCACHE.get(twopass.qcache_key(Q_, row_scale))
         got = real(Q_, row_scale)
         built.append(got is not before)
         return got
@@ -1253,7 +1253,7 @@ def test_the_dot_scale_reuses_the_bounds_own_query_norms(monkeypatch):
     why, _ = _probe_a("dot", Q, C)
     assert why is None, why
     assert built and built[-1] is False, built
-    assert torch.equal(twopass._QCACHE[id(Q)]["qn"], Q.float().norm(dim=1))
+    assert torch.equal(twopass._QCACHE[twopass.qcache_key(Q)]["qn"], Q.float().norm(dim=1))
 
 
 def test_an_oom_in_the_shortfall_diagnostic_still_certifies(monkeypatch):

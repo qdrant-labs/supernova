@@ -1,0 +1,94 @@
+# nova-bf: exact top-1000 cosine search over FineWeb, restricted by a filter. Four searches:
+# text_per_query and structured_per_query give each query its own text or structured filter;
+# structured_fixed and structured_fixed50 use one filter for every query. A leg runs one of them.
+corpus:
+  path: data/corpus
+  dense_column: dense_embedding
+  date_fields: {date: rfc3339}
+queries:
+  path: data/queries/queries.parquet
+  dense_column: dense_embedding
+  id_column: query_id
+  date_fields: {date_gte: rfc3339, date_lt: rfc3339}
+output:
+  path: out/nova
+searches:
+  - name: text_per_query
+    vector_type: dense
+    metric: cosine
+    k: 1000
+    rows: {column: query_set, isin: [filtered_text]}
+    filter:
+      must:
+        - {field: text, match_text_from_query: keyword_phrase}
+      should:
+        - {field: url, match_text_from_query: domain_slot_1}
+        - {field: url, match_text_from_query: domain_slot_2}
+        - {field: url, match_text_from_query: domain_slot_3}
+        - {field: url, match_text_from_query: domain_slot_4}
+        - {field: url, match_text_from_query: domain_slot_5}
+        - {field: url, match_text_from_query: domain_slot_6}
+        - {field: url, match_text_from_query: domain_slot_7}
+        - {field: url, match_text_from_query: domain_slot_8}
+        - {field: url, match_text_from_query: domain_slot_9}
+  - name: structured_per_query
+    vector_type: dense
+    metric: cosine
+    k: 1000
+    rows: {column: query_set, isin: [structured]}
+    filter:
+      must:
+        - {field: language_score, range_from_query: {gte: ls_gte}}
+        - {field: date, range_from_query: {gte: date_gte, lt: date_lt}}
+        - {field: dump, match_from_query: dump_set}
+  - name: structured_fixed
+    vector_type: dense
+    metric: cosine
+    k: 1000
+    rows: {column: query_set, isin: [structured]}
+    # Each corpus file holds one dump, so the dumps pick the live files (10 dumps spread over
+    # the years: 30 of the first 101 files) and language_score filters rows within them (about
+    # half pass): 14,545,295 of 100,032,238 rows.
+    filter:
+      must:
+        - {field: language_score, range: {gte: 0.95}}
+        - {field: dump, match: [CC-MAIN-2013-48, CC-MAIN-2014-23, CC-MAIN-2014-49, CC-MAIN-2015-22,
+                                CC-MAIN-2015-48, CC-MAIN-2016-22, CC-MAIN-2016-50, CC-MAIN-2017-17,
+                                CC-MAIN-2017-43, CC-MAIN-2018-09]}
+  - name: structured_fixed50
+    vector_type: dense
+    metric: cosine
+    k: 1000
+    rows: {column: query_set, isin: [structured]}
+    # Dumps: the 38 dumps of the first 101 files in name (chronological) order, dropping every 
+    # fifth starting with the first, which keeps 30; 77 of the 101 files are live. 
+    # language_score >= 0.93 then passes 50,757,359 of 100,032,238 rows.
+    filter:
+      must:
+        - {field: language_score, range: {gte: 0.93}}
+        - {field: dump, match: [CC-MAIN-2013-48, CC-MAIN-2014-15, CC-MAIN-2014-23, CC-MAIN-2014-35,
+                                CC-MAIN-2014-42, CC-MAIN-2014-49, CC-MAIN-2015-06, CC-MAIN-2015-11,
+                                CC-MAIN-2015-22, CC-MAIN-2015-27, CC-MAIN-2015-32, CC-MAIN-2015-40,
+                                CC-MAIN-2016-07, CC-MAIN-2016-18, CC-MAIN-2016-22, CC-MAIN-2016-30,
+                                CC-MAIN-2016-44, CC-MAIN-2016-50, CC-MAIN-2017-04, CC-MAIN-2017-09,
+                                CC-MAIN-2017-17, CC-MAIN-2017-22, CC-MAIN-2017-26, CC-MAIN-2017-30,
+                                CC-MAIN-2017-39, CC-MAIN-2017-43, CC-MAIN-2017-47, CC-MAIN-2017-51,
+                                CC-MAIN-2018-09, CC-MAIN-2018-13]}
+params:
+  io_workers: ${NOVABF_IO_WORKERS}                  # files_in_flight of the search's io
+  rust_fetch_concurrency: ${NOVABF_RUST_FETCH_CONC}    # gets of the search's io (512)
+  rust_fetch_part_mib: ${NOVABF_RUST_FETCH_PART_MIB}   # part_mib of the search's io (16)
+  rust_fetch_dense: true
+  rust_fetch_columns: true
+  rust_fetch_chunks: 8
+  rust_fetch_backlog_mib: 1024
+  rust_fetch_overlap: auto           # the leg also sets NOVA_BF_RUST_FETCH_OVERLAP=auto
+  # io_read_ahead is not set here: the experiment's io.read_ahead sets it for every leg
+  # rust_fetch_threads / rust_fetch_decode_threads / rust_fetch_staging_mib: unset, so nova-bf
+  # sizes them itself (threads min(usable CPUs, 16); decode threads the rest of the CPUs, at
+  # least half; staging pool to peak chunk use)
+  two_pass: auto
+  two_pass_rescore: tiles
+  pipeline_pass_one: true
+  threshold_exchange: true           # off by itself with a single worker
+  trim_partials: true

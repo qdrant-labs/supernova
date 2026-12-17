@@ -368,6 +368,33 @@ def _available(state_key, state_enc, part_key, part_enc, k, live=None, thr=None)
     return 0 < w and k + w <= MAX_BLOCK
 
 
+def fold_call(state_key, state_enc, part_key, part_enc, k, out_k, out_e,
+              live=None, thr=None):
+    """`(grid, args, kwargs)` of one `_fold` launch.
+
+    The single place the launch is assembled: `fold` launches with it and
+    `nova_bf.precompile` compiles with it, so the version compiled ahead of
+    the scan is exactly the one the scan asks for. Tensor metadata only.
+    """
+    n_q = int(state_key.shape[0])
+    w = int(part_key.shape[1])
+    # A 1-D part-id vector is shared across query rows via stride-0 broadcast.
+    pe = part_enc if part_enc.ndim == 2 else part_enc.unsqueeze(0)
+    pe_s = pe.stride(0) if part_enc.ndim == 2 else 0
+    block = _triton.next_power_of_2(k + w)
+    args = (
+        state_key, state_enc, part_key, pe, out_k, out_e,
+        # state_key doubles as the LIVE/THR placeholder when unpruned
+        live if live is not None else state_key,
+        thr if thr is not None else state_key,
+        state_key.stride(0), state_enc.stride(0), part_key.stride(0), pe_s,
+        out_k.stride(0), out_e.stride(0),
+        k, w,
+    )
+    kwargs = dict(BLOCK=block, HAS_LIVE=live is not None, num_warps=_warps_for(block))
+    return (n_q,), args, kwargs
+
+
 def fold(state_key, state_enc, part_key, part_enc, k, live=None, thr=None,
          _out=None):
     """Fold `part` into the packed-key top-k state.
@@ -383,29 +410,13 @@ def fold(state_key, state_enc, part_key, part_enc, k, live=None, thr=None,
     """
     import torch
 
-    n_q = state_key.shape[0]
-    w = part_key.shape[1]
-
     # Test-only seam for comparing aliased and unaliased execution.
     out_k, out_e = (state_key, state_enc) if _out is None else _out
 
-    # A 1-D part-id vector is shared across query rows via stride-0 broadcast.
-    pe = part_enc if part_enc.ndim == 2 else part_enc.unsqueeze(0)
-    pe_s = pe.stride(0) if part_enc.ndim == 2 else 0
-    block = _triton.next_power_of_2(k + w)
     global _LAUNCHES
     _LAUNCHES += 1
+    grid, args, kwargs = fold_call(state_key, state_enc, part_key, part_enc, k,
+                                   out_k, out_e, live=live, thr=thr)
     with torch.cuda.device(state_key.device):
-        _fold[(n_q,)](
-            state_key, state_enc, part_key, pe, out_k, out_e,
-            # state_key doubles as the LIVE/THR placeholder when unpruned
-            live if live is not None else state_key,
-            thr if thr is not None else state_key,
-            state_key.stride(0), state_enc.stride(0), part_key.stride(0), pe_s,
-            out_k.stride(0), out_e.stride(0),
-            k, w,
-            BLOCK=block,
-            HAS_LIVE=live is not None,
-            num_warps=_warps_for(block),
-        )
+        _fold[grid](*args, **kwargs)
     return out_k, out_e

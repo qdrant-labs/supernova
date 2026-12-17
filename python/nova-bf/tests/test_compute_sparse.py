@@ -694,3 +694,47 @@ def test_overlapping_cancellation_zero_is_still_a_hit(tmp_path):
     assert set(hits) == {"c0", "c1"}
     assert hits["c1"] == pytest.approx(2.0, abs=1e-5)
     assert hits["c0"] == pytest.approx(0.0, abs=1e-6), "cancellation zero must survive"
+
+
+def test_a_broken_rust_fetch_is_imported_once_per_scan(tmp_path, monkeypatch):
+    """An installed rust_fetch whose __init__ raises: the import is tried
+    once per scan (on the thread that resets it), not again per file by
+    every reader thread, and every file takes the Python remap."""
+    import importlib
+    import sys
+    import threading
+
+    from nova_bf import compute
+
+    # A cache of this test's own, so a failure here cannot leave a decided
+    # "no extension" behind for later tests.
+    monkeypatch.setattr(compute, "_RUST_FETCH_MOD", [])
+    pkg = tmp_path / "broken" / "rust_fetch"
+    pkg.mkdir(parents=True)
+    tries = tmp_path / "tries"
+    (pkg / "__init__.py").write_text(
+        f"open({str(tries)!r}, 'a').write('x')\n"
+        "raise ImportError('broken extension (test)')\n")
+    monkeypatch.syspath_prepend(str(pkg.parent))
+    monkeypatch.delitem(sys.modules, "rust_fetch", raising=False)
+    importlib.invalidate_caches()
+    compute._native_remap_reset()
+    offs = np.array([0, 2], dtype=np.int64)
+    idx = np.array([1, 3], dtype=np.uint32)
+    val = np.array([0.5, 0.25], dtype=np.float32)
+    vocab = np.array([1, 3], dtype=np.uint32)
+    lut = np.array([-1, 0, -1, 1], dtype=np.int64)
+    reasons = []
+
+    def read():
+        for _ in range(20):
+            reasons.append(compute._native_remap_reason(offs, idx, val, vocab, lut))
+    threads = [threading.Thread(target=read) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert set(reasons) == {"no rust_fetch extension"} and len(reasons) == 80
+    assert tries.read_text() == "x"
+    compute._native_remap_reset()                   # a new scan decides again
+    assert tries.read_text() == "xx"

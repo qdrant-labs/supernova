@@ -1,7 +1,7 @@
 """Equivalence tests for `nova_bf.nativetok` / the `nova_textscan` crate.
 
 ONE oracle: the exact
-`_token_row_masks._arrow_scan` body (`split_pattern_regex` -> `utf8_lower` ->
+`_token_row_masks._arrow_scan` body (`split_pattern_regex` -> `lower_tokens` ->
 `list_parent_indices` -> `index_in` -> boolean scatter). The native scan is
 only ever allowed to be a performance change, so the whole
 `(n_tokens, n_rows)` grid has to come out identical — `np.array_equal`, never
@@ -83,8 +83,9 @@ def test_a_nonascii_vocabulary_token_is_served_natively():
 
 
 def test_a_combining_mark_splits_a_word_and_an_accent_does_not():
-    # U+0301 is a Mark: neither \p{L} nor \p{N}, so Arrow yields `he` and
-    # `llo`. `é` as one codepoint is a letter, so `café` stays whole.
+    # U+0301 is a Mark that is not Alphabetic, so it is not a word character
+    # (Qdrant splits on it too) and both paths yield `he` and `llo`.
+    # `é` as one codepoint is a letter, so `café` stays whole.
     _check(["héllo", "café"], ["he", "llo", "hello", "café", "caf"])
 
 
@@ -280,3 +281,96 @@ def test_fuzz_with_nonascii_vocabulary_only(seed):
     from nova_bf.tokenize import tokenize_many
     vocab = sorted({t for toks in tokenize_many(rows) for t in (toks or [])})
     _check(rows, vocab)
+
+
+# --------------------------------------------------------------------------
+# the packed output: bit order, views, padding
+# --------------------------------------------------------------------------
+
+def _fuzz_rows(rng, n):
+    rows = []
+    for _ in range(n):
+        u = rng.random()
+        if u < 0.08:
+            rows.append(None)
+        elif u < 0.14:
+            rows.append("")
+        else:
+            rows.append("".join(rng.choice(_ALPH) for _ in range(rng.randint(0, 60))))
+    return rows
+
+
+def _fuzz_vocab(rng, rows, k):
+    from nova_bf.tokenize import tokenize_many
+    seen = sorted({t for toks in tokenize_many([r for r in rows if r]) for t in (toks or [])})
+    picked = rng.sample(seen, min(k, len(seen))) if seen else []
+    return sorted(set(picked) or {"zzznowhere"})
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_scan_packed_equals_packbits_of_the_arrow_grid(seed):
+    """`scan_packed` into a column-range view of a larger zeroed grid must
+    equal `np.packbits(arrow_grid, axis=1)` byte for byte, padding included,
+    and leave every byte outside the view untouched."""
+    rng = random.Random(5000 + seed)
+    n = rng.choice([1, 7, 9, 15, 17, 63, 65, 130, rng.randint(1, 300)])
+    rows = _fuzz_rows(rng, n)
+    vocab = _fuzz_vocab(rng, rows, rng.choice([1, 2, 5, 40]))
+    arr = pa.array(rows, type=pa.large_string())
+    v = nativetok.prepare(vocab)
+    assert v is not None
+    want = np.packbits(nativetok.arrow_grid(arr, vocab), axis=1)
+
+    lead, trail = rng.randint(0, 5), rng.randint(0, 5)
+    nb = (n + 7) // 8
+    big = np.zeros((len(vocab), lead + nb + trail), dtype=np.uint8)
+    nativetok.scan_packed(arr, v, big[:, lead:lead + nb])
+    np.testing.assert_array_equal(big[:, lead:lead + nb], want)
+    assert not big[:, :lead].any() and not big[:, lead + nb:].any()
+
+
+def test_scan_packed_bit_order_is_packbits_big_endian():
+    rows = ["x" if i in (0, 3, 7, 8, 12) else "y" for i in range(13)]
+    v = nativetok.prepare(["x"])
+    got = np.zeros((1, 2), dtype=np.uint8)
+    nativetok.scan_packed(pa.array(rows, type=pa.large_string()), v, got)
+    assert got.tolist() == [[0b10010001, 0b10001000]]
+
+
+def test_scan_packed_shape_and_writability_are_checked():
+    v = nativetok.prepare(["a", "b"])
+    arr = pa.array(["a b"] * 9, type=pa.large_string())
+    for shape in [(2, 1), (2, 3), (1, 2), (3, 2)]:
+        with pytest.raises(ValueError):
+            nativetok.scan_packed(arr, v, np.zeros(shape, dtype=np.uint8))
+    with pytest.raises(TypeError):
+        nativetok.scan_packed(arr, v, np.zeros((2, 2), dtype=bool))
+    ro = np.zeros((2, 2), dtype=np.uint8)
+    ro.flags.writeable = False
+    with pytest.raises(ValueError):
+        nativetok.scan_packed(arr, v, ro)
+
+
+def test_scan_packed_concurrent_disjoint_views_of_one_grid():
+    """Many threads filling byte-disjoint column ranges of one shared grid at
+    once (the shape `_token_row_masks` uses) must not refuse the overlapping
+    address ranges nor disturb each other."""
+    from concurrent.futures import ThreadPoolExecutor
+    rng = random.Random(77)
+    rows = _fuzz_rows(rng, 2001)
+    vocab = _fuzz_vocab(rng, rows, 30)
+    col = pa.array(rows, type=pa.large_string())
+    v = nativetok.prepare(vocab)
+    want = np.packbits(nativetok.arrow_grid(col, vocab), axis=1)
+    for batch in (8, 64, 200):
+        for _ in range(3):
+            grid = np.zeros_like(want)
+
+            def run(off):
+                chunk = col.slice(off, batch)
+                nativetok.scan_packed(
+                    chunk, v, grid[:, off >> 3:(off + len(chunk) + 7) >> 3])
+
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                list(pool.map(run, range(0, len(rows), batch)))
+            np.testing.assert_array_equal(grid, want, err_msg=str(batch))

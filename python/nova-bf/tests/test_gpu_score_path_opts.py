@@ -93,14 +93,15 @@ def test_gpu_filter_mask_is_built_at_the_filters_own_height(tmp_path, monkeypatc
     cost."""
     cdir, qpath = _build(tmp_path)
     seen = []
-    real = compute_mod._plan_mask_device   # every per-query mask is built here
-
-    def spy(*a, **k):
-        m = real(*a, **k)
-        if m is not None:
-            seen.append(tuple(m.shape))
-        return m
-    monkeypatch.setattr(compute_mod, "_plan_mask_device", spy)
+    # every per-query mask is built by one of these (bool, or packed bits on
+    # the `NOVA_BF_PQ_MASK=packed` path)
+    for name in ("_plan_mask_device", "_plan_bits_device"):
+        def spy(*a, _real=getattr(compute_mod, name), **k):
+            m = _real(*a, **k)
+            if m is not None:
+                seen.append((getattr(m, "n_rows", None) or m.shape[0],))
+            return m
+        monkeypatch.setattr(compute_mod, name, spy)
     run_compute(_cfg(tmp_path, cdir, qpath, "o1"))
     assert seen, "the GPU-eligible filter never ran"
     assert {h[0] for h in seen} == {6}, f"expected height 6, got {sorted({h[0] for h in seen})}"

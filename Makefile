@@ -11,12 +11,13 @@
 #   make sweep    the `nova sweep` parameter-sweep orchestrator (controller-side only)
 #   make docs     serve the docs locally (zensical)
 #   make test     run Rust + Python tests
+#   make test-bf-fast  nova-bf fast tier (skips `slow`-marked tests)
 #   make parity   nova-bf ground-truth parity vs naive + live Qdrant (see tests/parity)
 #
 # Sub-tools follow the git model: each installs a `nova-<cmd>` on PATH, and the
 # `nova` dispatcher execs it. Install only the ones you need.
 
-.PHONY: all cli embed load storm inspect bf dist sweep docs docs-build test parity clean
+.PHONY: all cli embed load storm inspect bf dist sweep docs docs-build test test-bf-fast parity clean
 
 all: cli embed load storm inspect bf dist sweep
 	@echo
@@ -89,13 +90,32 @@ docs-build:
 # libpython at link time. Its Python tests run in nova-bf's env (S3 cases skip
 # unless RUST_FETCH_TEST_S3_ENDPOINT points at a minio).
 NOVA_BF_NATIVE := --with $(CURDIR)/crates/nova-textscan --with $(CURDIR)/python/nova-bf/rust_io
+
+# nova-bf runs its suite in parallel (pytest-xdist)
+BF_CORES := $(shell env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+BF_WORKERS ?= $(shell n=$$(( $(BF_CORES) / 4 )); [ $$n -lt 1 ] && n=1; [ $$n -gt 16 ] && n=16; echo $$n)
+BF_PYTEST := MALLOC_ARENA_MAX=2 uv run --directory python/nova-bf --extra dev $(NOVA_BF_NATIVE) pytest -q
+
+# $(call bf_suite,MARKER_EXPR): the nova-bf suite, optionally narrowed by a
+# pytest -m expression (empty = everything).
+BF_PAR = $(if $(filter-out 1,$(BF_WORKERS)),-n $(BF_WORKERS) --dist loadfile)
+define bf_suite
+	@echo "nova-bf: $(BF_WORKERS) worker(s) ($(BF_CORES) cores)"
+	$(BF_PYTEST) $(BF_PAR) $(if $(1),-m "$(1)")
+endef
 test:
 	cargo test
 	cargo test --manifest-path python/nova-bf/rust_io/Cargo.toml --no-default-features
 	uv run --directory python/nova-embed --extra dev pytest -q || true
-	uv run --directory python/nova-bf --extra dev $(NOVA_BF_NATIVE) pytest -q
+	$(call bf_suite,)
 	uv run --directory python/nova-bf --extra dev $(NOVA_BF_NATIVE) pytest -q rust_io/tests
 	uv run --directory python/nova-sweep --extra dev pytest -q || true
+
+# nova-bf fast tier: everything except tests marked `slow` (see `_SLOW` in
+# python/nova-bf/tests/conftest.py; each is unique, just expensive on CPU).
+# `make test` still runs the full suite. Workers: see BF_WORKERS above.
+test-bf-fast:
+	$(call bf_suite,not slow)
 
 # nova-bf three-way parity: nova-bf vs a plain-Python reference vs a live
 # Qdrant, over dense/sparse/multivector, the filter language, sharded
@@ -104,7 +124,7 @@ test:
 # See python/nova-bf/tests/parity/README.md
 parity:
 	uv run --directory python/nova-bf --extra dev --with qdrant-client \
-		bash ../../scripts/parity.sh
+		bash tests/parity/run.sh
 
 clean:
 	cargo clean

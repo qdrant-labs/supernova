@@ -1,0 +1,58 @@
+# FineWeb-100M sparse (gte), exact top-1000 dot: nova-bf vs cuVS (patched sparse) vs SPARe.
+
+name: sparse_fineweb
+modality: sparse
+corpus:
+  path: ${READ}/
+  column: sparse_embedding
+  recursive: true                             # the files sit in shard sub-prefixes 00/ .. 99/
+  region: us-east-1                           # the bucket's region
+queries:
+  path: ~/data/queries_fineweb.parquet        # the `queries` step's output (run by `bench launch`)
+  column: sparse_embedding
+  nq: 10000                                   # every query in the file
+search: {k: 1000, metric: ip}                 # nova-bf config: dot
+# FineWeb-100M: the first 101 files of the corpus in path order (all in shard 00/), 100,032,238 rows
+subset: {files: 101}
+io:
+  # the default for every system (a system's own `io:` overrides it)
+  files_in_flight: 8
+  gets: 512
+  part_mib: 16
+  read_mode: native
+  range_scope: total
+  window_per_reader: 1 # harness ring slots per reader (nova-bf's window is its own)
+  read_ahead: auto     # the default: on, unless filter columns are large (no filters here)
+threads: 32          # one per vCPU of the g5.8xlarge, for every leg
+copies:              # pinned and overlapped both ways, for every GPU baseline
+  h2d: pinned
+  h2d_overlap: true
+  d2h: pinned
+  d2h_overlap: true
+search_name: sparse  # legs are sparse__<system>__r<N>
+systems:             # round-1 order: novabf, cuvs, spare
+  novabf:
+    system: novabf
+    # stock nova-bf: no NOVABF_RANGED_CONC override (its own defaults). sparse_batch 8192
+    config: ../novabf/fineweb_100m_sparse_k1000.yaml
+    sparse_batch: 8192
+  # each file's results merged on the host, overlapped with the next search, in a 1GiB RMM pool
+  cuvs: {system: cuvs, preset: stock, sparse_project: query-vocab,
+         cuvs_sparse_batches: 131072xstock, cuvs_merge: host,
+         cuvs_rmm_pool: 1GiB, gpu_events: "on", gpu_memory_guard: "on"}
+  spare: {system: spare, preset: batched_dot, spare_mode: dot, sparse_project: query-vocab,
+          spare_max_mib: 4096, spare_topk_layout: contiguous, no_spare_events: false,
+          gpu_events: "on", gpu_memory_guard: "on",
+          # 2 harness ring slots per reader: the faster setting measured for SPARe
+          io: {window_per_reader: 2}}
+novabf_output: ${WRITE}   # legs write <this>/<run id>/<tag>
+protocol: {rounds: 3}                         # the reported value is the median of 3 rotated rounds
+# checks: left at the default, mode light (light_ulps 128): unset, so
+# `--set checks.exact_scan=true` still turns on the exhaustive check
+prep:
+  stage:
+    - {key: FINEWEB_QUERIES, path: data/ms_marco_shared_queries_fp32.parquet,
+       source: fineweb_redo_files/ms_marco_shared_queries_fp32.parquet, how: copy}
+  queries:
+    script: bench/prep/prep_queries_fineweb.py
+    args: [data/ms_marco_shared_queries_fp32.parquet, ~/data]

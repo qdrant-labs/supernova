@@ -13,10 +13,14 @@ The bound requires no measured conversion residuals. Its data-independent
 terms depend on dimension and numeric format, while its absolute-error terms
 depend only on the scale and norm summaries needed by the scoring path.
 
-Rows that remain live are recomputed with the ordinary fp32 `_scores` path.
-Because changing the GEMM height can change cuBLAS's accumulation order, live
-rows are padded to candidate heights and each execution shape is verified
-bit-for-bit against the full-height product before its scores are trusted.
+Rows that remain live are recomputed with the ordinary fp32 `_scores` path
+(or, in `tiles` mode, only their live query/tile pairs). The bound holds for
+an fp32 dot product summed in any order, so pass two may run at any GEMM
+height. By default (`slice`) it runs at exactly the live height; its scores
+can then differ from the one-pass ones in the last bits, because cuBLAS may
+pick a different kernel for a different height. `slice-padded` instead pads
+the live rows to candidate heights, each verified bit-for-bit against the
+full-height product, so its output is byte-identical to one-pass scoring.
 
 On CUDA, pruning requires the fused Triton pass-one kernel. `_gemm_rowmax`
 accumulates the half-input product in float32 and computes the scaled row max
@@ -433,6 +437,13 @@ def scale_mismatch_mask(scale, norms):
 #
 # Pruned rows are not observed by this audit, so it cannot detect every unsafe
 # pruning decision and is not a substitute for an audit that scores dead rows.
+#
+# By default it samples one eligible slice in `DEFAULT_AUDIT_RATE`: the audit
+# re-reads every rescored tile, so checking every slice is a noticeable share
+# of a scan, while a sample still checks the bound continuously on real inputs
+# (and on GPUs the bound has not been measured on). `NOVA_BF_TWOPASS_AUDIT=1`
+# restores auditing every slice.
+DEFAULT_AUDIT_RATE = 64
 
 _AUDIT_RATE: int | None = None
 _AUDIT_WARNED = False
@@ -442,12 +453,13 @@ def audit_rate() -> int:
     """Return the live-row audit sampling rate.
 
     `NOVA_BF_TWOPASS_AUDIT=N` audits one eligible slice in N. Zero disables
-    auditing; the default is 1 (every eligible slice).
+    auditing; the default is `DEFAULT_AUDIT_RATE`. A malformed or negative
+    value audits every slice rather than switching the audit off.
     """
     global _AUDIT_RATE
 
     if _AUDIT_RATE is None:
-        raw = os.environ.get("NOVA_BF_TWOPASS_AUDIT", "1")
+        raw = os.environ.get("NOVA_BF_TWOPASS_AUDIT", str(DEFAULT_AUDIT_RATE))
         try:
             v = int(raw)
             _AUDIT_RATE = v if v >= 0 else 1
@@ -588,8 +600,9 @@ def audit_live_rows(scores, n_live: int, idx, upper, row_scale=None,
                     eps_used=None) -> int:
     """Check `upper >= max_c s_e` on rows scored exactly.
 
-    `scores` contains the padded exact scores; only the first `n_live` rows are
-    real. `idx` maps those rows back to `upper` and `row_scale`.
+    `scores` contains the exact scores; only the first `n_live` rows are
+    real (`slice-padded` mode appends padding rows). `idx` maps those rows
+    back to `upper` and `row_scale`.
 
     If `row_scale` is provided, apply it before comparing against `upper`.
     Non-finite rows are excluded from the audit.
@@ -773,20 +786,20 @@ def exact_math_mode_flags(device) -> str | None:
     if emu is not None and emu != "0":
         return (f"CUBLAS_EMULATE_SINGLE_PRECISION={emu!r} enables cuBLAS "
                 f"single-precision emulation. bf16x9 and friends are not the "
-                f"IEEE binary32 arithmetic (R2) describes, however accurate "
+                f"IEEE binary32 arithmetic the bound assumes, however accurate "
                 f"they are, and the `1 + 2**-13` probe cannot see them")
 
     strategy = os.environ.get("CUBLAS_EMULATION_STRATEGY")
     if strategy:
         return (f"CUBLAS_EMULATION_STRATEGY={strategy!r} is set; even with the "
                 f"enable flag unset this signals an emulation configuration "
-                f"P3 does not admit")
+                f"the exact pass does not admit")
 
     override = os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE")
     if override and override not in ("0", "false", "False", ""):
         return (
             f"TORCH_ALLOW_TF32_CUBLAS_OVERRIDE={override!r} is set, which "
-            f"makes cuBLAS matmul default to TF32. (R2) and the `gamma_d` "
+            f"makes cuBLAS matmul default to TF32. The exact-pass error model and the `gamma_d` "
             f"term are stated for IEEE binary32 round-to-nearest"
         )
 
@@ -795,13 +808,13 @@ def exact_math_mode_flags(device) -> str | None:
         prec = m.fp32_precision
     except Exception as exc:           # noqa: BLE001
         return (f"torch cannot report `matmul.fp32_precision` ({exc!r}), so "
-                f"the exact pass's arithmetic mode is unknown; P3 needs it "
+                f"the exact pass's arithmetic mode is unknown; the bound needs it "
                 f"KNOWN, not assumed")
 
     # Accept only settings that resolve to full binary32 computation.
     if prec not in ("ieee", "none"):
         return (f"the exact pass would run with matmul.fp32_precision="
-                f"{prec!r}. (R2) and the `gamma_d` term are stated for IEEE "
+                f"{prec!r}. The exact-pass error model and the `gamma_d` term are stated for IEEE "
                 f"binary32 round-to-nearest; anything else adds an input "
                 f"conversion error the bound does not carry")
 
@@ -809,11 +822,11 @@ def exact_math_mode_flags(device) -> str | None:
         if m.allow_tf32:
             return ("the exact pass would run with "
                     "torch.backends.cuda.matmul.allow_tf32=True, which is not "
-                    "the binary32 arithmetic (R2) describes")
+                    "the binary32 arithmetic the bound assumes")
     except Exception:                  # noqa: BLE001
         # An unreadable legacy/new API state is not evidence that TF32 is off.
         return ("torch reports a mixed legacy/new TF32 API state for cuBLAS "
-                "matmul, so `allow_tf32` cannot be read; P3 is not established")
+                "matmul, so `allow_tf32` cannot be read; binary32 arithmetic is not established")
 
     return None
 
@@ -846,7 +859,7 @@ def probe_exact_math_mode(device) -> str | None:
     except Exception as exc:                       # noqa: BLE001
         return (
             f"the exact-pass arithmetic probe could not run on {device} "
-            f"({exc!r}). P3 needs the arithmetic mode KNOWN, and a probe that "
+            f"({exc!r}). The bound needs the arithmetic mode KNOWN, and a probe that "
             f"did not complete has established nothing"
         )
     if got != x:
@@ -854,7 +867,7 @@ def probe_exact_math_mode(device) -> str | None:
             f"the exact-pass GEMM on {device} returned {got!r} for a product "
             f"whose binary32 value is {x!r}. `1 + 2**-13` survives binary32 "
             f"and collapses to 1.0 under TF32 (10 mantissa bits) or bfloat16 "
-            f"(7), so this GEMM is not doing the arithmetic (R2) assumes -- "
+            f"(7), so this GEMM is not doing the arithmetic the bound assumes -- "
             f"whatever the precision flags report"
         )
     return None
@@ -979,7 +992,7 @@ def prunability_cut(qn, cn_min: float):
 
 # Evaluate guards on the GPU to avoid host synchronization before pass one.
 # Match host-side comparisons and precision, using float64 where required
-# by the proof. Refused slices receive +inf bounds, preventing pruning.
+# by the bound. Refused slices receive +inf bounds, preventing pruning.
 # Guard results are read back together after the kernel is launched.
 
 # Refusal priority matches the original host-side checks.
@@ -1040,9 +1053,10 @@ def prunability_cut_t(qn, cn_min, halves=None):
     return q_rows | ~cn_ok
 
 
-# Exact live-row GEMMs are padded to candidate heights before execution.
-# `_verify_shape` still checks every height actually used against the full
-# query height, so these constants only choose which shapes are attempted.
+# `slice-padded` mode only: the live-row GEMM is padded to one of these
+# heights so its scores are byte-identical to the full-height product.
+# `_verify_shape` checks every height actually used against the full query
+# height on the device, so these constants only choose which shapes are tried.
 PAD_QUANTUM = 1024
 PAD_FLOOR = 7168
 PAD_SMALL = (2048, 4096, 5120)
@@ -1055,25 +1069,33 @@ assert PAD_FLOOR % PAD_QUANTUM == 0, \
 # the full-height path.
 MAX_PAD_TRIES = 4
 
-# Below this query height, two-pass pruning is not expected to pay for itself.
-# At 8192 rows the smallest padded exact height (PAD_SMALL's 2048) is a quarter
-# of the full GEMM, so a late-run live fraction of a few percent still costs
-# ~0.25 (pass one) + 0.25 (padded pass two) of plain fp32.
-MIN_QUERY_ROWS = 8192
+# `slice-padded` mode only: the smallest query height it scores in two passes;
+# shorter groups are scored in one pass. The reproducibility mode keeps the
+# shapes it has always used: `_verify_shape` samples one gather per shape, and
+# at small heights a narrowed GEMM can round a row differently depending on
+# which rows it holds, which that sample may not see. `slice` and `tiles`
+# have no query floor.
+PADDED_MIN_QUERY_ROWS = 8192
 
 # Maximum live fraction for using the two-pass path by default.
 DEFAULT_THRESHOLD = 0.50
 
 # --- pass-two rescoring granularity -------------------------------------------
 
-# `slice` rescores live queries with a verified-height cuBLAS GEMM,
-# producing byte-identical one-pass scores.
-# `tiles` (default) rescores only live query/tile pairs in FP32, safely
-# reducing work but potentially changing near-tie rankings due to
-# different summation order. Pruned pairs are filled with -inf.
-# Falls back to slice mode when tile rescoring is inefficient or unavailable.
+# Every mode prunes safely; they differ in how much they rescore and whether
+# the scores are byte-identical to one-pass scoring.
+# `slice` rescores the live queries across the whole slice with a cuBLAS GEMM
+#   at exactly the live height. A different height can change cuBLAS's
+#   summation order, so scores may differ from one-pass in the last bits and
+#   near-ties may reorder.
+# `slice-padded` is `slice` with the GEMM padded to a verified height
+#   (`PAD_*`, `_verify_shape`): byte-identical to one-pass scoring, for ground
+#   truth that must reproduce it exactly.
+# `tiles` (default) rescores only live query/tile pairs in FP32, a different
+#   summation order again. Pruned pairs are filled with -inf. It falls back to
+#   the `slice` pass two when tile rescoring is inefficient or unavailable.
 # Configured via `two_pass_rescore`; NOVA_BF_TWOPASS_RESCORE overrides it.
-RESCORE_MODES = ("slice", "tiles")
+RESCORE_MODES = ("slice", "slice-padded", "tiles")
 _RESCORE: str | None = None
 _RESCORE_WARNED = False
 
@@ -1081,8 +1103,8 @@ _RESCORE_WARNED = False
 # threshold. Slice mode uses DEFAULT_THRESHOLD.
 DEFAULT_TILE_THRESHOLD = 0.20
 
-# Fall back to slice mode when tile rescoring becomes more expensive
-# than a padded GEMM. Both paths preserve correctness.
+# Fall back to the slice pass two when tile rescoring becomes more expensive
+# than the live-row GEMM. Both paths preserve correctness.
 TILE_CROSSOVER = 1.0 / 3.0
 
 # CPU tile width; CUDA uses the fused kernel's BLOCK_N.
@@ -1226,8 +1248,15 @@ try:
                 g = g.to(_tl.float32)
             cs = _tl.load(CS + offs, mask=m, other=0.0)
 
-            # Reapply the mask after multiplication so padded lanes remain -inf.
-            v = _tl.where(m, g * cs, float("-inf"))
+            # A half Gram entry too large for fp16 is +/-inf, and inf * 0 is
+            # NaN. After cosine scaling such an entry is not necessarily the
+            # row's smallest, and `maximum` drops NaN, so a max that skips it
+            # could fall below the row's true best: any non-finite product
+            # makes the row unprunable instead. The mask is applied last so
+            # padded lanes remain -inf.
+            v = g * cs
+            v = _tl.where(_tl.abs(v) < float("inf"), v, float("inf"))
+            v = _tl.where(m, v, float("-inf"))
             acc = _tl.maximum(acc, v)
 
         _tl.store(OUT + row, _tl.max(acc))
@@ -1346,6 +1375,17 @@ def tiles_mode() -> bool:
     return rescore_mode() == "tiles"
 
 
+def padded_mode() -> bool:
+    """Whether slice-mode pass two runs on verified padded heights."""
+    return rescore_mode() == "slice-padded"
+
+
+def padded_admits(n_full: int) -> bool:
+    """Whether a `slice-padded` run scores a group of `n_full` query rows in
+    two passes (see `PADDED_MIN_QUERY_ROWS`)."""
+    return int(n_full) >= PADDED_MIN_QUERY_ROWS
+
+
 # `params.pipeline_pass_one`, recorded per run by `run_compute`.
 _PIPELINE = None
 
@@ -1417,6 +1457,47 @@ def _fraction_env(name: str, default: float) -> float:
     if not (0.0 <= got <= 1.0):
         return _bad("is not a live fraction in [0, 1]")
     return got
+
+
+# Filtered-group rule: logged once per run when it first keeps a group out.
+_FILTERED_LOGGED = False
+
+
+def filtered_allowed() -> bool:
+    """May a score group whose members ALL carry a filter (fixed or
+    per-query) use the two-pass?
+
+    Off by default: such a group scores one-pass. Filtered rows are already
+    narrowed before scoring (fixed filters compact the batch to the rows that
+    pass, the file skip shrinks per-query groups), so the screen has fewer
+    rows left to skip and its extra kernel launches cost more than it saves.
+    `NOVA_BF_TWOPASS_FILTERED=1` allows it again. Groups with at least one
+    unfiltered member keep the two-pass, except when the batch shares one
+    Gram across metrics: there the two-pass runs for every group or none, so
+    a one-pass group turns it off for the others too (they read their scores
+    from the full Gram that group needs anyway).
+    """
+    raw = os.environ.get("NOVA_BF_TWOPASS_FILTERED")
+    if raw is None:
+        return False
+    v = raw.strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("", "0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"NOVA_BF_TWOPASS_FILTERED must be a boolean (1/0, true/false), got {raw!r}")
+
+
+def note_filtered_skip() -> None:
+    """Log, once per run, that a filtered-only group scores one-pass."""
+    global _FILTERED_LOGGED
+    if not _FILTERED_LOGGED:
+        _FILTERED_LOGGED = True
+        logger.info(
+            "two-pass dense scoring is off for score groups whose searches all "
+            "have filters; they score one-pass "
+            "(NOVA_BF_TWOPASS_FILTERED=1 allows it)")
 
 
 def force_engage() -> bool:
@@ -1621,13 +1702,61 @@ def fuse_available(Qh, Ch, cs) -> bool:
     if Qh.shape[1] != Ch.shape[1] or cs.shape[0] != Ch.shape[0]:
         return False
     M, K, N = int(Qh.shape[0]), int(Qh.shape[1]), int(Ch.shape[0])
+    return fused_shape_ok(M, N, K)
+
+
+def fused_shape_ok(M: int, N: int, K: int) -> bool:
+    """The shape limits of the fused kernel's int32 offsets. Every offset the
+    kernel forms is int32 in Triton unless the pointer arithmetic is widened;
+    the largest is (M-1)*K for `Q`."""
     if M <= 0 or N <= 0 or K <= 0:
         return False
-    # Every offset the kernel forms is int32 in Triton unless the pointer
-    # arithmetic is widened; the largest is (M-1)*K for `Q`.
-    if M * K >= 2 ** 31 or N * K >= 2 ** 31:
-        return False
-    return True
+    return M * K < 2 ** 31 and N * K < 2 ** 31
+
+
+def fused_tiles_ok(M: int, N: int, block_n: int) -> bool:
+    """The flattened `(n_tiles, M)` output offset stays within signed int32."""
+    return _triton.cdiv(N, block_n) * M < 2 ** 31
+
+
+def fused_launches(M: int, N: int, K: int, config) -> bool:
+    """Whether `fused_rowmax` launches the fused kernel for this shape and
+    configuration (dtypes, devices and contiguity always hold in the scan's
+    pass one). Used by the setup phase's plan."""
+    return (fused_off() is None and _gemm_rowmax is not None
+            and fused_shape_ok(M, N, K) and _config_ok(tuple(config))
+            and fused_tiles_ok(M, N, config[1]))
+
+def rowmax_scaled_call(g, cs, out):
+    """`(grid, args, kwargs)` of one `_rowmax_scaled` launch over the
+    materialized Gram `g` (rows = queries, columns = corpus rows). Shared by
+    the launch and `nova_bf.precompile`; tensor metadata only."""
+    import torch
+
+    n_q, n_cols = int(g.shape[0]), int(g.shape[1])
+    block = min(2048, _triton.next_power_of_2(n_cols))
+    args = (g, cs, out, g.stride(0), n_cols)
+    kwargs = dict(BLOCK=block, IS_F16=g.dtype is not torch.float32, num_warps=8)
+    return (n_q,), args, kwargs
+
+
+def gemm_rowmax_call(Qh, Ch, cs, part, config):
+    """`(grid, args, kwargs)` of one fused pass-one launch.
+
+    The single place the launch is assembled: `fused_rowmax` launches with it
+    and `nova_bf.precompile` compiles with it, so the version compiled ahead of
+    the scan is exactly the one the scan asks for. Tensor metadata only.
+    """
+    bm, bn, bk, gm, stages, warps = config
+    M, K = int(Qh.shape[0]), int(Qh.shape[1])
+    N = int(Ch.shape[0])
+    n_tiles = _triton.cdiv(N, bn)
+    grid = (_triton.cdiv(M, bm) * n_tiles,)
+    args = (Qh, Ch, cs, part, M, N, K, Qh.stride(0), Ch.stride(0), part.stride(0))
+    kwargs = dict(BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, GROUP_M=gm,
+                  EVEN_K=(K % bk == 0), num_stages=stages, num_warps=warps)
+    return grid, args, kwargs
+
 
 def fused_rowmax(Qh, Ch, cs, config=None, probe=False, with_tiles=False):
     """Compute pass-one row maxima without materializing the Gram matrix.
@@ -1646,7 +1775,7 @@ def fused_rowmax(Qh, Ch, cs, config=None, probe=False, with_tiles=False):
     global _FUSE_LAUNCHES
     if not fuse_available(Qh, Ch, cs):
         return None
-    M, K = int(Qh.shape[0]), int(Qh.shape[1])
+    M = int(Qh.shape[0])
     N = int(Ch.shape[0])
     bm, bn, bk, gm, stages, warps = config or fuse_config(Qh, Ch)
     if not _config_ok((bm, bn, bk, gm, stages, warps)):
@@ -1654,7 +1783,7 @@ def fused_rowmax(Qh, Ch, cs, config=None, probe=False, with_tiles=False):
     n_tiles = _triton.cdiv(N, bn)
 
     # Keep the flattened output offset within signed int32 range.
-    if n_tiles * M >= 2 ** 31:
+    if not fused_tiles_ok(M, N, bn):
         return None
 
     try:
@@ -1663,14 +1792,9 @@ def fused_rowmax(Qh, Ch, cs, config=None, probe=False, with_tiles=False):
             # only force a row live, never incorrectly prune it.
             part = torch.full((n_tiles, M), float("inf"),
                               dtype=torch.float32, device=Qh.device)
-            grid = (_triton.cdiv(M, bm) * n_tiles,)
-            compiled = _gemm_rowmax[grid](
-                Qh, Ch, cs, part, M, N, K,
-                Qh.stride(0), Ch.stride(0), part.stride(0),
-                BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, GROUP_M=gm,
-                EVEN_K=(K % bk == 0),
-                num_stages=stages, num_warps=warps,
-            )
+            grid, args, kwargs = gemm_rowmax_call(
+                Qh, Ch, cs, part, (bm, bn, bk, gm, stages, warps))
+            compiled = _gemm_rowmax[grid](*args, **kwargs)
 
         if not probe:
             _FUSE_LAUNCHES += 1
@@ -1795,12 +1919,15 @@ _STATS = {
     # Slices the two-pass CONSIDERED and declined, for any of three reasons:
     # no live-fraction measurement yet (the per-batch-group warm-up), the
     # measured fraction being too high to pay, or — after pass one has
-    # already run — no padded height below the full one. `slices_discarded`
+    # already run — no row reduction (every row live or, in `slice-padded`
+    # mode, no padded height below the full one). `slices_discarded`
     # separates that third case, which is the only one that wasted work.
     "slices_plain": 0,
     "rows_full": 0,        # query rows those two-pass slices spanned
-    "rows_live": 0,        # query rows that reached the exact GEMM (pre-pad)
-    "rows_padded": 0,      # query rows the exact GEMM actually ran on
+    "rows_live": 0,        # query rows that reached the exact GEMM
+    # Query rows the exact GEMM actually ran on: `rows_live` plus the padding
+    # rows of `slice-padded` mode (equal to `rows_live` in the other modes).
+    "rows_padded": 0,
     "slices_fused": 0,     # pass ones that ran the fused kernel
     "slices_unfused": 0,   # pass ones that fell back to cuBLAS + row max
     "verifications": 0,    # bit-identity checks that COMPLETED
@@ -1824,7 +1951,7 @@ _STATS = {
     # and a classifier has to be right at every site. A string that steers behaviour is a
     # classifier, and a classifier has to be right at every site.
     "last_refusal_reason": None,
-    # Worst absolute pass-one maximum relative to Theorem 1's cap,
+    # Worst absolute pass-one maximum relative to the cosine bound's cap,
     # including tile maxima. Values above 1 force rows live.
     "rowmax_worst_ratio": None,
     "probe_accum_worst_rel": None,
@@ -1869,13 +1996,28 @@ _STATS = {
     # Two-pass eligibility decisions at the score-group level.
     "groups_seen": 0,
     "groups_refused": 0,
+    # Dense batch groups scored by >1 distinct metric (`share_gram`): one raw
+    # Gram serves every member scored in ONE pass. `_twopass` = those of them
+    # in which at least one score group was also two-pass eligible (it then
+    # prunes with its own pass one; the rest still share the Gram).
+    "groups_shared_gram": 0,
+    "groups_shared_gram_twopass": 0,
+    # ...and those where some groups WERE eligible but another group must be
+    # scored from the full Gram (euclidean, an ineligible key), so the
+    # two-pass is kept off for all of them.
+    "groups_shared_gram_kept": 0,
 
     # Certifications that could not obtain a usable verdict and must be retried.
     "certify_inconclusive": 0,
 
-    "gemms": 0,                       # narrowed exact GEMMs launched
+    # Two-pass slices that still had live work after pass one: one per slice
+    # (not per GEMM call), slice-mode AND tiles-mode alike -- a tiles slice's
+    # pass two is tile re-scoring, counted in `tiles_kernel`/`tiles_reference`.
+    # All-pruned slices are in `slices_twopass` but not here.
+    "gemms": 0,
 
-    # Slices where pass one ran but padding removed any exact-GEMM savings.
+    # Slices where pass one ran but pass two could not run on fewer rows than
+    # the full height (every row live, or no smaller padded height).
     "slices_discarded": 0,
 
     # Tiles-mode pass two; also counted in `slices_twopass`.
@@ -1972,6 +2114,10 @@ def stats() -> dict:
     # effect if `pipeline_launched > 0`.
     out["pipeline_pass_one"] = pipeline_pass_one()
 
+    # Whether score groups made only of filtered searches were allowed to use
+    # the two-pass (`filtered_allowed`).
+    out["filtered"] = filtered_allowed()
+
     return out
 
 def reset_stats() -> None:
@@ -1992,9 +2138,10 @@ def reset_stats() -> None:
 
 # --- the query side, built once per query matrix ------------------------------
 
-# Keyed by `id(Q)`, with `Q` itself held in the value so the id cannot be
-# recycled while the entry is alive.
-_QCACHE: dict[int, dict] = {}
+# Keyed by `(id(Q), id(row_scale))` (`qcache_key`), with both objects held in
+# the value so neither id can be recycled while the entry is alive.
+_QCACHE: dict[tuple, dict] = {}
+_QCACHE_MAX = 16
 
 def release() -> None:
     """Release cached query tensors while preserving run statistics.
@@ -2040,6 +2187,8 @@ def reset() -> None:
     # Per-RUN, like every other warn-once flag here: soak_twopass.run() calls
     # reset() between configurations, and a malformed value should warn on each.
     _FORCE_ENGAGE_WARNED = False
+    global _FILTERED_LOGGED
+    _FILTERED_LOGGED = False
 
     # Retry fused execution on the next run; keep device autotuning results.
     _FUSE_OFF = None
@@ -2073,6 +2222,20 @@ def reset() -> None:
     _CERTIFIED = None
     _CERTIFIED_KEYS.clear()
 
+def forget_query(Q) -> None:
+    """Drop the cached query-side state built for query matrix `Q`. For a
+    matrix that lives for one corpus file only (the file-level dead-query
+    skip's compacted batch), so its half copy and norms do not stay resident
+    until evicted."""
+    for key in [k for k, v in _QCACHE.items() if v["Q"] is Q]:
+        del _QCACHE[key]
+
+
+def qcache_key(Q, row_scale=None) -> tuple:
+    """`_QCACHE`'s key for one query-side state (see `query_side`)."""
+    return (id(Q), id(row_scale))
+
+
 def query_side(Q, row_scale=None) -> dict:
     """Prepare and cache the query-side inputs required by pass one and its bound.
 
@@ -2088,11 +2251,11 @@ def query_side(Q, row_scale=None) -> dict:
         # query tensors and scales immutable.
         return None if t is None else t._version
 
-    # Cache one entry per Q; changing `row_scale` replaces it.
-    # Pass one relies on cache hits to avoid repeated host synchronization.
-    # Mixed scales for the same Q are currently excluded from two-pass.
-    # Use (id(Q), id(row_scale)) if that changes.
-    key = id(Q)
+    # Cache by both query matrix and row scaling so dot and cosine searches
+    # can reuse their separate entries. This preserves cached error bounds
+    # and avoids repeated host synchronization. Keep object references
+    # to prevent ID reuse.
+    key = qcache_key(Q, row_scale)
     got = _QCACHE.get(key)
     if (got is not None and got["Q"] is Q and got["row_scale"] is row_scale
             and got["versions"] == (_ver(Q), _ver(row_scale))):
@@ -2118,6 +2281,12 @@ def query_side(Q, row_scale=None) -> dict:
         # Bound values cached for this query-side state.
         "eps_cache": {},
     }
+    _QCACHE.pop(key, None)
+    # Bounded: a caller handing in a fresh `row_scale` per call would otherwise
+    # grow one entry (and one fp16 query copy) per call. A run's stable
+    # (Q, scale) pairs are a handful; evicting the oldest only costs a rebuild.
+    while len(_QCACHE) >= _QCACHE_MAX:
+        del _QCACHE[next(iter(_QCACHE))]
     _QCACHE[key] = got
     return got
 
@@ -2145,7 +2314,7 @@ def corpus_side(Cb, col_scale, cn=None, device_scalars=False):
         cn = Cb.float().norm(dim=1)
     elif cn.dtype is not torch.float32:
         raise ValueError(
-            f"two-pass: corpus norms must be binary32 (R4 is stated for the "
+            f"two-pass: corpus norms must be binary32 (the norm error model is stated for the "
             f"computed binary32 norm); got {cn.dtype}")
     elif cn.shape != (Cb.shape[0],):
         raise ValueError(
@@ -2185,7 +2354,7 @@ def bound(qs: dict, d: int, sigma_max, half_out: bool, metric, fmt_q=None,
     # Dot product applies no query-side scaling.
     if metric == "dot" and qs["row_scale"] is not None:
         raise ValueError(
-            "two-pass: metric='dot' applies no scaling, so Theorem 1' is "
+            "two-pass: metric='dot' applies no scaling, so the dot bound is "
             "stated at rho = sigma = 1; passing a row_scale means the bound "
             "would describe different arithmetic than the pass performed"
         )
@@ -2200,8 +2369,8 @@ def bound(qs: dict, d: int, sigma_max, half_out: bool, metric, fmt_q=None,
 
     if metric not in ("cosine", "dot"):
         raise ValueError(
-            f"two-pass: no bound is derived for metric={metric!r}. Theorem 1 "
-            f"covers cosine and Theorem 1' covers dot; euclidean is scored by "
+            f"two-pass: no bound is derived for metric={metric!r}. The bound "
+            f"covers cosine and dot only; euclidean is scored by "
             f"the one-pass path"
         )
 
@@ -2209,7 +2378,7 @@ def bound(qs: dict, d: int, sigma_max, half_out: bool, metric, fmt_q=None,
         # Dot-product error depends on the largest corpus norm in the slice.
         if cn_max is None:
             raise ValueError(
-                "two-pass: metric='dot' needs cn_max = max_S N_c; Theorem 1' "
+                "two-pass: metric='dot' needs cn_max = max_S N_c; the dot bound "
                 "has no scale-free constant and E is proportional to it"
             )
 
@@ -2387,13 +2556,9 @@ def approx_rowmax(Qh, Ch, col_scale, out_dtype, with_tiles=False):
     if (_rowmax_scaled is not None and not _ROWMAX_OFF and not with_tiles
             and g.is_cuda and g.is_contiguous()):
         try:
-            block = min(2048, _triton.next_power_of_2(n_cols))
+            grid, args, kwargs = rowmax_scaled_call(g, cs, out)
             with torch.cuda.device(g.device):
-                _rowmax_scaled[(n_q,)](
-                    g, cs, out, g.stride(0), n_cols,
-                    BLOCK=block, IS_F16=g.dtype is not torch.float32,
-                    num_warps=8,
-                )
+                _rowmax_scaled[grid](*args, **kwargs)
 
             # Record success only after the kernel completes.
             _ROWMAX_USED = True
@@ -2422,6 +2587,11 @@ def approx_rowmax(Qh, Ch, col_scale, out_dtype, with_tiles=False):
                                device=g.device)
         for r0 in range(0, n_q, chunk):
             blk = g[r0 : r0 + chunk].float() * cs[None, :]
+            # A half Gram turns large entries into +/-inf. After cosine
+            # scaling a -inf entry may not be the row's true smallest, and a
+            # max that skips it could prune a real candidate, so any
+            # non-finite entry makes the row unprunable.
+            blk = torch.where(_finite(blk), blk, _const(float("inf"), blk))
             out[r0 : r0 + chunk] = blk.amax(dim=1)
             if part is not None:
                 # The same scaled values the row max reads, so the row max is
@@ -2814,7 +2984,7 @@ def _upper_bounds(Q, Cb, col_scale, row_scale, out_dtype, metric,
     # Enforce the metric's corpus-scaling contract.
     if metric == "dot" and col_scale is not None:
         raise ValueError(
-            "two-pass: metric='dot' applies no corpus scaling, so Theorem 1' "
+            "two-pass: metric='dot' applies no corpus scaling, so the dot bound "
             "is stated at sigma = 1 and `eps_dot` never reads sigma_max; "
             "passing a col_scale means pass one's output is scaled by a "
             "factor the bound does not account for"
@@ -3235,7 +3405,7 @@ def _check_rowmax_magnitude(approx, d, fmt_q, fmt_c, half_out, metric,
         _ROWMAX_MAG_WARNED = True
         logger.warning(
             "two-pass: a first-pass %s maximum of magnitude %.6g exceeds the "
-            "%.6g that Theorem 1 admits at d=%d. The affected rows will be "
+            "%.6g that the cosine bound admits at d=%d. The affected rows will be "
             "forced live; check the applied scales and `probe_scales`.",
             what, worst, cap, d,
         )
@@ -3428,7 +3598,8 @@ def _verify_shape_locked(Q, Cn, M, key, n_full: int) -> bool | _Unverified:
     return ok
 
 def pad_candidates(n_live: int, n_full: int) -> list[int]:
-    """Return ascending GEMM heights to try for `n_live` rows.
+    """Return ascending GEMM heights to try for `n_live` rows
+    (`slice-padded` mode).
 
     Candidate heights follow the preferred padding pattern and are verified
     before use. `n_full` is always the final fallback.

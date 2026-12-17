@@ -163,6 +163,17 @@ def test_dest_validation(files):
         rust_fetch.Client(part_size=0)
 
 
+def test_slow_rule_knobs():
+    c = rust_fetch.Client()
+    assert (c.slow_factor, c.slow_min_s) == (0.0, 2.0)
+    assert c.fetch_stats()["slow_retries"] == 0
+    assert rust_fetch.Client(slow_factor=0).slow_factor == 0.0
+    for bad in (dict(slow_factor=1.0), dict(slow_factor=-1), dict(slow_factor=float("nan")),
+                dict(slow_min_s=-1), dict(slow_min_s=float("inf"))):
+        with pytest.raises(ValueError, match="slow_"):
+            rust_fetch.Client(**bad)
+
+
 def test_errors(files, tmp_path):
     p, b = files["small"]
     c = rust_fetch.Client(retries=1)

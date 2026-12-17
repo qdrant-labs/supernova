@@ -1,6 +1,6 @@
 # Brute Force
 
-`nova bf` computes exact top-*k* nearest neighbors as ground truth for evaluating approximate vector search (e.g., recall@k). In distributed runs, workers scan disjoint corpus shards and merge their partial top-*k* results.
+`nova bf` computes exact top-*k* nearest neighbors for evaluating approximate vector search (e.g., recall@k). Distributed runs scan disjoint corpus shards and merge their partial top-*k* results.
 
 ![nova bf pipeline: read corpus batches, score on GPU, prune, and merge](../fig/nova_bf_general.png){ .center width="600" }
 
@@ -29,17 +29,41 @@ searches:
     k: 1000
 ```
 
-Each `searches` entry defines an independent search. Compatible searches share corpus reads. Environment variables support `${VAR}` and `${VAR:-default}` expansion.
+Each `searches` entry defines an independent search. Compatible searches share corpus reads and computation. Configuration values support `${VAR}` and `${VAR:-default}` environment variable expansion.
 
-## Vector types
+### S3 access
 
-- `dense`: `list<float32>` vectors with cosine, dot-product, or Euclidean scoring.
-- `sparse`: index/value vectors with cosine or dot-product scoring.
-- `multivector`: token vectors with ColBERT-style MaxSim scoring.
+S3 paths use the standard AWS credential chain by default. The `corpus`, `queries`, and `output` sections can independently override credentials through an optional `s3:` block.
+
+```yaml
+corpus:
+  path: s3://public-bucket/corpus/?region=us-east-1
+  s3:
+    anonymous: true
+
+output:
+  path: s3://my-bucket/eval/
+  s3:
+    access_key_id: ${OUT_AWS_ACCESS_KEY_ID}
+    secret_access_key: ${OUT_AWS_SECRET_ACCESS_KEY}
+    session_token: ${OUT_AWS_SESSION_TOKEN}
+```
+
+Use either anonymous access or explicit credentials, not both. The session token is optional. Credentials should be passed through environment variables rather than stored in configuration files.
+
+Environment variables are expanded before YAML parsing, including those in comments. Quote variables containing values that YAML may interpret as non-string types.
+
+## Vector Types
+
+| Type | Representation | Metrics |
+| --- | --- | --- |
+| `dense` | Dense vectors | Cosine, dot product, Euclidean |
+| `sparse` | Index/value pairs | Cosine, dot product |
+| `multivector` | Sequences of token vectors | ColBERT-style MaxSim |
 
 ## Filters
 
-Filters restrict eligible corpus rows using Qdrant-style `must` (AND), `should` (OR), and `must_not` conditions:
+Filters restrict eligible corpus rows using Qdrant-style `must` (AND), `should` (OR), and `must_not` conditions.
 
 ```yaml
 filter:
@@ -54,11 +78,11 @@ filter:
       range: {gte: 10}
 ```
 
-Conditions are not nested, each uses one filter type, and null values never match.
+Conditions cannot be nested. Each condition uses one filter type, and null values never match.
 
 ### Exact matches
 
-`match` accepts a scalar or a list of alternatives:
+`match` accepts a scalar or a list of alternatives.
 
 ```yaml
 - field: language
@@ -69,18 +93,23 @@ Conditions are not nested, each uses one filter type, and null values never matc
 
 ### Ranges
 
-`range` accepts any combination of `gt`, `gte`, `lt`, and `lte`:
+`range` supports any combination of `gt`, `gte`, `lt`, and `lte`.
 
 ```yaml
 - field: cost
   range: {gte: 1, lt: 10}
 ```
 
-Declare date fields under `corpus.date_fields`. Date bounds use RFC 3339 unless configured otherwise:
+Range bounds are represented as FP64 values. Use exact matches for integer identifiers that exceed FP64's exact integer range (2^53).
+
+Date fields must be declared under `corpus.date_fields`.
 
 ```yaml
 corpus:
-  date_fields: {published_at: rfc3339, crawl_day: "%Y%m%d", ingested_at: epoch_s}
+  date_fields:
+    published_at: rfc3339
+    crawl_day: "%Y%m%d"
+    ingested_at: epoch_s
 
 filter:
   must:
@@ -90,7 +119,7 @@ filter:
 
 ### Text matches
 
-`match_text` requires every word, in any order. It uses lowercase word tokenization without stemming or stopword removal.
+`match_text` requires every word in the specified phrase to appear, in any order. Tokenization follows Qdrant 1.18.2's lowercase word tokenizer without stemming or stopword removal.
 
 ```yaml
 - field: text
@@ -99,7 +128,7 @@ filter:
 
 ### Per-query filters
 
-`match_from_query`, `range_from_query`, and `match_text_from_query` read values from query columns:
+Per-query conditions obtain filter values from query columns.
 
 ```yaml
 filter:
@@ -112,38 +141,44 @@ filter:
       match_text_from_query: search_phrase
 ```
 
-Static and per-query conditions can be combined:
+Static and per-query conditions can be combined. Use separate conditions for literal and query-derived range bounds.
 
-```yaml
-should:
-  - field: is_public
-    match: true
-  - field: tenant_id
-    match_from_query: tenant_id
-```
+Corpus and query fields must have compatible types. Declare per-query date fields under `queries.date_fields`.
 
-Use separate conditions for literal and query-derived range bounds. Declare per-query dates in `queries.date_fields`. GPU execution supports `match_from_query` and `range_from_query`; `match_text_from_query` runs on CPU and may be expensive because it constructs a query-by-row mask for each file.
+Per-query conditions are combined on the GPU. Text tokenization is performed on the CPU, with masks transferred to the GPU for combination. Large text-filter masks fall back to CPU combination when necessary.
 
 ## Running
 
-Single GPU:
+### Single GPU
 
 ```bash
 nova bf compute my_eval.yaml
 ```
 
-Distributed:
+### Distributed
 
 ```bash
 nova bf compute my_eval.yaml --num-jobs 8 --job-rank $RANK
 nova bf merge my_eval.yaml
 ```
 
-`nova dist bf` can provision and run distributed workers. Use `--max-files N` for testing only; its output is not full-corpus ground truth.
+`nova dist bf` can provision and execute distributed workers automatically.
+
+Use `--max-files N` to test a configuration against a corpus subset. These results do not represent full-corpus ground truth.
+
+### Kernel precompilation
+
+To compile GPU kernels before running a search:
+
+```bash
+nova bf precompile my_eval.yaml
+```
+
+This populates Triton's kernel cache without scanning the corpus. A CUDA device is required.
 
 ## Output
 
-Each search writes:
+Each search produces a Parquet file:
 
 ```text
 {output.path}/bf_<queries-stem>_<name>_k<K>.parquet
@@ -155,63 +190,129 @@ Each search writes:
 | `hit_ids` | Ranked corpus IDs |
 | `hit_scores` | Corresponding scores |
 
-A manifest records configuration, hardware, code version, and timings.
+A manifest records the resolved configuration, hardware, code version, execution timings, and optimization statistics.
 
-## IDs and ties
+Kernel compilation and setup time are reported separately from scan and search time.
 
-`hit_ids` must match the IDs used when loading the corpus into the vector database. By default, IDs are derived deterministically from file paths and row numbers; alternatively, set `corpus.id_column`.
+### IDs and ties
 
-Exact-score ties use corpus order (`ordinal`, default) or `corpus.id_column`.
+Corpus IDs must match those used when loading the vector database. By default, IDs are derived deterministically from file paths and row numbers. Alternatively, specify `corpus.id_column`.
 
-## Performance and tuning
+Exact-score ties are resolved using corpus order (`ordinal`, default) or `corpus.id_column`.
 
-Execution overlaps corpus I/O, CPU decoding, and GPU scoring. Reading and decoding often dominate runtime.
+## Input Validation
 
-### I/O and batching
+nova-bf validates inputs before or during execution to prevent invalid ground truth.
 
-- `io_thread_count`: S3 fetch concurrency. For files with many row groups, consider a higher value (e.g., 128) with `io_ranged_get` disabled.
-- `io_ranged_get`: parallel range downloads, useful for files with one large row group.
-- `rust_fetch_dense` / `rust_fetch_columns` (default `true`): Rust downloads and directly decodes dense vectors; other selected columns are downloaded in Rust and decoded by PyArrow. Unsupported layouts fall back to PyArrow with equivalent output.
-- `rust_fetch_concurrency` (default 128), `rust_fetch_part_mib` (16), and `rust_fetch_chunks` (8): tune the native reader. The full Pes2o run used concurrency 512. `NOVA_BF_RUST_FETCH_DENSE`, `_COLUMNS`, `_CONC`, `_PART_MIB`, and `_CHUNKS` override these settings for a run (`0` disables the corresponding read path).
-- `cpu_thread_count`: CPU decoding and filtering threads.
-- `io_workers`: files processed concurrently.
-- `dense_batch_size` / `sparse_batch_size`: bound GPU memory. Dense defaults to 8192; sparse defaults to whole-file slices. Values above 8192 bypass the optimized Triton top-*k* selection kernel and may be roughly 4× slower.
+Unsupported inputs include:
 
-### Two-pass pruning and rescoring
+- Non-finite vector values (`NaN` or infinity).
+- Sparse vectors with mismatched index and value lengths.
+- Missing filter columns or incompatible filter field types.
+- List-valued corpus filter fields.
+- Empty static match lists (`match: []`).
 
-`two_pass` safely excludes candidates unable to enter the top-*k*. Searches with the same vector type and metric share a pass. It requires contiguous query-row selections; interleaved selections disable two-pass for that group.
+Errors identify the affected search, file, column, or rows where applicable.
 
-`two_pass_rescore` controls the second pass:
+## Performance and Tuning
 
-- `slice`: rescores qualifying queries across a full corpus slice using FP32 GEMM. Output is bit-identical to one-pass scoring.
-- `tiles` (default): rescores only potentially competitive query–corpus tiles (typically 128 rows), reducing work as thresholds tighten. It remains pruning-safe, but different summation order can alter scores by floating-point rounding and reorder near ties.
+nova-bf overlaps corpus downloads, CPU decoding, and GPU scoring. For efficient GPU search, corpus I/O often becomes the primary bottleneck.
 
-Tiles mode can fall back to slice rescoring when its expected savings are low. It engages when the previous slice's live query–tile fraction is at most 20%; slice mode uses a 50% live-query threshold, and a slice with more than roughly one-third live work can fall back to slice rescoring. The `kernels.twopass` manifest records decisions and tile work.
+### I/O
 
-For tiles, per-score differences are bounded approximately by `2 γ_d Σ|q_i c_i|`, where `γ_d = d × 2⁻²⁴`; near-tied candidates can exchange ranks. Results carry `nova_bf.two_pass_rescore=tiles` metadata and can merge with slice-mode partials. Set `NOVA_BF_TWOPASS_RESCORE` or `NOVA_BF_TWOPASS_TILE_THRESHOLD` to override the mode or cutoff. A10G validation (October 16–17, 2026) found exact recall within the derived score tolerance. Choose `slice` when bitwise agreement with one-pass scoring is required.
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `io_workers` | | Files processed concurrently. |
+| `io_thread_count` | | PyArrow S3 fetch concurrency. |
+| `io_ranged_get` | | Parallel range downloads for the PyArrow path. |
+| `cpu_thread_count` | | CPU decoding and filtering threads. |
+| `rust_fetch_dense` | `true` | Native dense decoding. |
+| `rust_fetch_sparse` | `true` | Native sparse decoding. |
+| `rust_fetch_multivector` | `true` | Native multivector decoding. |
+| `rust_fetch_columns` | `true` | Native downloads of other columns. |
+| `rust_fetch_concurrency` | `128` | Concurrent ranged reads. |
+| `rust_fetch_part_mib` | `16` | Ranged read size in MiB. |
+| `rust_fetch_chunks` | `8` | Concurrent column chunks per file. |
+| `rust_fetch_staging_mib` | `auto` | Retained staging memory in MiB. |
+| `rust_fetch_threads` | `auto` | Native reader runtime threads. |
 
-`pipeline_pass_one` (default `true`) overlaps the next dense slice's first pass with host-side processing of the previous slice. Decisions still use current thresholds; speculative work may be discarded or rerun. It uses extra GPU memory for one slice and its intermediate results.
+The native Rust reader downloads and decodes supported vector columns directly into output buffers. Unsupported layouts fall back to PyArrow.
 
-In `slice` mode, pipelining preserves bit-identical results. In `tiles` mode, additional memory pressure may trigger a different fallback path, changing near-tie ordering. Configure with `NOVA_BF_PIPELINE_PASS_ONE`; the manifest records activity under `kernels.twopass.pipeline_*`. On A10G, measured late-file GPU time decreased from 1.39 to 1.11 seconds per file without output differences (October 16–17, 2026).
+Increasing I/O concurrency can improve throughput but increases host memory usage. Setting `rust_fetch_staging_mib` to `0` disables staging-buffer retention.
+
+### GPU batching
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `dense_batch_size` | `8192` | Dense corpus rows scored per slice. |
+| `sparse_batch_size` | `8192` | Sparse corpus rows scored per slice. |
+| `multivector_budget_mib` | `8192` | MaxSim score-block memory budget in MiB. |
+
+Dense and sparse batch sizes above 8192 bypass the optimized Triton top-*k* selection kernel.
+
+The multivector budget determines query and document tile sizes automatically based on token counts. It limits scoring scratch space, not total GPU memory usage.
+
+### Sparse scoring
+
+`sparse_kernel` controls sparse scoring:
+
+- `auto` (default): use the Triton posting-list kernel when supported, with automatic fallback.
+- `posting`: require the posting-list kernel.
+- `cusparse`: use the cuSPARSE scoring path.
+
+The posting-list kernel scores directly from per-token document lists. Under `auto`, kernel failures or failed correctness checks trigger fallback to cuSPARSE.
+
+Different accumulation orders can produce small FP32 rounding differences and reorder near-tied candidates.
+
+### Kernel precompilation
+
+GPU kernels are compiled before the corpus scan to avoid compilation overhead during search.
+
+| Environment variable | Description |
+| --- | --- |
+| `NOVA_BF_PRECOMPILE` | `full` (default) or `off`. |
+| `NOVA_BF_PRECOMPILE_WORKERS` | Compilation threads (default 8). |
+| `NOVA_BF_STRICT_NO_COMPILE` | Fail if a kernel must be compiled during the scan, when compilation monitoring is supported. |
+
+Compilation time and any additional kernel builds during the scan are recorded in the manifest.
+
+### Two-pass pruning
+
+`two_pass` safely prunes candidates that cannot enter the top-*k*, reducing full-precision scoring work. Compatible searches share scoring passes.
+
+`two_pass_rescore` selects the full-precision rescoring strategy:
+
+| Mode | Description |
+| --- | --- |
+| `tiles` (default) | Rescore only potentially competitive query–corpus tiles. |
+| `slice` | Rescore remaining queries against the full corpus slice. |
+| `slice-padded` | Pad rescoring to preserve bitwise agreement with one-pass scoring. |
+
+The `tiles` and `slice` modes preserve pruning correctness but may produce small FP32 rounding differences due to changes in accumulation order. Use `slice-padded` when bitwise agreement with one-pass scoring is required.
+
+`slice-padded` engages only for groups containing at least 8192 query rows. Smaller groups use one-pass scoring.
+
+`pipeline_pass_one` (default `true`) overlaps first-pass scoring of the next dense slice with host-side processing of the current slice, at the cost of additional GPU memory.
 
 ### Distributed threshold exchange
 
-`threshold_exchange` (default `true`, disabled automatically for a single worker) shares running score thresholds across workers to improve pruning. Each worker publishes up to `min(k, 2k/N)` top scores per query as downward-rounded FP16. Workers prune against the *k*-th score in the union of their own and peers' lists. Missing or invalid peer updates only reduce pruning effectiveness.
+`threshold_exchange` (default `true`) shares running score thresholds between workers to improve pruning during distributed search.
 
-All workers need a shared `output.path` with listing and read permissions. Every `threshold_exchange_refresh_s` (default 5 s), workers poll changed peer files using up to `threshold_exchange_fetch_concurrency` (default 8) concurrent GETs. Files live under `_thresholds/<run-id>/`; the run ID fingerprints the configuration, input files, query vectors, worker count, and code. This scratch directory may be removed after completion.
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `threshold_exchange` | `true` | Enable distributed threshold sharing. |
+| `threshold_exchange_refresh_s` | `5` | Peer update interval in seconds. |
+| `threshold_exchange_fetch_concurrency` | `8` | Concurrent peer threshold downloads. |
+| `trim_partials` | `true` | Remove local candidates below the global threshold before writing partial results. |
 
-Each partial records its applied threshold. During `nova bf merge`, the final per-query *k*-th score must meet the largest recorded threshold; a violation fails verification even with force enabled. This protects against inconsistent or stale peer data. Partial files are self-contained, but must be merged with a compatible version aware of `applied_threshold` and `nan_hits`.
+Workers require a shared output path. Threshold exchange is automatically disabled for single-worker runs.
 
-If validation fails, rerun the named ranks with `threshold_exchange: false`. Queries affected by invalid (`NaN`/infinite) scores use the recorded `nan_hits` count to reduce the final result length, matching single-node behavior. When exchanging thresholds, missing ranks or mixed runs can invalidate the merge.
+Missing peer updates reduce pruning effectiveness but do not affect correctness. During merging, the applied thresholds are verified against the final results.
 
-For rank retries, prefer the original scoring configuration (GPU, batching, and precision). The rerun tolerance covers exact FP32 cosine scoring, not necessarily dot product, Euclidean distance, TF32, or other scoring-order differences.
+Partial-result trimming reduces distributed merge I/O by omitting candidates that cannot enter the global top-*k*.
 
-### Partial-result trimming
-
-`trim_partials` (default `true`, active only with threshold exchange) refreshes peer thresholds after the final corpus file, then omits local results strictly below the applied external threshold. Ties and queries with `NaN` or `+inf` scores are retained. The threshold is a global top-*k* lower bound, so omitted entries cannot be winners; merge-time threshold verification also covers trimming.
-
-Trimmed partials may contain roughly `k/N` rather than `k` entries per query, reducing merge I/O. Trimmed and untrimmed partials can be combined; the manifest records `params.trim_partials_effective` and per-search trim statistics. Re-running a rank with different scoring hardware or settings can cause small score differences and fail verification; rerun that rank with `threshold_exchange: false` if necessary.
+When retrying a failed rank, use the original GPU, batching, and precision settings. If threshold verification fails, rerun the affected ranks with `threshold_exchange: false`.
 
 ### Precision
 
-`allow_tf32` accelerates matrix multiplication at the cost of exact FP32 scoring.
+`allow_tf32` enables faster matrix multiplication at reduced precision. Keep it disabled when generating FP32 ground truth.

@@ -1,0 +1,54 @@
+# PubMed-MV multivector (bge-m3 ColBERT head), exact top-1000 MaxSim (dot): nova-bf vs PyLate.
+
+name: multivector_pubmed
+modality: multivector
+corpus:
+  path: ${READ}/data/                   # PubMed-VE (bge-m3): data/<NNN>/*.parquet
+  column: bge_m3_multivector_embedding
+  recursive: true                               # the files sit in sub-prefixes
+  region: us-east-1                             # the bucket's region
+queries:
+  path: ~/data/queries_pubmed_mv.parquet        # copied there by prep
+  column: bge_m3_multivector_embedding
+  nq: 10000                                   # every query in the file
+search: {k: 1000, metric: ip}                   # nova-bf config: dot
+io:
+  # the default for every system (a system's own `io:` overrides it)
+  files_in_flight: 4
+  gets: 512
+  part_mib: 16
+  read_mode: native
+  range_scope: total
+  window_per_reader: 1 # harness ring slots per reader (nova-bf's window is its own)
+  # every system decodes the multivector column with rust_fetch's native decoder
+  rust_fetch_multivector: "on"
+  # off for every system: files_in_flight above is a memory limit (a decoded file is ~4 GB),
+  # and multivector is GPU-bound, so read-ahead's second reader per download would double the
+  # readers' memory for no gain
+  read_ahead: "off"
+threads: 32          # one per vCPU of the g5.8xlarge, for every leg
+copies:              # pinned and overlapped both ways, for every GPU baseline
+  h2d: pinned
+  h2d_overlap: true
+  d2h: pinned
+  d2h_overlap: true
+search_name: multivector   # legs are multivector__<system>__r<N>
+systems:                   # round-1 order
+  novabf:
+    system: novabf
+    # multivector budget 648.5 MiB, the config's fallback (mv_budget_mib unset)
+    config: ../novabf/pubmed_mv_multivector_k1000.yaml
+
+  # PyLate scores-batched: queries grouped into 12 buckets by token count, 1024 MiB scratch
+  # per scoring call (the fastest pair measured), files searched in GPU blocks of at most 1024 MiB
+  pylate_scores-batched: {system: pylate, preset: scores_batched, pylate_mode: scores-batched,
+                          pylate_query_buckets: 12, pylate_max_mib: 1024, mv_block_mib: 1024,
+                          gpu_events: "on", gpu_memory_guard: "on"}
+novabf_output: ${WRITE}   # legs write <this>/<run id>/<tag>
+protocol: {rounds: 3}                           # the reported value is the median of 3 rotated rounds
+# checks: left at the default, mode light (light_ulps 128): unset, so
+# `--set checks.exact_scan=true` still turns on the exhaustive check
+
+prep:
+  # copy the queries file (10,000 queries + their published top-1000) to queries.path
+  queries_src: "${READ}/queries/bf_queries_multivector_maxsim_k1000.parquet"

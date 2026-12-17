@@ -26,7 +26,7 @@ import pyarrow.compute as pc
 
 from nova_bf import nativetok
 from nova_bf.config import Filter, FilterCondition
-from nova_bf.tokenize import TOKEN_SPLIT_PATTERN, tokenize, tokenize_many
+from nova_bf.tokenize import TOKEN_SPLIT_PATTERN, lower_tokens, tokenize, tokenize_many
 
 logger = logging.getLogger("nova_bf.filters")
 
@@ -287,14 +287,16 @@ class TextPart:
     """
 
     __slots__ = ("parts", "n_rows", "and_idx", "or_idx", "combo_group",
-                 "combo_of_query", "_union", "_plan", "_dev", "_parts_dev")
+                 "combo_of_query", "_union", "_plan", "_dev", "_parts_dev", "_host",
+                 "_kernel_host")
 
     ONES = 0
     ZERO = 1
 
     def __init__(self, parts: np.ndarray, n_rows: int, and_idx: np.ndarray,
                  or_idx: np.ndarray, combo_group: np.ndarray,
-                 combo_of_query: np.ndarray, _parts_dev: dict | None = None):
+                 combo_of_query: np.ndarray, _parts_dev: dict | None = None,
+                 _host: dict | None = None):
         nb = (n_rows + 7) // 8
         if parts.ndim != 2 or parts.dtype != np.uint8 or parts.shape[1] != nb:
             raise ValueError(
@@ -341,6 +343,13 @@ class TextPart:
         # shared with every narrowing of this mask (they share `parts`), so the
         # table is uploaded only once.
         self._parts_dev = {} if _parts_dev is None else _parts_dev
+        # Host-side summaries of `parts` (`part_any`), shared with every
+        # narrowing like `_parts_dev`, and kept when device copies are released.
+        self._host = {} if _host is None else _host
+        # The text bits kernels' per-file launch lists (`compute._text_bits_host`).
+        # They depend on this mask's combinations and queries, so they are
+        # not shared with narrowings.
+        self._kernel_host = None
 
     # -- PackedRowMask-compatible surface -----------------------------------
 
@@ -372,7 +381,8 @@ class TextPart:
         if cq.ndim != 1:
             raise ValueError("TextPart query indexing must keep one query axis")
         return TextPart(self.parts, self.n_rows, self.and_idx, self.or_idx,
-                            self.combo_group, cq, _parts_dev=self._parts_dev)
+                            self.combo_group, cq, _parts_dev=self._parts_dev,
+                            _host=self._host)
 
     def any(self) -> bool:
         """True if some query may allow some row (from the union: exact for
@@ -484,6 +494,16 @@ class TextPart:
                 out[-1] &= _tail_mask(self.n_rows)
         self._union = out
         return out
+
+    def part_any(self) -> np.ndarray:
+        """`(n_parts,)` bool: whether each part has a set bit anywhere in
+        `parts` (bits past the last row included), computed once and shared
+        with every narrowing. The text bits kernels skip the parts without
+        one."""
+        got = self._host.get("part_any")
+        if got is None:
+            got = self._host["part_any"] = self.parts.any(axis=1)
+        return got
 
     def union_rows(self) -> np.ndarray:
         """Return a Boolean mask of rows that may match at least one query."""
@@ -1087,6 +1107,67 @@ def check_static_match_types(named_filters, corpus_schema: pa.Schema, skip_field
             "holds strings).")
 
 
+def _is_list_type(t: pa.DataType) -> bool:
+    """Any Arrow list layout (list, large_list, fixed_size_list, list views)."""
+    return (pa.types.is_list(t) or pa.types.is_large_list(t)
+            or pa.types.is_fixed_size_list(t)
+            or (hasattr(pa.types, "is_list_view") and pa.types.is_list_view(t))
+            or (hasattr(pa.types, "is_large_list_view") and pa.types.is_large_list_view(t)))
+
+
+def filter_field_users(named_filters) -> dict[str, list[str]]:
+    """`{corpus field: [search names whose filter reads it]}`, for messages."""
+    users: dict[str, list[str]] = {}
+    for name, filt in named_filters:
+        if filt is None:
+            continue
+        for f in sorted(filt.fields()):
+            users.setdefault(f, [])
+            if name not in users[f]:
+                users[f].append(name)
+    return users
+
+
+def check_corpus_filter_columns(field_users: dict[str, list[str]],
+                                schema: pa.Schema, file: str) -> None:
+    """Every corpus field a filter reads must be present in `file`, and must
+    not be list-valued. Called on the first corpus file's schema before the
+    scan, and on every file's decoded table in the reader (the schema is
+    already in hand there, so the per-file check reads nothing extra).
+
+    Raises ValueError saying which field, which file, and why."""
+    if not field_users:
+        return
+    names = schema.names
+    missing = [c for c in field_users if c not in names]
+    if missing:
+        import difflib
+
+        parts = []
+        for c in missing:
+            close = difflib.get_close_matches(c, names, n=1, cutoff=0.75)
+            hint = f" (did you mean `{close[0]}`?)" if close else ""
+            parts.append(f"`{c}` (used by search(es) {field_users[c]}){hint}")
+        shown = names if len(names) <= 40 else names[:40] + [f"... {len(names) - 40} more"]
+        raise ValueError(
+            f"corpus file {file}: filter field(s) {', '.join(parts)} absent — the "
+            "column is not in this file, so its rows cannot be filtered. Columns "
+            f"present: {shown}. Every corpus file must carry every filtered field "
+            "(write it as an all-null column where a file has no values: a null "
+            "never matches, same as a point without that payload key in Qdrant), "
+            "or leave the file out with corpus.exclude.")
+    for c, searches in field_users.items():
+        t = schema.field(c).type
+        if _is_list_type(t):
+            raise ValueError(
+                f"corpus file {file}: filter field `{c}` (used by search(es) "
+                f"{searches}) is a list column ({t}); list-valued payload fields "
+                "are not supported — Qdrant would match a point if ANY element "
+                "matches, which nova-bf does not implement, so the result would "
+                "not be valid ground truth. Store one scalar value per row in "
+                "this column.")
+
+
 def pack_rows(mask: np.ndarray) -> PackedRowMask:
     """Bit-pack an `(n_queries, n_rows)` bool mask along the row axis."""
     return PackedRowMask(np.packbits(mask, axis=1), mask.shape[1])
@@ -1288,8 +1369,9 @@ def _token_row_masks(
     Null corpus rows produce no tokens and therefore match nothing.
 
     Batches write directly into disjoint byte ranges of the shared packed
-    grid. Batch sizing balances estimated text size, temporary bool-grid
-    memory, and scan parallelism.
+    grid (the native scanner sets bits in place; the Arrow fallback packs a
+    temporary bool grid). Batch sizing balances estimated text size,
+    temporary bool-grid memory, and scan parallelism.
 
     String input is widened to `large_string` before chunk combination to
     avoid 32-bit string-offset overflow on large inputs.
@@ -1309,9 +1391,13 @@ def _token_row_masks(
     if pa.types.is_string(col.type):
         col = pc.cast(col, pa.large_string())
     # If available, the native scanner consumes Arrow's buffers directly in
-    # one Rust call per batch.  It derives its Unicode tables from this Arrow
-    # build and self-checks against the pipeline below; a missing extension or
-    # any failed check leaves the established Arrow path untouched.
+    # one Rust call per batch.  Its token boundaries come from the measured
+    # Qdrant word-character table (`tokenizer_tables.qdrant_word_chars`, the same ranges the
+    # Arrow split pattern spells out) and its Final_Sigma case flags from
+    # `tokenizer_tables.rust_case_props`; only the one-codepoint lowercase map is derived from
+    # this Arrow build's `utf8_lower` (see `nativetok`). It self-checks against
+    # the pipeline below; a missing extension or any failed check leaves the
+    # established Arrow path untouched.
     native = nativetok.prepare(ordered)
     value_set = pa.array(ordered, type=pa.large_string()) if native is None else None
 
@@ -1324,21 +1410,23 @@ def _token_row_masks(
         chunk = col.slice(off, batch_rows).combine_chunks()
         n_here = len(chunk)
         
-        # Build this batch's bool grid, then pack it directly into its
-        # byte-aligned region of the shared output.
-        sub_grid = np.zeros((n_tok, n_here), dtype=bool)
+        # This batch owns the byte-aligned column range below of the shared
+        # zeroed output; the native scanner sets bits there directly, the
+        # Arrow path builds a bool grid and packs it in.
+        region = grid[:, off >> 3 : (off + n_here + 7) >> 3]
         if native is not None:
-            nativetok.scan_into(chunk, native, sub_grid)
-        else:
-            toks = pc.split_pattern_regex(chunk, pattern=TOKEN_SPLIT_PATTERN)
-            lowered = pc.utf8_lower(pc.list_flatten(toks))
-            parent = pc.list_parent_indices(toks)
-            codes = pc.index_in(lowered, value_set=value_set)
-            valid = pc.is_valid(codes)
-            c = pc.filter(codes, valid).to_numpy(zero_copy_only=False)
-            r = pc.filter(parent, valid).to_numpy(zero_copy_only=False)
-            sub_grid[c, r] = True
-        grid[:, off >> 3 : (off + n_here + 7) >> 3] = np.packbits(sub_grid, axis=1)
+            nativetok.scan_packed(chunk, native, region)
+            return
+        sub_grid = np.zeros((n_tok, n_here), dtype=bool)
+        toks = pc.split_pattern_regex(chunk, pattern=TOKEN_SPLIT_PATTERN)
+        lowered = lower_tokens(pc.list_flatten(toks))
+        parent = pc.list_parent_indices(toks)
+        codes = pc.index_in(lowered, value_set=value_set)
+        valid = pc.is_valid(codes)
+        c = pc.filter(codes, valid).to_numpy(zero_copy_only=False)
+        r = pc.filter(parent, valid).to_numpy(zero_copy_only=False)
+        sub_grid[c, r] = True
+        region[...] = np.packbits(sub_grid, axis=1)
 
     offsets = range(0, n_rows, batch_rows)
     if pool is not None and len(offsets) > 1:

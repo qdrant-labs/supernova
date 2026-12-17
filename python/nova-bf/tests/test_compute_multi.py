@@ -1040,6 +1040,7 @@ def test_shared_io_and_decode_once_per_file_not_per_spec(ds, monkeypatch):
     # Instruments the pyarrow read path (Store.read_columns): pin it.
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "0")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_SPARSE", "0")
     calls = {"read_columns": 0, "dense_to_2d": 0, "sparse_to_coo_parts": 0}
 
     orig_read = Store.read_columns
@@ -1056,9 +1057,9 @@ def test_shared_io_and_decode_once_per_file_not_per_spec(ds, monkeypatch):
 
     orig_sparse = compute_mod.sparse_to_coo_parts
 
-    def counting_sparse(col):
+    def counting_sparse(col, **kw):
         calls["sparse_to_coo_parts"] += 1
-        return orig_sparse(col)
+        return orig_sparse(col, **kw)
 
     monkeypatch.setattr(Store, "read_columns", counting_read)
     monkeypatch.setattr(compute_mod, "dense_to_2d", counting_dense)

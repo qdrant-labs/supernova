@@ -10,6 +10,7 @@ vector type riding along on the pyarrow side.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -74,9 +75,11 @@ def test_read_dense_matches_dense_to_2d(tmp_path, native_on, np_type, kind, comp
 @pytest.fixture
 def fresh_rust_fetch_cfg(monkeypatch):
     """Built-in defaults, no env overrides, restored afterwards."""
-    for k in ("DENSE", "COLUMNS", "CONC", "PART_MIB", "CHUNKS"):
+    for k in ("DENSE", "SPARSE", "COLUMNS", "OVERLAP", "CONC", "PART_MIB", "CHUNKS",
+              "STAGING_MIB", "THREADS", "DECODE_THREADS", "BACKLOG_MIB"):
         monkeypatch.delenv(f"NOVA_BF_RUST_FETCH_{k}", raising=False)
     monkeypatch.setattr(nio, "_NATIVE_CFG", dict(nio._NATIVE_DEFAULTS))
+    monkeypatch.setattr(nio, "_NATIVE_READERS", {"io_workers": None})
 
 
 def _one_file(tmp_path):
@@ -107,6 +110,51 @@ def test_config_disables_and_env_overrides_config(tmp_path, fresh_rust_fetch_cfg
     assert Store(str(tmp_path)).read_dense(str(p), "dense_embedding") is not None
     got = nio.rust_fetch_settings()
     assert got["dense"] is True and got["columns"] is False and got["concurrency"] == 9
+
+
+@pytest.mark.parametrize("cfg, env, ahead, want_setting, want", [
+    ("auto", None, True, "auto", True), ("auto", None, False, "auto", False),
+    (True, None, False, True, True), (False, None, True, False, False),
+    (True, "auto", False, "auto", False), ("auto", "0", True, False, False),
+    ("auto", "1", False, True, True), ("auto", None, None, "auto", False)])
+def test_overlap_auto_follows_read_ahead_and_explicit_wins(fresh_rust_fetch_cfg, monkeypatch,
+                                                            cfg, env, ahead, want_setting, want):
+    """params.rust_fetch_overlap (default auto) and NOVA_BF_RUST_FETCH_OVERLAP (1/0/auto):
+    auto is on exactly when the scan reads ahead (unresolved: off); explicit wins"""
+    nio.configure_rust_fetch(overlap=cfg)
+    if env is not None:
+        monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", env)
+    assert nio.rust_fetch_overlap_setting() == want_setting
+    assert nio.rust_fetch_overlap_enabled(ahead) is want
+    assert nio.rust_fetch_settings()["overlap"] == want_setting
+
+
+def test_overlap_defaults_to_auto(fresh_rust_fetch_cfg, monkeypatch):
+    from nova_bf.config import ParamsConfig
+    assert ParamsConfig().rust_fetch_overlap == "auto"
+    assert nio.rust_fetch_overlap_setting() == "auto"
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", "maybe")
+    with pytest.raises(ValueError, match="NOVA_BF_RUST_FETCH_OVERLAP"):
+        nio.rust_fetch_overlap_setting()
+
+
+def test_fetch_stats_sum_the_clients(monkeypatch):
+    """the process's clients' download counters, summed; a client without them adds none;
+    the settings carry the clients' stall timeout"""
+    class C:
+        stall_timeout_s = 10.0
+
+        def __init__(self, n):
+            self.n = n
+
+        def fetch_stats(self):
+            return {"stalls": self.n, "retries": 2 * self.n}
+    monkeypatch.setitem(nio._NATIVE, "pid", os.getpid())
+    monkeypatch.setitem(nio._NATIVE, "clients", {"a": C(1), "b": C(2), "c": object()})
+    assert nio.rust_fetch_fetch_stats() == {"stalls": 3, "retries": 6}
+    assert nio.rust_fetch_settings()["stall_timeout_s"] == 10.0
+    monkeypatch.setitem(nio._NATIVE, "clients", {})
+    assert nio.rust_fetch_fetch_stats() == {} and nio.rust_fetch_settings()["stall_timeout_s"] is None
 
 
 def test_bad_env_bool_is_an_error(fresh_rust_fetch_cfg, monkeypatch):
@@ -310,10 +358,10 @@ def test_transport_failure_disables_native_for_the_store(tmp_path, native_on, mo
         def dense_plan(self, *a, **k):
             raise OSError("simulated transport failure")
 
-    monkeypatch.setattr(nio, "_native_client", lambda region: Boom())
+    monkeypatch.setattr(nio, "_native_client", lambda region, s3=None: Boom())
     assert store.read_dense(str(p), "dense_embedding") is None
     assert store._native_failed
-    monkeypatch.setattr(nio, "_native_client", lambda region: pytest.fail("native used after failure"))
+    monkeypatch.setattr(nio, "_native_client", lambda region, s3=None: pytest.fail("native used after failure"))
     assert store.read_dense(str(p), "dense_embedding") is None
 
 
@@ -342,7 +390,10 @@ def test_object_rewritten_mid_read_falls_back(tmp_path, native_on, monkeypatch):
         def read_dense_into(self, *a, **k):
             return client.read_dense_into(*a, **k)
 
-    monkeypatch.setattr(nio, "_native_client", lambda region: Rewriting())
+        def raise_staging_pool_bytes(self, n):  # an earlier run left the auto cap on
+            return client.raise_staging_pool_bytes(n)
+
+    monkeypatch.setattr(nio, "_native_client", lambda region, s3=None: Rewriting())
     assert Store(str(tmp_path)).read_dense(str(p), "dense_embedding") is None
 
 
@@ -392,8 +443,10 @@ def test_interpreter_exit_with_daemon_readers_mid_call_does_not_abort(tmp_path):
 
 
 def test_file_rewritten_between_native_and_side_column_reads_is_reread(tmp_path, monkeypatch):
-    """Ids must never be paired with vectors from another file version."""
+    """Ids must never be paired with vectors from another file version (the
+    columns read after the dense read; see the overlap tests for beside it)."""
     cdir, qpath = _corpus(tmp_path, np.float32)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", "0")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
     files = sorted(cdir.glob("*.parquet"))
     target = files[0]
@@ -403,8 +456,8 @@ def test_file_rewritten_between_native_and_side_column_reads_is_reread(tmp_path,
     tb = t.set_column(t.schema.get_field_index("dense_embedding"), "dense_embedding", _dense_col(vb))
     real = Store.read_dense_versioned
 
-    def rewrite_after(self, read_path, column):
-        r = real(self, read_path, column)
+    def rewrite_after(self, read_path, column, **kw):
+        r = real(self, read_path, column, **kw)
         if read_path.endswith(target.name):
             pq.write_table(tb, str(target), row_group_size=16)
         return r
@@ -581,7 +634,7 @@ def test_fetch_downloads_only_the_requested_columns(tmp_path, fetch_on, monkeypa
             fetched_bytes.append(sum(r[1] for r in ranges))
             return client.read_ranges_into(url, dest, ranges, if_match=if_match)
 
-    monkeypatch.setattr(nio, "_native_client", lambda region: Spy())
+    monkeypatch.setattr(nio, "_native_client", lambda region, s3=None: Spy())
     monkeypatch.setattr(nio, "_FETCH_TAIL", 8192)  # tail smaller than the file
     monkeypatch.setattr(nio, "_FETCH_COALESCE", 0)
     got = Store(str(tmp_path)).read_columns_fetched(str(p), ["id"])
@@ -605,6 +658,7 @@ def test_run_outputs_identical_with_native_fetch(tmp_path, monkeypatch, which, d
     cdir, qpath = _corpus(tmp_path, np.float16)
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "0")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_SPARSE", "0")
     off = _run(cdir, qpath, tmp_path / "off", SEARCHES[which])
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "1")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_CANARY", "1")
@@ -634,6 +688,7 @@ def test_id_pass_uses_native_fetch_and_outputs_match(tmp_path, monkeypatch, dens
     n_files = len(list(cdir.glob("*.parquet")))
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "0")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_SPARSE", "0")
     off = _run(cdir, qpath, tmp_path / "off", SEARCHES["dense_filtered"], tiebreak="id")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "1")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_CANARY", "1")
@@ -660,6 +715,7 @@ def test_id_pass_falls_back_to_pyarrow_when_fetch_declines(tmp_path, monkeypatch
     cdir, qpath = _corpus(tmp_path, np.float32)
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "0")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_SPARSE", "0")
     off = _run(cdir, qpath, tmp_path / "off", SEARCHES["dense_only"], tiebreak="id")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "1")
     monkeypatch.setattr(Store, "read_columns_fetched", lambda self, *a, **k: None)
@@ -701,7 +757,7 @@ def test_missing_column_defers_without_downloading_the_file(tmp_path, fetch_on, 
             fetched.append(sum(r[1] for r in ranges))
             return client.read_ranges_into(url, dest, ranges, if_match=if_match)
 
-    monkeypatch.setattr(nio, "_native_client", lambda region: Spy())
+    monkeypatch.setattr(nio, "_native_client", lambda region, s3=None: Spy())
     assert Store(str(tmp_path)).read_columns_fetched(str(p), ["nope"]) is None
     footer = pq.read_metadata(str(p)).serialized_size
     assert sum(fetched) <= 64 + footer + 8  # tail + footer only, never the file
@@ -759,3 +815,488 @@ def test_narrow_fetch_keeps_only_fetched_pages_resident(tmp_path, monkeypatch):
     assert got is not None and got[0].equals(pq.read_table(str(p), columns=["id"]))
     assert os.path.getsize(p) > 20 * 1024 * 1024
     assert grew < 8, f"narrow fetch of a {os.path.getsize(p) >> 20} MiB file kept {grew:.0f} MiB resident"
+
+
+# ---- staging pool cap (params.rust_fetch_staging_mib) and runtime threads
+# (params.rust_fetch_threads)
+
+
+def _row_group_file(tmp_path, row_group_size=70):
+    """By default five row groups of unequal size (70 x4 + 20 rows), so the
+    largest chunk is not every chunk."""
+    v = np.random.default_rng(8).standard_normal((300, 10)).astype(np.float32)
+    p = tmp_path / f"rg{row_group_size}.parquet"
+    pq.write_table(pa.table({"dense_embedding": _dense_col(v)}), str(p),
+                   compression="none", row_group_size=row_group_size)
+    md = pq.read_metadata(str(p))
+    biggest = max(md.row_group(g).column(0).total_compressed_size
+                  for g in range(md.num_row_groups))
+    return p, biggest
+
+
+def _read(tmp_path, p):
+    got = Store(str(tmp_path)).read_dense(str(p), "dense_embedding")
+    assert got.tobytes() == _pyarrow_ref(str(p), "dense_embedding").tobytes()
+    return nio._native_client(None)
+
+
+@pytest.fixture
+def client_spy(monkeypatch):
+    """Records the keyword arguments of every rust_fetch.Client nova-bf makes;
+    a fresh client cache so each test builds its own."""
+    made = []
+    real = rust_fetch.Client
+
+    def spy(**kw):
+        made.append(kw)
+        return real(**kw)
+
+    monkeypatch.setattr(rust_fetch, "Client", spy)
+    monkeypatch.setitem(nio._NATIVE, "clients", {})
+    return made
+
+
+def test_plan_max_chunk_bytes_is_the_largest_column_chunk(tmp_path, fresh_rust_fetch_cfg):
+    p, biggest = _row_group_file(tmp_path)
+    plan = rust_fetch.Client().dense_plan(str(p), "dense_embedding", None)
+    assert plan.num_row_groups == pq.read_metadata(str(p)).num_row_groups == 5
+    assert plan.max_chunk_bytes == biggest
+    assert plan.max_chunk_bytes < plan.column_bytes
+
+
+def test_auto_staging_cap_is_io_workers_times_the_largest_chunk(tmp_path, fresh_rust_fetch_cfg,
+                                                                client_spy, monkeypatch):
+    """the largest chunk times the chunks that can hold a buffer at once: io_workers x
+    min(chunks in flight, chunks in the plan) downloading, the backlog's worth waiting
+    and decode_threads decoding, but never more than every reader's whole file"""
+    one, one_chunk = _row_group_file(tmp_path, row_group_size=300)   # one row group
+    p, biggest = _row_group_file(tmp_path)                           # five
+    nio.configure_rust_fetch(io_workers=3)
+    c = _read(tmp_path, one)
+    # created empty, raised from the plan before the read
+    assert client_spy[-1]["staging_pool_bytes"] == 0
+    assert c.staging_pool_bytes == 3 * one_chunk
+    # five chunks, 8 in flight by default: all five
+    assert 15 * biggest > 3 * one_chunk
+    c = _read(tmp_path, p)
+    assert c.staging_pool_bytes == 3 * 5 * biggest
+    n, held = c.staging_retained()
+    assert n >= 1 and 0 < held <= 15 * biggest
+    assert nio.rust_fetch_settings()["staging_mib"] == "auto"
+    # fewer in flight than chunks: that many per reader downloading, plus the backlog
+    # (or one chunk, if larger) waiting and one chunk per decode thread (a fresh client,
+    # the cap only rises)
+    monkeypatch.setitem(nio._NATIVE, "clients", {})
+    nio.configure_rust_fetch(io_workers=3, chunks=2, decode_threads=1)
+    # (these chunks are tiny: a backlog under one of them, so it holds one chunk)
+    backlog_mib = nio._backlog_mib
+    monkeypatch.setattr(nio, "_backlog_mib", lambda: 0)
+    assert _read(tmp_path, p).staging_pool_bytes == 3 * 2 * biggest + biggest + 1 * biggest
+    # a backlog of many chunks: capped at every reader's whole file
+    monkeypatch.setattr(nio, "_backlog_mib", backlog_mib)
+    monkeypatch.setitem(nio._NATIVE, "clients", {})
+    nio.configure_rust_fetch(io_workers=3, chunks=2, decode_threads=1, backlog_mib=1)
+    assert 3 * 2 * biggest + (1 << 20) + biggest > 15 * biggest
+    assert _read(tmp_path, p).staging_pool_bytes == 15 * biggest
+
+
+def test_explicit_staging_cap_overrides_auto(tmp_path, fresh_rust_fetch_cfg, client_spy,
+                                             monkeypatch):
+    p, _ = _row_group_file(tmp_path)
+    nio.configure_rust_fetch(staging_mib=5, io_workers=3)
+    c = _read(tmp_path, p)
+    assert client_spy[-1]["staging_pool_bytes"] == 5 << 20 and c.staging_pool_bytes == 5 << 20
+    assert nio.rust_fetch_settings()["staging_mib"] == 5
+    # zero keeps no buffer; the env var overrides the config
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_STAGING_MIB", "0")
+    c = _read(tmp_path, p)
+    assert c.staging_pool_bytes == 0 and c.staging_retained() == (0, 0)
+    assert nio.rust_fetch_settings()["staging_mib"] == 0
+    # a bad env value is ignored with a warning: the config's value stays
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_STAGING_MIB", "-1")
+    assert nio._staging_mib() == 5
+
+
+def test_no_configured_run_keeps_rust_fetchs_default_cap(tmp_path, fresh_rust_fetch_cfg,
+                                                          client_spy):
+    p, _ = _row_group_file(tmp_path)
+    c = _read(tmp_path, p)
+    assert "staging_pool_bytes" not in client_spy[-1]
+    assert c.staging_pool_bytes == rust_fetch.Client().staging_pool_bytes
+
+
+def test_client_threads_auto_config_and_env(tmp_path, fresh_rust_fetch_cfg, client_spy,
+                                            monkeypatch):
+    p, _ = _row_group_file(tmp_path)
+    monkeypatch.setattr(nio, "_usable_cpus", lambda: 64)
+    _read(tmp_path, p)
+    assert client_spy[-1]["threads"] == nio._NATIVE_THREADS_MAX == 16
+    monkeypatch.setattr(nio, "_usable_cpus", lambda: 4)
+    _read(tmp_path, p)
+    assert client_spy[-1]["threads"] == 4
+    nio.configure_rust_fetch(threads=3)
+    _read(tmp_path, p)
+    assert client_spy[-1]["threads"] == 3 and nio.rust_fetch_settings()["threads"] == 3
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_THREADS", "5")
+    _read(tmp_path, p)
+    assert client_spy[-1]["threads"] == 5 and nio.rust_fetch_settings()["threads"] == 5
+
+
+def test_params_reach_the_reader_and_outputs_do_not_change(tmp_path, fresh_rust_fetch_cfg,
+                                                           client_spy):
+    """run_compute passes rust_fetch_staging_mib / rust_fetch_threads and its io_workers;
+    a run keeping no staging buffers writes the same files as the auto cap"""
+    cdir, qpath = _corpus(tmp_path, np.float32)
+    auto = _run(cdir, qpath, tmp_path / "auto", SEARCHES["dense_only"], rust_fetch_threads=3)
+    assert nio._NATIVE_READERS["io_workers"] == 2
+    assert client_spy and all(kw["threads"] == 3 and kw["staging_pool_bytes"] == 0
+                              for kw in client_spy)
+    zero = _run(cdir, qpath, tmp_path / "zero", SEARCHES["dense_only"], rust_fetch_staging_mib=0)
+    assert auto and auto == zero
+
+
+def test_client_decode_settings_auto_config_and_env(tmp_path, fresh_rust_fetch_cfg, client_spy,
+                                                    monkeypatch):
+    """decode threads: usable CPUs minus the tokio workers, at least half the CPUs;
+    params and then env override it (and the backlog) and reach the Client"""
+    p, _ = _row_group_file(tmp_path)  # every _read checks the bytes against pyarrow
+    monkeypatch.setattr(nio, "_usable_cpus", lambda: 32)
+    c = _read(tmp_path, p)
+    assert client_spy[-1]["decode_threads"] == 16 == c.decode_threads  # 32 - 16 workers
+    assert client_spy[-1]["decode_backlog_bytes"] == 1024 << 20 == c.decode_backlog_bytes
+    monkeypatch.setattr(nio, "_usable_cpus", lambda: 48)
+    _read(tmp_path, p)
+    assert client_spy[-1]["decode_threads"] == 32  # 48 - 16
+    monkeypatch.setattr(nio, "_usable_cpus", lambda: 6)
+    _read(tmp_path, p)
+    assert client_spy[-1]["decode_threads"] == 3  # 6 - 6 workers, floored at half
+    nio.configure_rust_fetch(decode_threads=1, backlog_mib=1)
+    c = _read(tmp_path, p)
+    assert (c.decode_threads, c.decode_backlog_bytes) == (1, 1 << 20)
+    assert nio.rust_fetch_settings()["decode_threads"] == 1
+    assert nio.rust_fetch_settings()["backlog_mib"] == 1
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DECODE_THREADS", "2")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_BACKLOG_MIB", "3")
+    c = _read(tmp_path, p)
+    assert (c.decode_threads, c.decode_backlog_bytes) == (2, 3 << 20)
+    assert nio.rust_fetch_settings()["decode_threads"] == 2
+
+
+@pytest.mark.parametrize("env,raw", [("DECODE_THREADS", "0"), ("DECODE_THREADS", "1025"),
+                                     ("DECODE_THREADS", "many"), ("DECODE_THREADS", "-3"),
+                                     ("BACKLOG_MIB", "0"), ("BACKLOG_MIB", "-1"),
+                                     ("BACKLOG_MIB", "lots")])
+def test_bad_decode_env_is_refused_at_configure_time(fresh_rust_fetch_cfg, monkeypatch, env, raw):
+    """like a bad params value: refused when the run is configured, not at its first read,
+    and before anything is applied (the previous run's settings stay)"""
+    nio.configure_rust_fetch(io_workers=3, decode_threads=5, backlog_mib=7)
+    before = (dict(nio._NATIVE_CFG), dict(nio._NATIVE_READERS))
+    name = f"NOVA_BF_RUST_FETCH_{env}"
+    monkeypatch.setenv(name, raw)
+    with pytest.raises(ValueError, match=name):
+        nio.configure_rust_fetch(io_workers=2, decode_threads=9, backlog_mib=11)
+    assert (nio._NATIVE_CFG, nio._NATIVE_READERS) == before
+
+
+def test_bad_decode_env_outside_a_configured_run_falls_back(fresh_rust_fetch_cfg, monkeypatch):
+    """with no configure_rust_fetch call (fresh defaults, no io_workers), a bad value is
+    ignored with a warning and never reaches a Client"""
+    assert nio._NATIVE_READERS["io_workers"] is None
+    monkeypatch.setitem(nio._NATIVE, "warned", set())
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DECODE_THREADS", "1025")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_BACKLOG_MIB", "0")
+    got = nio.rust_fetch_settings()
+    assert 1 <= got["decode_threads"] <= 1024 and got["backlog_mib"] == 1024
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DECODE_THREADS", "1024")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_BACKLOG_MIB", "3")
+    nio.configure_rust_fetch(io_workers=2)
+    got = nio.rust_fetch_settings()
+    assert (got["decode_threads"], got["backlog_mib"]) == (1024, 3)
+
+
+def test_decode_stats_count_the_reads(tmp_path, fresh_rust_fetch_cfg):
+    """the process's client decode counters, summed (peaks: the largest); empty before
+    any client exists"""
+    monkeypatch_clients = dict(nio._NATIVE["clients"])
+    nio._NATIVE["clients"].clear()
+    try:
+        assert nio.rust_fetch_decode_stats() == {}
+        p, _ = _row_group_file(tmp_path)
+        c = _read(tmp_path, p)
+        st = nio.rust_fetch_decode_stats()
+        assert st == c.decode_stats()
+        pages = st["pages_in_place"] + st["pages_via_scratch"] + st["pages_uncompressed"]
+        assert pages >= pq.read_metadata(str(p)).num_row_groups
+        assert st["peak_decodes"] >= 1
+        assert st["dict_pages"] <= pages
+    finally:
+        nio._NATIVE["clients"].clear()
+        nio._NATIVE["clients"].update(monkeypatch_clients)
+
+
+@pytest.mark.parametrize("kw", [{"rust_fetch_staging_mib": -1}, {"rust_fetch_threads": 0},
+                                {"rust_fetch_threads": 1025}, {"rust_fetch_staging_mib": "8"},
+                                {"rust_fetch_decode_threads": 0}, {"rust_fetch_decode_threads": 1025},
+                                {"rust_fetch_backlog_mib": 0}])
+def test_bad_staging_and_thread_params_are_refused(kw):
+    with pytest.raises(ValueError):
+        ParamsConfig(**kw)
+    assert ParamsConfig(rust_fetch_staging_mib=0).rust_fetch_staging_mib == 0
+    assert ParamsConfig().rust_fetch_staging_mib is None and ParamsConfig().rust_fetch_threads is None
+
+
+def test_explicit_zero_never_reuses_an_auto_client(tmp_path, fresh_rust_fetch_cfg, client_spy):
+    """an auto client's cap grows as it reads, so an explicit-cap run (0 included) in the
+    same process gets a client of its own, and keeps no buffers"""
+    p, biggest = _row_group_file(tmp_path)
+    nio.configure_rust_fetch(io_workers=3)
+    auto = _read(tmp_path, p)
+    assert auto.staging_pool_bytes == 15 * biggest
+    nio.configure_rust_fetch(io_workers=3, staging_mib=0)
+    zero = _read(tmp_path, p)
+    assert zero is not auto and zero.staging_pool_bytes == 0 and zero.staging_retained() == (0, 0)
+    nio.configure_rust_fetch(io_workers=3)
+    assert _read(tmp_path, p) is auto
+
+
+def test_run_compute_sizes_the_auto_cap_by_its_io_workers_argument(tmp_path, fresh_rust_fetch_cfg):
+    """the io_workers argument (the CLI override) wins over params.io_workers, as in the scan"""
+    cdir, qpath = _corpus(tmp_path, np.float32)
+    out = tmp_path / "o"
+    out.mkdir()
+    run_compute(BruteForceConfig(
+        corpus=CorpusConfig(path=str(cdir), id_column="sid"),
+        queries=QueriesConfig(path=str(qpath), id_column="qid", payload_fields=["want"]),
+        output=OutputConfig(path=str(out)),
+        params=ParamsConfig(io_workers=2, dense_batch_size=16),
+        searches=SEARCHES["dense_only"],
+    ), io_workers=5)
+    assert nio._NATIVE_READERS["io_workers"] == 5
+    # the manifest records the decode counters next to the resolved settings
+    doc = json.loads(next(out.glob("*manifest*.json")).read_text())
+    rf = doc["params"]["rust_fetch"]
+    assert rf["decode_threads"] >= 1 and rf["decode_stats"]["peak_decodes"] >= 1
+    assert sum(rf["decode_stats"][k] for k in
+               ("pages_in_place", "pages_via_scratch", "pages_uncompressed")) > 0
+
+
+# --- the columns' fetch beside the dense read (params.rust_fetch_overlap) ----
+
+
+class _ClientProxy:
+    """The process's rust_fetch Client with hooks around `read_dense_into`
+    (`before(plan)` / `after(plan)`); everything else passes through."""
+
+    def __init__(self, client, before=None, after=None):
+        self._c, self._before, self._after = client, before, after
+
+    def __getattr__(self, name):
+        return getattr(self._c, name)
+
+    def read_dense_into(self, plan, *a, **k):
+        if self._before:
+            self._before(plan)
+        r = self._c.read_dense_into(plan, *a, **k)
+        if self._after:
+            self._after(plan)
+        return r
+
+
+def _hook_client(monkeypatch, **hooks):
+    real = nio._native_client
+
+    def get(region, s3=None):
+        c = real(region, s3)
+        return None if c is None else _ClientProxy(c, **hooks)
+
+    monkeypatch.setattr(nio, "_native_client", get)
+
+
+def _spy_columns(monkeypatch, before=None, log=None):
+    """Store.read_columns_fetched with `before(read_path)` run first and each
+    call's (read_path, thread name, result is None) appended to `log`."""
+    import threading
+
+    real = Store.read_columns_fetched
+
+    def spy(self, read_path, columns, etag=None, on_landed=None):
+        if before:
+            before(read_path)
+        r = real(self, read_path, columns, etag=etag, on_landed=on_landed)
+        if log is not None:
+            log.append((read_path, threading.current_thread().name, r is None))
+        return r
+
+    monkeypatch.setattr(Store, "read_columns_fetched", spy)
+
+
+@pytest.mark.parametrize("np_type", [np.float32, np.float16])
+@pytest.mark.parametrize("which", ["dense_filtered", "dense_only"])
+@pytest.mark.parametrize("id_column", ["sid", None])
+def test_overlap_outputs_identical_to_serial_and_pyarrow(tmp_path, monkeypatch, np_type, which,
+                                                         id_column):
+    cdir, qpath = _corpus(tmp_path, np_type)
+    log = []
+    _spy_columns(monkeypatch, log=log)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
+    ref = _run(cdir, qpath, tmp_path / "pyarrow", SEARCHES[which], id_column)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "1")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", "0")
+    log.clear()
+    serial = _run(cdir, qpath, tmp_path / "serial", SEARCHES[which], id_column)
+    assert all(not t.startswith("bf-read-cols") for _, t, _ in log)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", "1")
+    log.clear()
+    overlap = _run(cdir, qpath, tmp_path / "overlap", SEARCHES[which], id_column)
+    if which == "dense_filtered" or id_column:
+        # every file's columns came from the background fetch, natively
+        assert len(log) == 4 and all(t == "bf-read-cols" and not none for _, t, none in log)
+    assert ref and ref == serial == overlap
+
+
+def test_columns_fetch_runs_beside_the_dense_read(tmp_path, monkeypatch):
+    """Each file's dense chunk download waits until that file's columns have
+    been fully fetched and decoded: it can only finish if the two overlap."""
+    import threading
+
+    cdir, qpath = _corpus(tmp_path, np.float32)
+    done: dict = {}
+    lock = threading.Lock()
+
+    def event(path):
+        with lock:
+            return done.setdefault(os.path.realpath(path), threading.Event())
+
+    def before_dense(plan):
+        assert event(plan.url).wait(30), "the columns were not fetched beside the dense read"
+
+    _hook_client(monkeypatch, before=before_dense)
+    real = Store.read_columns_fetched
+
+    def cols(self, read_path, columns, etag=None, on_landed=None):
+        r = real(self, read_path, columns, etag=etag, on_landed=on_landed)
+        assert r is not None and r[1] == etag  # pinned to the dense read's version
+        event(read_path).set()
+        return r
+
+    monkeypatch.setattr(Store, "read_columns_fetched", cols)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "1")
+    got = _run(cdir, qpath, tmp_path / "on", SEARCHES["dense_filtered"])
+    monkeypatch.setattr(Store, "read_columns_fetched", real)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
+    assert got == _run(cdir, qpath, tmp_path / "off", SEARCHES["dense_filtered"])
+
+
+def test_overlapped_columns_refuse_a_file_rewritten_after_the_dense_plan(tmp_path, monkeypatch):
+    """The background fetch is pinned to the dense read's ETag: a file
+    rewritten after the dense read finished, before the columns' HEAD, is
+    refused there and the whole file is re-read, never paired across versions."""
+    import threading
+
+    cdir, qpath = _corpus(tmp_path, np.float32)
+    files = sorted(cdir.glob("*.parquet"))
+    target = files[0]
+    t = pq.read_table(str(target))
+    vb = np.random.default_rng(123).standard_normal((len(t), 12)).astype(np.float32)
+    tb = t.set_column(t.schema.get_field_index("dense_embedding"), "dense_embedding",
+                      _dense_col(vb))
+    ec = tmp_path / "expect" / "c"
+    ec.mkdir(parents=True)
+    for p in files:
+        pq.write_table(tb if p == target else pq.read_table(str(p)), str(ec / p.name),
+                       row_group_size=16)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
+    expected = _run(ec, qpath, tmp_path / "off", SEARCHES["dense_filtered"])
+
+    dense_done = threading.Event()
+    _hook_client(monkeypatch, after=lambda plan: plan.url.endswith(target.name)
+                 and dense_done.set())
+
+    def rewrite_first(read_path):
+        if read_path.endswith(target.name):
+            assert dense_done.wait(30)
+            pq.write_table(tb, str(target), row_group_size=16)
+
+    log = []
+    _spy_columns(monkeypatch, before=rewrite_first, log=log)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "1")
+    got = _run(cdir, qpath, tmp_path / "on", SEARCHES["dense_filtered"])
+    assert [none for p, _, none in log if p.endswith(target.name)] == [True]  # refused
+    assert got == expected
+
+
+@pytest.mark.parametrize("overlap", ["0", "1"])
+@pytest.mark.parametrize("half", ["dense", "columns"])
+def test_error_in_either_half_is_raised_as_when_serial(tmp_path, monkeypatch, overlap, half):
+    import threading
+
+    cdir, qpath = _corpus(tmp_path, np.float32)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "1")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_OVERLAP", overlap)
+
+    def boom(what):
+        def f(x):
+            if str(x).endswith("f2.parquet"):
+                raise RuntimeError(f"boom in the {what} read")
+        return f
+
+    # the threads that fetched f2's columns
+    f2_threads = []
+
+    def note(read_path):
+        if read_path.endswith("f2.parquet"):
+            f2_threads.append(threading.current_thread())
+
+    if half == "dense":
+        _hook_client(monkeypatch, before=lambda plan: boom("dense")(plan.url))
+        _spy_columns(monkeypatch, before=note)
+    else:
+        _spy_columns(monkeypatch, before=lambda p: (note(p), boom("columns")(p)))
+    with pytest.raises(RuntimeError, match=f"boom in the {half} read"):
+        _run(cdir, qpath, tmp_path / "o", SEARCHES["dense_filtered"])
+    # the failed file's column fetch did not outlive its read (the other
+    # reader may still be busy with another file)
+    if overlap == "0":
+        # serial: the columns are read on the reader thread, after a dense read
+        # that succeeded
+        assert [t.name for t in f2_threads] == ([] if half == "dense" else ["bf-read"])
+    else:
+        assert len(f2_threads) == 1 and f2_threads[0].name == "bf-read-cols"
+        assert not f2_threads[0].is_alive()
+
+
+def test_both_halves_failing_raise_the_dense_error(tmp_path, monkeypatch):
+    cdir, qpath = _corpus(tmp_path, np.float32)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "1")
+
+    def dense(plan):
+        raise RuntimeError("boom in the dense read")
+
+    def cols(read_path):
+        raise RuntimeError("boom in the columns read")
+
+    _hook_client(monkeypatch, before=dense)
+    _spy_columns(monkeypatch, before=cols)
+    with pytest.raises(RuntimeError, match="boom in the dense read"):
+        _run(cdir, qpath, tmp_path / "o", SEARCHES["dense_filtered"])
+
+
+def test_dense_fallback_after_the_columns_started_reads_with_pyarrow(tmp_path, monkeypatch):
+    """A dense read that declines after `on_pinned` (here a corrupt-chunk
+    refusal) drops the overlapped columns and reads the file as before."""
+    cdir, qpath = _corpus(tmp_path, np.float32)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
+    ref = _run(cdir, qpath, tmp_path / "off", SEARCHES["dense_filtered"])
+
+    def refuse(plan):
+        if plan.url.endswith("f2.parquet"):
+            raise rust_fetch.CorruptParquet("simulated corrupt chunk")
+
+    log = []
+    _hook_client(monkeypatch, before=refuse)
+    _spy_columns(monkeypatch, log=log)
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "1")
+    got = _run(cdir, qpath, tmp_path / "on", SEARCHES["dense_filtered"])
+    assert got == ref
+    # f2: the discarded background fetch, then the fallback's own (all columns)
+    assert [t for p, t, _ in log if p.endswith("f2.parquet")] == ["bf-read-cols", "bf-read"]

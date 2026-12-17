@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 import time
 
 import numpy as np
@@ -26,7 +27,7 @@ LINE = re.compile(
     r"per-file file=(?P<gidx>\d+) n=(?P<n>\d+)/(?P<total>\d+) "
     r"t=(?P<t>[\d.]+) dwall=(?P<dwall>[\d.]+) dgpu=(?P<dgpu>[\d.]+) "
     r"dio_wait=(?P<dio>[\d.]+) read=(?P<read>[\d.]+) filter=(?P<filter>[\d.]+) "
-    r"rows=(?P<rows>\d+)(?P<rest>.*)$"
+    r"rows=(?P<rows>\d+) dsync=(?P<dsync>[\d.]+)(?P<rest>.*)$"
 )
 
 # The adjacent two-pass row, emitted only for files some of whose dense slices
@@ -37,8 +38,8 @@ TP_LINE = re.compile(
 )
 
 
-# `dim` is 64, not 8: the closed-form bound's P6 requires `64 <= d <= 2**20`
-# (Lemma 2' needs `d >= 64` for its block count), so below it `upper_bounds`
+# `dim` is 64, not 8: the closed-form bound admits only `64 <= d <= 2**20`
+# (the accumulation model needs `d >= 64` for its block count), so below it `upper_bounds`
 # refuses every row, the two-pass never engages, and no progress rows exist to
 # take a delta of.
 def _corpus(root, n_files=4, rows=32, dim=64, seed=0):
@@ -106,6 +107,7 @@ def _slow_reads(monkeypatch, seconds=0.02):
     # Same for the native readers: they bypass Store.read_columns entirely.
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_DENSE", "0")
     monkeypatch.setenv("NOVA_BF_RUST_FETCH_COLUMNS", "0")
+    monkeypatch.setenv("NOVA_BF_RUST_FETCH_SPARSE", "0")
     real_read = Store.read_columns
 
     def slow(self, path, cols, *args, **kwargs):
@@ -150,11 +152,13 @@ def test_one_well_formed_line_per_file(tmp_path, caplog, n_files, monkeypatch):
         prev_t = t
         dwalls.append(float(m["dwall"]))
         # every delta is a non-negative slice of a monotone counter
-        for k in ("dgpu", "dio", "read", "filter"):
+        for k in ("dgpu", "dio", "read", "filter", "dsync"):
             assert float(m[k]) >= 0.0, k
-        # the consumer cannot spend more time enqueueing plus waiting than the
-        # file's whole wall clock, give or take the log call itself
-        assert float(m["dgpu"]) + float(m["dio"]) <= float(m["dwall"]) + 0.05
+        # the consumer cannot spend more time enqueueing, waiting and doing its
+        # end-of-file bookkeeping than the file's whole wall clock, give or take
+        # the log call itself
+        assert (float(m["dgpu"]) + float(m["dio"]) + float(m["dsync"])
+                <= float(m["dwall"]) + 0.05)
     # The per-row check above allows 0.05, which on a toy run exceeds the whole
     # scan -- so `dwall = now - wall0` (a running TOTAL, not a delta) passed it.
     # Across the run the deltas must add up to the last `t`, which a total
@@ -238,7 +242,9 @@ def test_deltas_sum_to_the_run_totals(tmp_path, caplog, monkeypatch):
     # filtered spec; `tests/test_prune_search_paths.py` has those fixtures.
     assert sum(float(r["filter"]) for r in rows) == pytest.approx(
         float(got["filter_wall_s"]) * workers, abs=slack)
-    assert sum(float(r["dgpu"]) for r in rows) <= float(got["gpu_s"]) + 0.05
+    assert sum(float(r["dgpu"]) for r in rows) <= float(got["compute_stage_s"]) + 0.05
+    # sync_s is the per-file bookkeeping plus the final drain after the last file
+    assert sum(float(r["dsync"]) for r in rows) <= float(got["sync_s"]) + 0.05 + 0.005 * len(rows)
     assert sum(float(r["dio"]) for r in rows) == pytest.approx(
         float(got["io_wait_s"]), abs=0.05)
 
@@ -261,13 +267,13 @@ def test_the_twopass_line_reports_per_file_deltas(tmp_path, caplog, monkeypatch)
     # Fixture scale. None of these is a correctness parameter (see
     # `tests/test_twopass_pipeline.py`); the run has 6 query rows. Slice mode
     # pinned (the default is `tiles`): the knobs below open slice mode's gate.
-    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice")
+    monkeypatch.setenv("NOVA_BF_TWOPASS_RESCORE", "slice-padded")
     monkeypatch.setenv("NOVA_BF_TWOPASS_ON_CPU", "1")
     monkeypatch.setenv("NOVA_BF_TWOPASS_THRESHOLD", "1.0")
     monkeypatch.setattr(twopass, "PAD_QUANTUM", 2)
     monkeypatch.setattr(twopass, "PAD_FLOOR", 2)
     monkeypatch.setattr(twopass, "PAD_SMALL", ())
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 4)
+    monkeypatch.setattr(twopass, "PADDED_MIN_QUERY_ROWS", 1)
 
     caplog.set_level("INFO", logger="nova_bf.compute")
     run_compute(_cfg(tmp_path, 5))
@@ -305,3 +311,46 @@ def test_the_twopass_line_reports_per_file_deltas(tmp_path, caplog, monkeypatch)
         assert 0.0 <= live <= 1.0, r.group(0)
         # the padding only ever adds rows to the exact GEMM
         assert live <= padded <= 1.0, r.group(0)
+
+
+EXTRA = re.compile(r"^per-file-extra file=(?P<gidx>\d+) (?P<rest>.*)$")
+
+
+@pytest.mark.parametrize("thresholds", [False, True])
+def test_one_extra_line_per_file(tmp_path, caplog, monkeypatch, thresholds):
+    """Every file gets one `per-file-extra` line right after its `per-file`
+    line, with the always-on fields; the running k-th score appears only
+    with NOVA_BF_LOG_THRESHOLDS."""
+    caplog.set_level("INFO", logger="nova_bf.compute")
+    if thresholds:
+        monkeypatch.setenv("NOVA_BF_LOG_THRESHOLDS", "1")
+    else:
+        monkeypatch.delenv("NOVA_BF_LOG_THRESHOLDS", raising=False)
+    n_files = 4
+    run_compute(_cfg(tmp_path, n_files))
+    msgs = [r.getMessage() for r in caplog.records]
+    main = [i for i, m in enumerate(msgs) if LINE.search(m)]
+    extra = [i for i, m in enumerate(msgs) if EXTRA.search(m)]
+    assert len(main) == len(extra) == n_files
+    assert all(e == m + 1 for m, e in zip(main, extra)), "extra line must follow its per-file line"
+    for m_i, e_i in zip(main, extra):
+        assert LINE.search(msgs[m_i])["gidx"] == EXTRA.search(msgs[e_i])["gidx"]
+        fields = dict(f.split("=", 1) for f in EXTRA.search(msgs[e_i])["rest"].split())
+        for key in ("ahead", "rows_in", "rows_kept", "gc2", "gc2_ms"):
+            assert key in fields, (key, msgs[e_i])
+        assert fields["rows_in"] == fields["rows_kept"] == "dense:32"  # no filter: nothing dropped
+        if sys.platform.startswith("linux"):
+            for key in ("cpu", "preempt", "vcsw", "minflt", "majflt", "rss_gb"):
+                assert key in fields, (key, msgs[e_i])
+        assert ("thr" in fields) == thresholds
+        if thresholds:
+            name, triple = fields["thr"].split(":", 1)
+            assert name == "dense_cosine" and int(triple.split("/")[2]) > 0
+    # The dense host pool's counters: by the first file, readers created
+    # buffers (one per file read so far, at most 2 x io_workers + 1).
+    first = dict(f.split("=", 1) for f in EXTRA.search(msgs[extra[0]])["rest"].split())
+    pool = dict(kv.split(":") for kv in first["host_pool"].split(","))
+    assert 1 <= int(pool["created"]) <= 5, msgs[extra[0]]
+    import gc
+    from nova_bf.file_stats import GcPauses
+    assert not any(isinstance(cb, GcPauses) for cb in gc.callbacks), "GC hook left installed"

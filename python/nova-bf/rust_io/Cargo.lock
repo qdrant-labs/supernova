@@ -1284,13 +1284,14 @@ dependencies = [
 
 [[package]]
 name = "rust_fetch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
  "flate2",
  "futures",
  "lz4_flex",
+ "md-5",
  "object_store",
  "parquet",
  "pyo3",

@@ -169,7 +169,6 @@ def test_a_tiles_run_agrees_with_one_pass_on_cuda(tmp_path, monkeypatch, metric)
                                 ParamsConfig, QueriesConfig, SearchSpec)
     from twopass_compare import assert_same_results
 
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 256)
     monkeypatch.setenv("NOVA_BF_TWOPASS_FORCE_ENGAGE", "1")
     monkeypatch.setenv("NOVA_BF_TWOPASS_TILE_THRESHOLD", "1.0")
     rng = np.random.default_rng(0)
@@ -322,7 +321,6 @@ def test_a_realistic_tiles_run_agrees_with_one_pass(tmp_path, monkeypatch, d):
                                 ParamsConfig, QueriesConfig, SearchSpec)
     from twopass_compare import assert_same_results, tolerance
 
-    monkeypatch.setattr(twopass, "MIN_QUERY_ROWS", 2048)
     monkeypatch.setenv("NOVA_BF_TWOPASS_FORCE_ENGAGE", "1")
     rng = np.random.default_rng(d)
     cdir = tmp_path / "c"

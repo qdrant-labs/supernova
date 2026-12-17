@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -100,34 +101,150 @@ def _copy_range(dst: np.ndarray, buf) -> None:
         raise OSError(f"ranged read returned {len(buf)} bytes, expected {dst.size}")
     np.copyto(dst, np.frombuffer(buf, dtype=np.uint8))
 
-
-# rust_fetch I/O, on by default (`params.rust_fetch_dense` / `_columns`).
-# Dense: Rust fetches dense chunks via concurrent ranged GETs and decodes
-# directly into (n, dim), avoiding intermediate Arrow buffers and copies.
-# Preserves bitwise equivalence with dense_to_2d; unsupported layouts
-# fall back to PyArrow. Columns: see Store.read_columns_fetched.
-# Settings come from `configure_rust_fetch` (called by compute with the run's
-# `params`); NOVA_BF_RUST_FETCH_DENSE / _COLUMNS / _CONC / _PART_MIB / _CHUNKS
-# override them per run.
-_NATIVE_DEFAULTS = {"dense": True, "columns": True, "concurrency": 128,
-                    "part_mib": 16, "chunks": 8}
+# Native I/O defaults: Rust downloads and decodes dense vectors directly
+# into (n, dim), preserving bitwise equivalence with dense_to_2d, and sparse
+# vectors into CSR parts identical to sparse_to_coo_parts. Multivector
+# columns (off by default) decode into the parts multivector_to_ragged gives.
+# Other columns are downloaded in Rust and decoded by PyArrow.
+# Unsupported layouts fall back to PyArrow.
+# Settings come from run params and NOVA_BF_RUST_FETCH_* overrides.
+# None selects automatic staging capacity or thread count.
+_NATIVE_DEFAULTS = {"dense": True, "sparse": True, "multivector": True, "columns": True,
+                    "overlap": "auto",
+                    "concurrency": 128,
+                    "part_mib": 16, "chunks": 8, "staging_mib": None, "threads": None,
+                    "decode_threads": None, "backlog_mib": 1024}
 _NATIVE_CFG = dict(_NATIVE_DEFAULTS)
 
+# Reader concurrency used to size the staging pool automatically.
+_NATIVE_READERS: dict = {"io_workers": None}
+
+# Cap automatic Tokio workers to limit contention with compute threads.
+_NATIVE_THREADS_MAX = 16
+
+# rust_fetch.Client's limit on decode_threads (params.rust_fetch_decode_threads
+# has the same bound).
+_DECODE_THREADS_MAX = 1024
 
 def configure_rust_fetch(dense: bool | None = None, columns: bool | None = None,
                          concurrency: int | None = None, part_mib: int | None = None,
-                         chunks: int | None = None) -> None:
-    """Set the run's rust_fetch settings (None = built-in default).
+                         chunks: int | None = None, staging_mib: int | None = None,
+                         threads: int | None = None, io_workers: int | None = None,
+                         sparse: bool | None = None, decode_threads: int | None = None,
+                         backlog_mib: int | None = None, overlap: bool | str | None = None,
+                         multivector: bool | None = None) -> None:
+    """Set the run's rust_fetch settings (None = built-in default; for
+    `staging_mib`, `threads` and `decode_threads` that is auto). `io_workers`
+    is the scan's reader count, which sizes the auto staging cap.
     NOVA_BF_RUST_FETCH_* environment variables still take precedence."""
-    given = {"dense": dense, "columns": columns, "concurrency": concurrency,
-             "part_mib": part_mib, "chunks": chunks}
+    # Refuse a bad decode override now, as a bad config value is, rather than
+    # at the first read -- and before anything is applied, so a refused call
+    # leaves the previous settings in place.
+    for key, hi in (("decode_threads", _DECODE_THREADS_MAX), ("backlog_mib", None)):
+        env = _NATIVE_ENV[key]
+        raw = os.environ.get(env, "").strip()
+        if raw:
+            try:
+                ok = int(raw) >= 1 and (hi is None or int(raw) <= hi)
+            except ValueError:
+                ok = False
+            if not ok:
+                want = f"an integer in [1, {hi}]" if hi else "a positive integer"
+                raise ValueError(f"{env}={raw!r}: expected {want}")
+    given = {"dense": dense, "sparse": sparse, "multivector": multivector, "columns": columns,
+             "overlap": overlap,
+             "concurrency": concurrency,
+             "part_mib": part_mib, "chunks": chunks, "staging_mib": staging_mib,
+             "threads": threads, "decode_threads": decode_threads, "backlog_mib": backlog_mib}
     for k, v in given.items():
         _NATIVE_CFG[k] = _NATIVE_DEFAULTS[k] if v is None else v
+    _NATIVE_READERS["io_workers"] = io_workers
 
 
-_NATIVE_ENV = {"dense": "NOVA_BF_RUST_FETCH_DENSE", "columns": "NOVA_BF_RUST_FETCH_COLUMNS",
+_NATIVE_ENV = {"dense": "NOVA_BF_RUST_FETCH_DENSE", "sparse": "NOVA_BF_RUST_FETCH_SPARSE",
+               "multivector": "NOVA_BF_RUST_FETCH_MULTIVECTOR",
+               "columns": "NOVA_BF_RUST_FETCH_COLUMNS", "overlap": "NOVA_BF_RUST_FETCH_OVERLAP",
                "concurrency": "NOVA_BF_RUST_FETCH_CONC", "part_mib": "NOVA_BF_RUST_FETCH_PART_MIB",
-               "chunks": "NOVA_BF_RUST_FETCH_CHUNKS"}
+               "chunks": "NOVA_BF_RUST_FETCH_CHUNKS", "staging_mib": "NOVA_BF_RUST_FETCH_STAGING_MIB",
+               "threads": "NOVA_BF_RUST_FETCH_THREADS",
+               "decode_threads": "NOVA_BF_RUST_FETCH_DECODE_THREADS",
+               "backlog_mib": "NOVA_BF_RUST_FETCH_BACKLOG_MIB"}
+
+
+def _usable_cpus() -> int:
+    try:
+        return len(os.sched_getaffinity(0)) or 1
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+def _native_threads() -> int:
+    """The Client's tokio worker threads: NOVA_BF_RUST_FETCH_THREADS, else
+    params.rust_fetch_threads, else min(usable CPUs, _NATIVE_THREADS_MAX)."""
+    auto = min(_usable_cpus(), _NATIVE_THREADS_MAX)
+    return _env_int(_NATIVE_ENV["threads"], _NATIVE_CFG["threads"] or auto)
+
+
+def _native_decode_threads() -> int:
+    """Column-chunk decodes the Client runs at once (all readers together):
+    NOVA_BF_RUST_FETCH_DECODE_THREADS, else params.rust_fetch_decode_threads,
+    else the usable CPUs minus the tokio workers, but at least half of them
+    (the workers mostly wait on sockets)."""
+    cpus = _usable_cpus()
+    auto = min(max(1, cpus - _native_threads(), cpus // 2), _DECODE_THREADS_MAX)
+    return _env_int(_NATIVE_ENV["decode_threads"], _NATIVE_CFG["decode_threads"] or auto,
+                    hi=_DECODE_THREADS_MAX)
+
+
+def _backlog_mib() -> int:
+    """MiB of column chunks downloaded but not yet decoded the Client holds
+    before further downloads wait: NOVA_BF_RUST_FETCH_BACKLOG_MIB, else
+    params.rust_fetch_backlog_mib."""
+    return _env_int(_NATIVE_ENV["backlog_mib"], _NATIVE_CFG["backlog_mib"])
+
+
+def _staging_mib() -> int | None:
+    """The explicit staging cap in MiB (NOVA_BF_RUST_FETCH_STAGING_MIB, else
+    params.rust_fetch_staging_mib; 0 keeps no buffers), or None for auto."""
+    env = _NATIVE_ENV["staging_mib"]
+    raw = os.environ.get(env, "").strip()
+    if raw:
+        try:
+            if int(raw) >= 0:
+                return int(raw)
+        except ValueError:
+            pass
+        _warn_once(f"env:{env}:{raw}", "%s=%r is not an integer >= 0; using %s", env, raw,
+                   "auto" if _NATIVE_CFG["staging_mib"] is None else _NATIVE_CFG["staging_mib"])
+    return _NATIVE_CFG["staging_mib"]
+
+
+def _staging_cap_bytes(max_chunk_bytes: int, n_chunks: int, in_flight: int) -> int | None:
+    """Size the staging pool to peak concurrent chunk memory across readers.
+
+    A column chunk holds its staging buffer while it downloads (up to
+    `in_flight` per read; a landed one keeps its slot until it has backlog
+    room), while it waits for a decode thread (the backlog, shared by all
+    readers: at most its bytes, or one chunk larger than it) and while it
+    decodes (decode_threads chunks, shared). Never more than every reader's
+    whole file.
+
+    Column downloads (`read_columns_fetched`) land straight in their own
+    file-sized image and take no staging buffer, so a reader's columns fetched
+    beside its dense read (params.rust_fetch_overlap) do not count here; they
+    hold their image and decoded table on top of this.
+
+    Returns None if the cap is explicit or reader concurrency is unknown.
+    The cap affects buffer reuse, not read or decode results.
+    """
+    readers = _NATIVE_READERS["io_workers"]
+    if _staging_mib() is not None or not readers:
+        return None
+    every_chunk = readers * n_chunks * max_chunk_bytes
+    downloading = readers * min(in_flight, n_chunks) * max_chunk_bytes
+    waiting = max(_backlog_mib() << 20, max_chunk_bytes)
+    decoding = min(_native_decode_threads(), readers * n_chunks) * max_chunk_bytes
+    return min(every_chunk, downloading + waiting + decoding)
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -146,8 +263,79 @@ def rust_fetch_settings() -> dict:
     out = {}
     for k, v in _NATIVE_CFG.items():
         env = _NATIVE_ENV[k]
-        out[k] = _env_bool(env, v) if isinstance(v, bool) else _env_int(env, v)
+        if k == "threads":
+            out[k] = _native_threads()
+        elif k == "decode_threads":
+            out[k] = _native_decode_threads()
+        elif k == "staging_mib":
+            mib = _staging_mib()
+            out[k] = "auto" if mib is None else mib
+        elif k == "overlap":
+            # the setting (True, False or "auto"); a scan resolves auto from
+            # its read-ahead (`rust_fetch_overlap_enabled`)
+            out[k] = rust_fetch_overlap_setting()
+        else:
+            out[k] = _env_bool(env, v) if isinstance(v, bool) else _env_int(env, v)
+    for k in ("stall_timeout_s", "slow_factor", "slow_min_s"):
+        out[k] = _rust_fetch_client_setting(k)
     return out
+
+
+SLOW_FACTOR_ENV = "NOVA_BF_RUST_FETCH_SLOW_FACTOR"
+
+
+def rust_fetch_slow_override() -> dict:
+    """``slow_factor`` for a new rust_fetch Client from $NOVA_BF_RUST_FETCH_SLOW_FACTOR
+    (0 turns the slow-part retry off); empty when unset (the library's default).
+    The benchmark harness reads the same variable, so both readers always agree."""
+    v = os.environ.get(SLOW_FACTOR_ENV, "").strip()
+    return {"slow_factor": float(v)} if v else {}
+
+
+def rust_fetch_decode_stats() -> dict:
+    """This process's rust_fetch decode counters (`Client.decode_stats`), summed
+    over its clients (peaks: the largest), cumulative since each was made.
+    Empty when no client exists or the build has no counters."""
+    with _NATIVE_LOCK:
+        clients = list(_NATIVE["clients"].values()) if _NATIVE["pid"] == os.getpid() else []
+    out: dict = {}
+    for c in clients:
+        get = getattr(c, "decode_stats", None)
+        if get is None:
+            continue
+        for k, v in get().items():
+            out[k] = max(out.get(k, 0), v) if k.startswith("peak_") else out.get(k, 0) + v
+    return out
+
+
+def rust_fetch_fetch_stats() -> dict:
+    """This process's rust_fetch download counters (`Client.fetch_stats`: GETs,
+    retries, stalls, slow-part retries, part timeouts, errors, failed parts,
+    HEAD failures), summed
+    over its clients, cumulative since each was made. Empty when no client
+    exists or the build has no counters."""
+    with _NATIVE_LOCK:
+        clients = list(_NATIVE["clients"].values()) if _NATIVE["pid"] == os.getpid() else []
+    out: dict = {}
+    for c in clients:
+        get = getattr(c, "fetch_stats", None)
+        for k, v in (get() if get is not None else {}).items():
+            out[k] = out.get(k, 0) + v
+    return out
+
+
+def _rust_fetch_client_setting(name: str):
+    """A download setting this process's rust_fetch clients run with
+    (`stall_timeout_s`, `slow_factor`, `slow_min_s`: the library's defaults,
+    not configured here), None before a client exists or with a build
+    without it."""
+    with _NATIVE_LOCK:
+        clients = list(_NATIVE["clients"].values()) if _NATIVE["pid"] == os.getpid() else []
+    for c in clients:
+        v = getattr(c, name, None)
+        if v is not None:
+            return v() if callable(v) else v
+    return None
 
 
 _NATIVE: dict = {"pid": None, "clients": {}, "warned": set(), "orphans": []}
@@ -213,6 +401,140 @@ def rust_fetch_columns_enabled() -> bool:
     transport -- see Store.read_columns_fetched. `params.rust_fetch_columns`,
     overridden by NOVA_BF_RUST_FETCH_COLUMNS."""
     return _env_bool("NOVA_BF_RUST_FETCH_COLUMNS", _NATIVE_CFG["columns"])
+
+
+def rust_fetch_overlap_setting() -> bool | str:
+    """`params.rust_fetch_overlap` overridden by NOVA_BF_RUST_FETCH_OVERLAP
+    (1/0/auto): True, False or "auto"."""
+    env = _NATIVE_ENV["overlap"]
+    if os.environ.get(env, "").strip().lower() == "auto":
+        return "auto"
+    cfg = _NATIVE_CFG["overlap"]
+    if cfg == "auto" and not os.environ.get(env, "").strip():
+        return "auto"
+    return _env_bool(env, bool(cfg))
+
+
+def rust_fetch_overlap_enabled(read_ahead: bool | None = None) -> bool:
+    """Overlap auxiliary column downloads with the native dense read.
+    Explicit settings take precedence; "auto" follows resolved read-ahead
+    (off if unresolved). Overlap enables earlier downloads of the next file
+    with read-ahead; otherwise, it only increases memory usage."""
+    setting = rust_fetch_overlap_setting()
+    if setting == "auto":
+        return bool(read_ahead)
+    return bool(setting)
+
+
+class Background:
+    """`fn()` on its own thread, started at once; `result()` waits for it and
+    returns its value or raises its exception. Each call gets a fresh thread
+    (no pool to size or reset after fork); the caller always waits for it, so
+    at most one runs per caller at a time."""
+
+    def __init__(self, fn, name: str = "bf-read-cols"):
+        import time
+
+        self._fn, self._out, self._exc = fn, None, None
+        self._t = threading.Thread(target=self._run, name=name, daemon=True)
+        self.started = time.perf_counter()
+        self._t.start()
+
+    def _run(self) -> None:
+        try:
+            self._out = self._fn()
+        except BaseException as e:  # noqa: BLE001 - handed to result()
+            self._exc = e
+        finally:
+            self._fn = None
+
+    def result(self):
+        self._t.join()
+        out, exc, self._out, self._exc = self._out, self._exc, None, None
+        if exc is not None:
+            try:
+                raise exc
+            finally:
+                exc = None  # no reference cycle through this frame
+        return out
+
+    def discard(self) -> None:
+        """Wait for it and drop its value or exception."""
+        self._t.join()
+        self._out = self._exc = None
+
+
+def new_landed():
+    """A one-shot "downloads landed" flag: `rust_fetch.Landed` (a native read
+    raises it from its own threads, without the GIL, once its last column
+    chunk has downloaded), or a `threading.Event` (same set / is_set / wait)
+    when the installed rust_fetch has none."""
+    try:
+        import rust_fetch
+        return rust_fetch.Landed()
+    except (ImportError, AttributeError):
+        return threading.Event()
+
+
+def native_landed(landed):
+    """`landed` when a native read can raise it itself (a `rust_fetch.Landed`),
+    else None (the caller raises it once the read returns)."""
+    return landed if landed is not None and type(landed).__name__ == "Landed" else None
+
+
+class FileDownloads:
+    """Tracks when all downloads for a file have landed, allowing read-ahead
+    to begin while decoding, checks, and hand-off continue.
+
+    `main` tracks the reader's sequential reads and is passed to the last
+    read. Concurrent downloads register separate flags through `add()`
+    before `main` is raised. `done()` checks whether all flags are raised;
+    `wait()` blocks until then. `finish()` raises all flags on completion
+    or failure."""
+
+    def __init__(self):
+        self.main = new_landed()
+        self._parts: list = []
+
+    def add(self):
+        """A new flag for one more download of the file (raised by its own
+        read, or by `finish`)."""
+        part = new_landed()
+        self._parts.append(part)
+        return part
+
+    def done(self) -> bool:
+        return self.main.is_set() and all(p.is_set() for p in list(self._parts))
+
+    def wait(self) -> None:
+        # main first: every part is added before main can be raised
+        self.main.wait()
+        for p in list(self._parts):
+            p.wait()
+
+    def finish(self) -> None:
+        for p in list(self._parts):
+            p.set()
+        self.main.set()
+
+
+# Disable automatic read-ahead when compressed filter/ID columns exceed
+# this size per file, avoiding the memory overhead of holding two files'
+# auxiliary columns.
+READ_AHEAD_AUTO_MAX_COLUMN_BYTES = 512 << 20
+
+
+def columns_compressed_bytes(md, columns) -> int:
+    """Compressed bytes of the top-level `columns` in footer `md` (all row
+    groups, all leaves)."""
+    want, tot = set(columns), 0
+    for i in range(md.num_row_groups):
+        rg = md.row_group(i)
+        for j in range(rg.num_columns):
+            cc = rg.column(j)
+            if cc.path_in_schema.split(".")[0] in want:
+                tot += cc.total_compressed_size
+    return tot
 
 
 # Fetch padding, range coalescing, and tail-read limits.
@@ -364,16 +686,27 @@ def rust_fetch_dense_enabled() -> bool:
     return _env_bool("NOVA_BF_RUST_FETCH_DENSE", _NATIVE_CFG["dense"])
 
 
-def _env_int(name: str, default: int) -> int:
+def rust_fetch_sparse_enabled() -> bool:
+    """`params.rust_fetch_sparse`, overridden by NOVA_BF_RUST_FETCH_SPARSE."""
+    return _env_bool("NOVA_BF_RUST_FETCH_SPARSE", _NATIVE_CFG["sparse"])
+
+
+def rust_fetch_multivector_enabled() -> bool:
+    """`params.rust_fetch_multivector`, overridden by NOVA_BF_RUST_FETCH_MULTIVECTOR."""
+    return _env_bool(_NATIVE_ENV["multivector"], _NATIVE_CFG["multivector"])
+
+
+def _env_int(name: str, default: int, lo: int = 1, hi: int | None = None) -> int:
     raw = os.environ.get(name, "").strip()
     try:
         v = int(raw) if raw else default
-        if v < 1:
+        if v < lo or (hi is not None and v > hi):
             raise ValueError(v)
         return v
     except ValueError:
-        _warn_once(f"env:{name}:{raw}", "%s=%r is not a positive integer; using %d",
-                   name, raw, default)
+        what = (f"an integer in [{lo}, {hi}]" if hi is not None
+                else "a positive integer" if lo == 1 else f"an integer >= {lo}")
+        _warn_once(f"env:{name}:{raw}", "%s=%r is not %s; using %s", name, raw, what, default)
         return default
 
 
@@ -385,8 +718,38 @@ def _warn_once(key: str, msg: str, *args) -> None:
     logger.warning(msg, *args)
 
 
-def _native_client(region: str | None):
-    """Return a process-local Rust fetch client for the given region.
+def _auth_kwargs(s3) -> dict:
+    """rust_fetch.Client credential kwargs for an `S3AccessConfig` (or None)."""
+    if s3 is None:
+        return {}
+    if s3.anonymous:
+        return {"anonymous": True}
+    return {
+        "access_key_id": s3.access_key_id.get_secret_value(),
+        "secret_access_key": s3.secret_access_key.get_secret_value(),
+        "session_token": (None if s3.session_token is None
+                          else s3.session_token.get_secret_value()),
+    }
+
+
+def _redact(text: object, s3=None) -> str:
+    """`text` with this location's credentials (and the env session token)
+    replaced: object_store transport errors can carry the raw S3 response
+    body, which may echo the session token."""
+    out = str(text)
+    secrets = [os.environ.get("AWS_SESSION_TOKEN"), os.environ.get("AWS_SECRET_ACCESS_KEY")]
+    if s3 is not None and not s3.anonymous:
+        secrets += [v.get_secret_value() for v in
+                    (s3.access_key_id, s3.secret_access_key, s3.session_token) if v is not None]
+    for v in secrets:
+        if v and len(v) >= 4:
+            out = out.replace(v, "***")
+    return out
+
+
+def _native_client(region: str | None, s3=None):
+    """Return a process-local Rust fetch client for the given region and
+    S3 auth (`S3AccessConfig` or None for the default credential chain).
 
     Creates clients lazily and reinitializes them after fork.
     Returns None if rust_fetch is unavailable.
@@ -396,8 +759,35 @@ def _native_client(region: str | None):
     except ImportError as e:
         _warn_once("import", "native I/O is on but rust_fetch is not importable "
                    "(%s); reading with pyarrow. Install python/nova-bf/rust_io "
-                   "(`make bf`) or set params.rust_fetch_dense/rust_fetch_columns: false", e)
+                   "(`make bf`) or set params.rust_fetch_dense/rust_fetch_sparse/rust_fetch_columns: "
+                   "false", e)
         return None
+    # Everything that can log (_env_int, the fallback below) runs OUTSIDE
+    # _NATIVE_LOCK: _warn_once takes that same non-reentrant lock.
+    conc = _env_int("NOVA_BF_RUST_FETCH_CONC", _NATIVE_CFG["concurrency"])
+    part = _env_int("NOVA_BF_RUST_FETCH_PART_MIB", _NATIVE_CFG["part_mib"]) << 20
+    threads = _native_threads()
+    decode = {"decode_threads": _native_decode_threads(),
+              "decode_backlog_bytes": _backlog_mib() << 20}
+    # Auto starts with an empty pool and grows based on chunk sizes.
+    # Outside configured runs, use rust_fetch's default cap.
+    # Keep client modes separate in the cache to preserve explicit caps.
+    mib = _staging_mib()
+    if mib is not None:
+        staging, mode = {"staging_pool_bytes": mib << 20}, ("explicit", mib)
+    elif _NATIVE_READERS["io_workers"]:
+        staging, mode = {"staging_pool_bytes": 0}, ("auto",)
+    else:
+        staging, mode = {}, ("default",)
+    # Keyed by the tuning too: a later run in this process with other
+    # settings must not reuse a client built with the old ones.
+    # And by auth: an anonymous corpus client must never serve a signed
+    # output read, nor one set of keys another's.
+    auth = _auth_kwargs(s3)
+    slow = rust_fetch_slow_override()
+    key = (region, conc, part, threads, tuple(decode.values()), mode, tuple(sorted(auth.items())),
+           tuple(sorted(slow.items())))
+    unsupported = None
     with _NATIVE_LOCK:
         if _NATIVE["pid"] != os.getpid():
             # A client inherited across fork() cannot be used in the child
@@ -405,41 +795,111 @@ def _native_client(region: str | None):
             # leaks it on drop). Build fresh ones for this process.
             _NATIVE["orphans"].append(_NATIVE["clients"])
             _NATIVE["pid"], _NATIVE["clients"] = os.getpid(), {}
-        conc = _env_int("NOVA_BF_RUST_FETCH_CONC", _NATIVE_CFG["concurrency"])
-        part = _env_int("NOVA_BF_RUST_FETCH_PART_MIB", _NATIVE_CFG["part_mib"]) << 20
-        # Keyed by the tuning too: a later run in this process with other
-        # settings must not reuse a client built with the old ones.
-        key = (region, conc, part)
         client = _NATIVE["clients"].get(key)
         if client is None:
-            client = rust_fetch.Client(region=region, concurrency=conc, part_size=part)
-            _NATIVE["clients"][key] = client
-        return client
+            try:
+                client = rust_fetch.Client(region=region, concurrency=conc,
+                                           part_size=part, threads=threads, **decode, **staging,
+                                           **slow, **auth)
+            except TypeError as e:
+                # The decode kwargs come before the auth ones, so a build
+                # without them names one of them here whatever else it lacks.
+                if any(k in str(e) for k in decode):
+                    raise RuntimeError(
+                        "the installed rust_fetch predates the decode_threads / "
+                        "decode_backlog_bytes settings; rebuild python/nova-bf/rust_io "
+                        "(`make bf`), or set params.rust_fetch_dense, rust_fetch_sparse "
+                        f"and rust_fetch_columns to false ({e})") from e
+                if not auth:
+                    raise
+                # An older rust_fetch build without per-location auth: it would
+                # sign with the env credentials, so it must not be used here.
+                unsupported = e
+            else:
+                _NATIVE["clients"][key] = client
+    if unsupported is not None:
+        _warn_once("auth-unsupported", "the installed rust_fetch does not support "
+                   "s3: auth settings (%s); reading those paths with pyarrow. "
+                   "Rebuild python/nova-bf/rust_io (`make bf`)", unsupported)
+        return None
+    return client
 
 
 def _is_s3(uri: str) -> bool:
     return uri.startswith("s3://")
 
 
-def _fs_and_path(uri: str) -> tuple[pafs.FileSystem, str]:
+def _fs_and_path(uri: str, s3=None) -> tuple[pafs.FileSystem, str]:
+    if s3 is not None:
+        if not _is_s3(uri):
+            raise ValueError(f"an s3: auth block is set for {uri!r}, which is not an s3:// path")
+        return _s3_fs_with_auth(uri, s3)
     if "://" in uri:
         return pafs.FileSystem.from_uri(uri)
     # bare local path (relative or absolute)
     return pafs.LocalFileSystem(), os.path.abspath(uri)
 
 
+# S3FileSystem options that choose credentials. Everything else that
+# from_uri resolved (region, endpoint from AWS_ENDPOINT_URL*, scheme, query
+# options) is kept, so the filesystem differs from the default path ONLY in
+# how requests are authenticated.
+_S3_CREDENTIAL_OPTIONS = ("access_key", "secret_key", "session_token", "anonymous",
+                          "role_arn", "session_name", "external_id", "load_frequency")
+
+
+def _s3_fs_with_auth(uri: str, s3) -> tuple[pafs.FileSystem, str]:
+    """An S3FileSystem for `uri` authenticated per `s3` (an S3AccessConfig).
+
+    pyarrow's URI form has no anonymous/credential parameters, so parse the
+    URI with pyarrow itself (identical root path, region, endpoint and query
+    handling to the default path -- point ids must not change) and rebuild
+    the filesystem from those resolved options with only the credentials
+    replaced. from_uri's own region lookup is an unsigned request.
+    """
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(uri)
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(f"s3://{parts.hostname}/...: credentials in the URI conflict "
+                         "with the s3: auth block; remove them from the path")
+    base, root = pafs.FileSystem.from_uri(uri)
+    # S3FileSystem pickles as (_reconstruct, (kwargs,)) where kwargs are its
+    # full constructor options -- the supported way to copy one.
+    opts = dict(base.__reduce__()[1][0])
+    missing = [k for k in ("access_key", "secret_key", "anonymous", "region") if k not in opts]
+    if missing:
+        raise RuntimeError(f"unexpected pyarrow S3FileSystem options (missing {missing}); "
+                           f"pyarrow {pa.__version__} is not supported for s3: auth blocks")
+    for k in _S3_CREDENTIAL_OPTIONS:
+        opts.pop(k, None)
+    if s3.anonymous:
+        opts["anonymous"] = True
+    else:
+        opts["access_key"] = s3.access_key_id.get_secret_value()
+        opts["secret_key"] = s3.secret_access_key.get_secret_value()
+        if s3.session_token is not None:
+            opts["session_token"] = s3.session_token.get_secret_value()
+    return pafs.S3FileSystem(**opts), root
+
+
 class Store:
-    """A Parquet root backed by local storage or S3."""
+    """A Parquet root backed by local storage or S3.
+
+    `s3` is the location's `S3AccessConfig` (None = default credential
+    chain); it applies to pyarrow and the native reader alike.
+    """
 
     def __init__(self, uri: str, ranged_get: bool = False,
-                 ranged_get_concurrency: int | None = None):
+                 ranged_get_concurrency: int | None = None, s3=None):
         self.uri = uri
         self.is_s3 = _is_s3(uri)
         self.ranged_get = ranged_get
+        self.s3 = s3
 
         # Per-file GET concurrency; account for parallel file reads.
         self.ranged_get_concurrency = ranged_get_concurrency or _RANGED_GET_CONCURRENCY
-        self.fs, self.root = _fs_and_path(uri)
+        self.fs, self.root = _fs_and_path(uri, s3)
 
         # Enable native reads only for supported local/S3 configurations.
         # Match PyArrow's resolved S3 region.
@@ -467,8 +927,26 @@ class Store:
         Every `*.parquet` under the root (or root/subpath), sorted.
         """
         base = f"{self.root.rstrip('/')}/{subpath}" if subpath else self.root
-        info = self.fs.get_file_info(base)
-        if info.type == pafs.FileType.File:
+        try:
+            info = self.fs.get_file_info(base)
+        except OSError as head_err:
+            # S3 answers a HEAD on `prefix` (no slash) with 403, not 404, when
+            # access is granted only on `prefix/*` -- e.g. a public bucket
+            # whose policy covers one folder. The listing may still be
+            # allowed, so try it; if it finds nothing, the HEAD error was the
+            # real answer.
+            if not self.is_s3:
+                raise
+            try:
+                entries = self.fs.get_file_info(pafs.FileSelector(base, recursive=True))
+            except OSError:
+                raise head_err from None
+            if not entries:
+                raise head_err
+            info = None
+        if info is None:
+            pass
+        elif info.type == pafs.FileType.File:
             entries = [info]
         elif info.type == pafs.FileType.NotFound:
             return []
@@ -490,6 +968,12 @@ class Store:
         upcast to float32 on the way in.
         """
         return pq.read_schema(read_path, filesystem=self.fs)
+
+    def read_metadata(self, read_path: str) -> pq.FileMetaData:
+        """The file's parquet footer (row counts, per-column value counts),
+        footer only — no column data. Used to size multivector tiles from the
+        corpus's token counts without reading any vectors."""
+        return pq.read_metadata(read_path, filesystem=self.fs)
 
     def read_columns(self, read_path: str, columns: list[str] | None,
                      ranged: bool | None = None) -> pa.Table:
@@ -543,7 +1027,7 @@ class Store:
         if not _native_enter():
             return False  # shutting down: let pyarrow re-read, never call in
         try:
-            client = _native_client(self._native_region)
+            client = _native_client(self._native_region, self.s3)
             if client is None:
                 return False
             url = f"s3://{read_path}" if self.is_s3 else read_path
@@ -554,11 +1038,29 @@ class Store:
         finally:
             _native_exit()
 
-    def read_dense_versioned(self, read_path: str, column: str):
+    def read_dense_versioned(self, read_path: str, column: str, on_pinned=None,
+                             landed=None, dest=None, finite_source: str | None = None):
         """Read a dense column as a contiguous array using the native reader.
 
-        Returns (array, ETag), or None to fall back to PyArrow.
-        Preserves bitwise equivalence; transport errors propagate.
+            Returns (array, ETag), or None to fall back to PyArrow.
+            Preserves bitwise equivalence; transport errors propagate.
+
+            `on_pinned(etag)` runs after layout validation, before downloading,
+            allowing concurrent reads pinned to the same object version.
+            The native read may still fail or return None afterward.
+
+            `landed` is raised once all column chunks have downloaded,
+            allowing read-ahead before decoding completes.
+
+            `dest(n_rows, dim, dtype)`, if given, returns the C-contiguous
+            array to decode into (e.g. a view of a reused buffer); else a new
+            one is allocated. It is called at most once, once the layout is
+            known to be native-readable.
+
+            `finite_source` (e.g. "corpus file X"), if given, has the reader
+            check that every decoded value is finite as it decodes; a NaN/inf
+            raises the same ValueError as `check_finite(arr, finite_source,
+            column)`. Without it nothing is checked.
         """
         if self._native_failed:
             return None
@@ -568,10 +1070,18 @@ class Store:
                         "plain s3:// or local root, or an AWS_ENDPOINT_URL* override "
                         "is set; reading with pyarrow", self.uri)
             return None
-        client = _native_client(self._native_region)
+        client = _native_client(self._native_region, self.s3)
         if client is None:
             return None
         import rust_fetch
+        if finite_source is not None and not hasattr(rust_fetch, "NonFiniteValues"):
+            # An older rust_fetch build that cannot check values as it decodes.
+            # The pyarrow read is followed by the Python finite check, so the
+            # check is never skipped.
+            _warn_once("dense-finite-unsupported", "the installed rust_fetch cannot "
+                       "check dense values for NaN/inf as it decodes; reading dense "
+                       "columns with pyarrow. Rebuild python/nova-bf/rust_io (`make bf`)")
+            return None
 
         url = f"s3://{read_path}" if self.is_s3 else read_path
 
@@ -583,11 +1093,20 @@ class Store:
         if not _native_enter():
             return None  # Interpreter shutting down.
         try:
-            return self._read_dense_native(client, rust_fetch, read_path, url, column)
+            got = self._read_dense_native(client, rust_fetch, read_path, url, column,
+                                          on_pinned, landed, dest, finite_source)
         finally:
             _native_exit()
+        if got is not None and len(got) == 3:
+            # The reader found a NaN/inf; the array holds the whole file, so
+            # the usual check names every bad row.
+            arr, _etag, err = got
+            check_finite(arr, finite_source, column)
+            raise ValueError(f"{finite_source}: {err}")
+        return got
 
-    def _read_dense_native(self, client, rust_fetch, read_path, url, column):
+    def _read_dense_native(self, client, rust_fetch, read_path, url, column, on_pinned=None,
+                           landed=None, dest=None, finite_source=None):
         try:
             # Recheck object size and validate PyArrow schema compatibility.
             plan = client.dense_plan(url, column, None)
@@ -616,17 +1135,34 @@ class Store:
             if plan.n_rows == 0:
                 return np.zeros((0, 0), dtype=np.float32), plan.etag
 
-            out = np.empty((plan.n_rows, plan.dim), dtype=plan.dtype)
-            client.read_dense_into(plan, out.reshape(-1).view(np.uint8),
-                                _env_int("NOVA_BF_RUST_FETCH_CHUNKS", _NATIVE_CFG["chunks"]))
+            in_flight = _env_int("NOVA_BF_RUST_FETCH_CHUNKS", _NATIVE_CFG["chunks"])
+            cap = _staging_cap_bytes(plan.max_chunk_bytes, plan.num_row_groups, in_flight)
+            if cap is not None:
+                client.raise_staging_pool_bytes(cap)
+            shape, dtype = (plan.n_rows, plan.dim), np.dtype(plan.dtype)
+            out = np.empty(shape, dtype=dtype) if dest is None else dest(*shape, dtype)
+            if out.shape != shape or out.dtype != dtype or not out.flags.c_contiguous:
+                raise RuntimeError(f"dense read destination must be C-contiguous {dtype} "
+                                   f"{shape}, got {out.dtype} {out.shape}")
+            if on_pinned is not None:
+                on_pinned(plan.etag)
+            kw = {"landed": native_landed(landed)} if native_landed(landed) is not None else {}
+            if finite_source is not None:
+                kw["check_finite"] = True
+            try:
+                client.read_dense_into(plan, out.reshape(-1).view(np.uint8), in_flight, **kw)
+            except rust_fetch.NonFiniteValues as e:
+                return out, plan.etag, str(e).replace(url, "").lstrip(": ")
             return out, plan.etag
 
         except (ValueError, MemoryError, rust_fetch.CorruptParquet) as e:
             # Fall back for unsupported layouts, invalid sizes, or corrupt data.
             kind = type(e).__name__
-            _warn_once(f"fallback:{kind}:{str(e).replace(url, '')}", "native dense read "
+            # Keyed by the reason without its numbers, as for sparse.
+            reason = re.sub(r"(?<![A-Za-z_\d])\d+", "N", str(e).replace(url, ""))
+            _warn_once(f"fallback:{kind}:{reason}", "native dense read "
                     "of %s fell back to pyarrow: %s: %s (further files with this "
-                    "reason are not logged)", read_path, kind, e)
+                    "reason are not logged)", read_path, kind, _redact(e, self.s3))
             return None
 
         except FileNotFoundError:
@@ -639,15 +1175,263 @@ class Store:
             # Disable native reads after transport failure; use PyArrow thereafter.
             self._native_failed = True
             logger.warning("native dense transport failed on %s (%s); using pyarrow "
-                        "for the rest of this run on %s", read_path, e, self.uri)
+                        "for the rest of this run on %s", read_path, _redact(e, self.s3), self.uri)
+            return None
+
+    def read_sparse_versioned(self, read_path: str, column: str, etag: str | None = None,
+                              landed=None):
+        """Read a sparse column as CSR parts using the native reader.
+
+        Returns ((row_offsets, indices, values), ETag), or None to fall back to
+        PyArrow. The parts are identical to `sparse_to_coo_parts` on the
+        PyArrow-read column. `etag` (another native read of this file): None
+        unless the file is still that version, so columns of two versions are
+        never paired. A transport error also returns None, and turns native
+        reads off for the rest of the run on this store. `landed`: as
+        `read_dense_versioned`'s.
+        """
+        if self._native_failed:
+            return None
+        if not (self._native_ok and rust_fetch_sparse_enabled()):
+            if rust_fetch_sparse_enabled() and not self._native_ok:
+                _warn_once(f"store-sparse:{self.uri}", "native sparse read: %s is not a "
+                           "plain s3:// or local root, or an AWS_ENDPOINT_URL* override "
+                           "is set; reading with pyarrow", self.uri)
+            return None
+        client = _native_client(self._native_region, self.s3)
+        if client is None:
+            return None
+        if not (hasattr(client, "sparse_plan") and hasattr(client, "read_sparse_into")):
+            # An older rust_fetch build without the sparse decoder.
+            _warn_once("sparse-unsupported", "the installed rust_fetch has no native "
+                       "sparse decoder; reading sparse columns with pyarrow. Rebuild "
+                       "python/nova-bf/rust_io (`make bf`)")
+            return None
+        import rust_fetch
+
+        url = f"s3://{read_path}" if self.is_s3 else read_path
+        # Special fields and Hive-partitioned paths keep PyArrow's dataset
+        # semantics, as for dense.
+        if column.startswith("__") or any(
+                "=" in seg for seg in read_path.split("/")[:-1]):
+            return None
+        if not _native_enter():
+            return None  # Interpreter shutting down.
+        try:
+            return self._read_sparse_native(client, rust_fetch, read_path, url, column, etag,
+                                            landed)
+        finally:
+            _native_exit()
+
+    def _read_sparse_native(self, client, rust_fetch, read_path, url, column, etag,
+                            landed=None):
+        try:
+            plan = client.sparse_plan(url, column, None)
+            if etag is not None and plan.etag != etag:
+                return None  # another version than the caller's other columns
+            # The decoder reads the parquet schema; refuse a file whose Arrow
+            # schema (what PyArrow decodes by) gives the column other types.
+            try:
+                schema = pq.read_schema(read_path, filesystem=self.fs)
+                typ = schema.field(column).type
+            except Exception as e:
+                raise rust_fetch.UnsupportedLayout(f"pyarrow cannot read the schema: {e}") from e
+            if len(set(schema.names)) != len(schema.names):
+                raise rust_fetch.UnsupportedLayout("duplicate top-level field names")
+            lists = (pa.types.is_list, pa.types.is_large_list)
+            plain = (
+                pa.types.is_struct(typ) and not isinstance(typ, pa.ExtensionType)
+                and typ.get_field_index("indices") >= 0 and typ.get_field_index("values") >= 0
+                and all(any(f(typ.field(n).type) for f in lists)
+                        and not isinstance(typ.field(n).type, pa.ExtensionType)
+                        for n in ("indices", "values"))
+                and typ.field("indices").type.value_type == pa.from_numpy_dtype(
+                    np.dtype(plan.index_dtype))
+                and typ.field("values").type.value_type == pa.from_numpy_dtype(
+                    np.dtype(plan.value_dtype))
+            )
+            if not plain:
+                raise rust_fetch.UnsupportedLayout(f"pyarrow reads {column!r} as {typ}")
+            if plan.n_rows == 0:
+                # as sparse_to_coo_parts on an empty column
+                return (np.zeros(1, dtype=np.int64), np.zeros(0, dtype=np.uint32),
+                        np.zeros(0, dtype=np.float32)), plan.etag
+
+            in_flight = _env_int("NOVA_BF_RUST_FETCH_CHUNKS", _NATIVE_CFG["chunks"])
+            cap = _staging_cap_bytes(plan.max_chunk_bytes, plan.num_chunks, in_flight)
+            if cap is not None:
+                client.raise_staging_pool_bytes(cap)
+            row_offsets = np.empty(plan.n_rows + 1, dtype=np.int64)
+            # The decoder writes indices as their stored 32-bit pattern; a
+            # narrower stored type is cast back to it below (sparse_to_coo_parts
+            # keeps the stored width).
+            wide = plan.index_dtype in ("int32", "uint32")
+            indices = np.empty(plan.capacity, dtype=plan.index_dtype if wide else np.int32)
+            values = np.empty(plan.capacity, dtype=plan.value_dtype)
+            kw = {"landed": native_landed(landed)} if native_landed(landed) is not None else {}
+            nnz, _, _, _ = client.read_sparse_into(
+                plan, row_offsets, indices.view(np.uint8), values.view(np.uint8), in_flight,
+                **kw)
+            # Null rows and null lists decode as empty rows, as PyArrow's
+            # struct field / list offsets give them.
+            indices, values = indices[:nnz], values[:nnz]
+            if not wide:
+                indices = indices.astype(plan.index_dtype)
+            return (row_offsets, indices, values.astype(np.float32, copy=False)), plan.etag
+
+        except (ValueError, MemoryError, rust_fetch.CorruptParquet) as e:
+            # Unsupported layouts, refused data (e.g. a row whose two lists
+            # differ in length: PyArrow's read reports it) or corrupt pages.
+            kind = type(e).__name__
+            # Keyed by the reason without its numbers (row, sizes), so one
+            # reason is logged once however many rows or files hit it.
+            reason = re.sub(r"(?<![A-Za-z_\d])\d+", "N", str(e).replace(url, ""))
+            _warn_once(f"fallback-sparse:{kind}:{reason}", "native sparse "
+                       "read of %s fell back to pyarrow: %s: %s (further files with this "
+                       "reason are not logged)", read_path, kind, _redact(e, self.s3))
+            return None
+
+        except FileNotFoundError:
+            return None  # Let PyArrow report missing files.
+
+        except OSError as e:
+            if _INFLIGHT["closing"]:
+                return None
+            # Disable native reads after transport failure; use PyArrow thereafter.
+            self._native_failed = True
+            logger.warning("native sparse transport failed on %s (%s); using pyarrow "
+                           "for the rest of this run on %s", read_path, _redact(e, self.s3), self.uri)
+            return None
+
+    def read_multivector_versioned(self, read_path: str, column: str, etag: str | None = None,
+                                   on_pinned=None, landed=None):
+        """Read a multivector column as `(doc_offsets, flat_tokens)` using the
+        native reader.
+
+        Returns ((doc_offsets, flat_tokens), ETag), or None to fall back to
+        PyArrow. The parts are identical to `multivector_to_ragged` on the
+        PyArrow-read column (float32 tokens, float16 widened). `etag`, if
+        given (another native read of this file): None unless the file is
+        still that version. A transport error also returns None, and turns
+        native reads off for the rest of the run on this store. `on_pinned`
+        and `landed`: as `read_dense_versioned`'s.
+        """
+        if self._native_failed:
+            return None
+        if not (self._native_ok and rust_fetch_multivector_enabled()):
+            if rust_fetch_multivector_enabled() and not self._native_ok:
+                _warn_once(f"store-multivector:{self.uri}", "native multivector read: %s is "
+                           "not a plain s3:// or local root, or an AWS_ENDPOINT_URL* override "
+                           "is set; reading with pyarrow", self.uri)
+            return None
+        client = _native_client(self._native_region, self.s3)
+        if client is None:
+            return None
+        if not (hasattr(client, "multivector_plan") and hasattr(client, "read_multivector_into")):
+            # An older rust_fetch build without the multivector decoder.
+            _warn_once("multivector-unsupported", "the installed rust_fetch has no native "
+                       "multivector decoder; reading multivector columns with pyarrow. "
+                       "Rebuild python/nova-bf/rust_io (`make bf`)")
+            return None
+        import rust_fetch
+
+        url = f"s3://{read_path}" if self.is_s3 else read_path
+        # Special fields and Hive-partitioned paths keep PyArrow's dataset
+        # semantics, as for dense.
+        if column.startswith("__") or any(
+                "=" in seg for seg in read_path.split("/")[:-1]):
+            return None
+        if not _native_enter():
+            return None  # Interpreter shutting down.
+        try:
+            return self._read_multivector_native(client, rust_fetch, read_path, url, column,
+                                                 etag, on_pinned, landed)
+        finally:
+            _native_exit()
+
+    def _read_multivector_native(self, client, rust_fetch, read_path, url, column, etag,
+                                 on_pinned=None, landed=None):
+        try:
+            plan = client.multivector_plan(url, column, None)
+            if etag is not None and plan.etag != etag:
+                return None  # another version than the caller's other columns
+            # The decoder reads the parquet schema; refuse a file whose Arrow
+            # schema (what PyArrow decodes by) gives the column other types.
+            try:
+                schema = pq.read_schema(read_path, filesystem=self.fs)
+                typ = schema.field(column).type
+            except Exception as e:
+                raise rust_fetch.UnsupportedLayout(f"pyarrow cannot read the schema: {e}") from e
+            if len(set(schema.names)) != len(schema.names):
+                raise rust_fetch.UnsupportedLayout("duplicate top-level field names")
+            lists = (pa.types.is_list, pa.types.is_large_list)
+            # An inner fixed_size_list is refused: multivector_to_ragged
+            # raises TypeError for it, and the fallback keeps that.
+            plain = (
+                any(f(typ) for f in lists) and not isinstance(typ, pa.ExtensionType)
+                and any(f(typ.value_type) for f in lists)
+                and not isinstance(typ.value_type, pa.ExtensionType)
+                and typ.value_type.value_type == pa.from_numpy_dtype(np.dtype(plan.value_dtype))
+            )
+            if not plain:
+                raise rust_fetch.UnsupportedLayout(f"pyarrow reads {column!r} as {typ}")
+            if plan.n_rows == 0:
+                # as multivector_to_ragged on an empty column
+                return (np.zeros(1, dtype=np.int64), np.zeros((0, 0), dtype=np.float32)), plan.etag
+
+            in_flight = _env_int("NOVA_BF_RUST_FETCH_CHUNKS", _NATIVE_CFG["chunks"])
+            cap = _staging_cap_bytes(plan.max_chunk_bytes, plan.num_chunks, in_flight)
+            if cap is not None:
+                client.raise_staging_pool_bytes(cap)
+            doc_offsets = np.empty(plan.n_rows + 1, dtype=np.int64)
+            # float16 tokens are widened in the decode (multivector_to_ragged
+            # casts them to float32).
+            values = np.empty(plan.value_bound, dtype=np.float32)
+            if on_pinned is not None:
+                on_pinned(plan.etag)
+            kw = {"landed": native_landed(landed)} if native_landed(landed) is not None else {}
+            n_tok, dim, _, _ = client.read_multivector_into(
+                plan, doc_offsets, values.view(np.uint8), in_flight, True, **kw)
+            # Null and empty documents decode as zero-token documents, as
+            # multivector_to_ragged gives them.
+            if n_tok == 0:
+                flat = np.zeros((0, 0), dtype=np.float32)
+            else:
+                flat = values[:n_tok * dim].reshape(n_tok, dim)
+            return (doc_offsets, flat), plan.etag
+
+        except (ValueError, MemoryError, rust_fetch.CorruptParquet) as e:
+            # Unsupported layouts, refused data (a null token, mixed token
+            # widths: PyArrow's read reports or handles them) or corrupt pages.
+            kind = type(e).__name__
+            # Keyed by the reason without its numbers, as for sparse.
+            reason = re.sub(r"(?<![A-Za-z_\d])\d+", "N", str(e).replace(url, ""))
+            _warn_once(f"fallback-multivector:{kind}:{reason}", "native multivector "
+                       "read of %s fell back to pyarrow: %s: %s (further files with this "
+                       "reason are not logged)", read_path, kind, _redact(e, self.s3))
+            return None
+
+        except FileNotFoundError:
+            return None  # Let PyArrow report missing files.
+
+        except OSError as e:
+            if _INFLIGHT["closing"]:
+                return None
+            # Disable native reads after transport failure; use PyArrow thereafter.
+            self._native_failed = True
+            logger.warning("native multivector transport failed on %s (%s); using pyarrow "
+                           "for the rest of this run on %s", read_path, _redact(e, self.s3),
+                           self.uri)
             return None
 
     def read_columns_fetched(self, read_path: str, columns: list[str],
-                         etag: str | None = None):
+                         etag: str | None = None, on_landed=None):
         """Fetch selected Parquet columns natively and decode with PyArrow.
 
         Returns (table, ETag), or None to fall back to standard reads.
         Uses version-pinned ranged GETs and lazily allocated buffers.
+        `on_landed()`, if given, is called once the download is in, before
+        the decode (not when the fetch declines or fails before that).
         """
         if self._native_failed or not (self._native_ok and rust_fetch_columns_enabled()):
             return None
@@ -656,7 +1440,7 @@ class Store:
         if any(c.startswith("__") for c in columns) or any(
                 "=" in seg for seg in read_path.split("/")[:-1]):
             return None
-        client = _native_client(self._native_region)
+        client = _native_client(self._native_region, self.s3)
         if client is None:
             return None
         import rust_fetch
@@ -681,11 +1465,13 @@ class Store:
                     return None
                 if ranges:
                     client.read_ranges_into(url, image, ranges, if_match=pin)
+                if on_landed is not None:
+                    on_landed()
 
             except (ValueError, MemoryError, rust_fetch.CorruptParquet) as e:
                 kind = type(e).__name__
                 _warn_once(f"fetch:{kind}:{str(e).replace(url, '')}", "native fetch of %s "
-                        "fell back to pyarrow: %s: %s", read_path, kind, e)
+                        "fell back to pyarrow: %s: %s", read_path, kind, _redact(e, self.s3))
                 return None
             except FileNotFoundError:
                 return None
@@ -696,7 +1482,7 @@ class Store:
                     return None
                 self._native_failed = True
                 logger.warning("native fetch transport failed on %s (%s); using pyarrow "
-                            "for the rest of this run on %s", read_path, e, self.uri)
+                            "for the rest of this run on %s", read_path, _redact(e, self.s3), self.uri)
                 return None
 
             buf = pa.py_buffer(image)
@@ -935,7 +1721,8 @@ def multivector_to_ragged(col: pa.ChunkedArray) -> tuple[np.ndarray, np.ndarray]
     return doc_offsets, np.ascontiguousarray(phys, dtype=np.float32)
 
 
-def sparse_to_coo_parts(col: pa.ChunkedArray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def sparse_to_coo_parts(col: pa.ChunkedArray, source: str = "",
+                        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """A `struct<indices: list<uint32>, values: list<float32>>` column → CSR parts.
 
     Same flatten-the-Arrow-buffer-once approach as `dense_to_2d`: no per-row
@@ -960,6 +1747,9 @@ def sparse_to_coo_parts(col: pa.ChunkedArray) -> tuple[np.ndarray, np.ndarray, n
     dtype-agnostic on purpose: `_build_query_vocab` (`np.unique`),
     `_vocab_lookup` (LUT gather or `searchsorted`), `_zero_gate_file_ok`
     (comparisons), `_sparse_file_norms` (accumulates in float64 explicitly).
+
+    `source` (a file name) only labels the error raised when a row's
+    `indices` and `values` lists differ in length.
     """
     col = col.combine_chunks()
     n = len(col)
@@ -970,4 +1760,115 @@ def sparse_to_coo_parts(col: pa.ChunkedArray) -> tuple[np.ndarray, np.ndarray, n
     row_offsets = idx_list.offsets.to_numpy(zero_copy_only=False).astype(np.int64)
     indices = idx_list.values.to_numpy(zero_copy_only=False)
     values = val_list.values.to_numpy(zero_copy_only=False).astype(np.float32, copy=False)
+    # Row i's values are taken at `row_offsets`, i.e. the INDICES list's
+    # offsets, so the two lists must have the same per-row lengths. One
+    # vectorised comparison of the offset buffers (n + 1 ints, no copy of
+    # the nonzeros); a mismatch used to surface as an IndexError deep in
+    # scoring, or as silently misaligned weights.
+    val_offsets = val_list.offsets.to_numpy(zero_copy_only=False)
+    if not np.array_equal(row_offsets, val_offsets):
+        _check_sparse_lengths(row_offsets, val_offsets.astype(np.int64), source)
+        # Same per-row lengths, different physical base: re-base both onto 0.
+        b_i, b_v = int(row_offsets[0]), int(val_offsets[0])
+        indices = indices[b_i:int(row_offsets[-1])]
+        values = values[b_v:int(val_offsets[-1])]
+        row_offsets = row_offsets - b_i
     return row_offsets, indices, values
+
+
+def _check_sparse_lengths(idx_offsets: np.ndarray, val_offsets: np.ndarray,
+                          source: str) -> None:
+    """Raise if any row's `indices` and `values` lists differ in length.
+
+    Checked on EVERY row, null struct rows included: the values are located
+    through the indices' offsets, so one mismatched row (even a null one
+    whose children carry entries) shifts every later row's weights."""
+    bad = np.diff(idx_offsets) != np.diff(val_offsets)
+    rows = np.flatnonzero(bad)
+    if not rows.size:
+        return
+    li, lv = np.diff(idx_offsets)[rows], np.diff(val_offsets)[rows]
+    shown = ", ".join(f"row {int(r)}: {int(a)} indices vs {int(b)} values"
+                      for r, a, b in zip(rows[:5], li[:5], lv[:5]))
+    more = f" (and {rows.size - 5} more rows)" if rows.size > 5 else ""
+    where = f"{source}: " if source else ""
+    raise ValueError(
+        f"{where}sparse vector column has {rows.size} row(s) whose `indices` and "
+        f"`values` lists differ in length — {shown}{more}. Each index needs "
+        "exactly one weight (row numbers count from 0 within this file); fix "
+        "the writer that produced this file.")
+
+
+# Elements per `check_finite` chunk: bounds its bool temporary at 4 MB, so the
+# check never allocates a full-file mask (peak RSS on memory-tight nodes).
+_FINITE_CHUNK_ELEMS = 4 << 20
+_FINITE_SHOW_ROWS = 5
+
+
+def _finite_step(arr: np.ndarray) -> int:
+    width = int(np.prod(arr.shape[1:])) if arr.ndim > 1 else 1
+    return max(1, _FINITE_CHUNK_ELEMS // max(1, width))
+
+
+def _nonfinite_units(arr: np.ndarray, start: int = 0) -> np.ndarray:
+    """Sorted indices (along axis 0) of `arr`'s units holding a NaN/inf, from
+    unit `start` on, scanned chunk by chunk."""
+    step = _finite_step(arr)
+    out = []
+    for u0 in range(start, arr.shape[0], step):
+        ok = np.isfinite(arr[u0:u0 + step])
+        if arr.ndim > 1:
+            ok = ok.reshape(ok.shape[0], -1).all(axis=1)
+        bad = np.flatnonzero(~ok)
+        if bad.size:
+            out.append(bad + u0)
+    return np.concatenate(out) if out else np.zeros(0, dtype=np.int64)
+
+
+def check_finite(arr: np.ndarray, source: str, column: str,
+                 row_offsets: np.ndarray | None = None) -> None:
+    """Raise if a decoded vector array holds a NaN or an inf.
+
+    `arr` is one file's decoded data: a `(rows, dim)` dense matrix, a flat
+    `(tokens, dim)` multivector token matrix or a flat `(nnz,)` sparse value
+    array. For the flat layouts `row_offsets` (length rows + 1, CSR style)
+    maps each unit back to its file row, so the error names rows, not tokens
+    or nonzeros. Integer arrays cannot hold either and are skipped.
+
+    One pass over memory already decoded, in chunks of `_FINITE_CHUNK_ELEMS`
+    elements (never a full-size temporary). Rows are located -- a second
+    pass, from the first bad chunk on -- only once something is found."""
+    if arr.size == 0 or not np.issubdtype(arr.dtype, np.floating):
+        return
+    if arr.dtype == np.float16 and arr.flags.c_contiguous:
+        # numpy's float16 isfinite is ~17x slower than this (measured on a
+        # FineWeb file: 23 ms vs 1.4 ms): a half is NaN/inf iff its five
+        # exponent bits are all set, so AND them out into a reused uint16
+        # buffer and take the max.
+        flat = arr.reshape(-1).view(np.uint16)
+        buf = np.empty(min(_FINITE_CHUNK_ELEMS, flat.size), np.uint16)
+        for i in range(0, flat.size, _FINITE_CHUNK_ELEMS):
+            c = flat[i:i + _FINITE_CHUNK_ELEMS]
+            if np.bitwise_and(c, np.uint16(0x7C00), out=buf[:c.size]).max() == 0x7C00:
+                break
+        else:
+            return
+        first_bad = 0
+    else:
+        step = _finite_step(arr)
+        first_bad = None
+        for u0 in range(0, arr.shape[0], step):
+            if not np.isfinite(arr[u0:u0 + step]).all():
+                first_bad = u0
+                break
+        if first_bad is None:
+            return
+    units = _nonfinite_units(arr, first_bad)
+    rows = units if row_offsets is None else np.unique(
+        np.searchsorted(np.asarray(row_offsets), units, side="right") - 1)
+    shown = ", ".join(str(int(r)) for r in rows[:_FINITE_SHOW_ROWS])
+    more = f", ... ({rows.size} in total)" if rows.size > _FINITE_SHOW_ROWS else ""
+    raise ValueError(
+        f"{source}: column `{column}` has {rows.size} row(s) with NaN/inf vector "
+        f"values (rows {shown}{more}; row numbers count from 0 within this file). "
+        "NaN/inf vectors corrupt results; clean or drop these rows.")

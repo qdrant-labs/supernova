@@ -19,7 +19,7 @@ from typing import Literal
 
 import yaml
 
-from pydantic import (BaseModel, ConfigDict, Field, field_validator,
+from pydantic import (BaseModel, ConfigDict, Field, SecretStr, field_validator,
                       model_validator)
 
 from nova_bf.tokenize import tokenize
@@ -30,11 +30,16 @@ import os
 # The default pass-two mode (`ParamsConfig.two_pass_rescore`). Lives here, not
 # in `twopass`, so the config stays importable without torch/triton. `tiles`
 # since 2026-10-17 (validated on A10G: exact recall, every score within the
-# proven per-score tolerance); `slice` is the bit-identical-to-one-pass choice.
+# proven per-score tolerance); `slice-padded` is the bit-identical-to-one-pass
+# choice.
 TWO_PASS_RESCORE_DEFAULT = "tiles"
+# Every pass-two mode (`twopass.RESCORE_MODES` repeats it), and the ones whose
+# scores may differ from one-pass scoring in the last bits, which results
+# record in their provenance (`results.RESCORE_KEY`).
+TWO_PASS_RESCORE_MODES = ("slice", "slice-padded", "tiles")
+TWO_PASS_RESCORE_STAMPED = ("slice", "tiles")
 # The default for `ParamsConfig.pipeline_pass_one` (and so for every run that
-# does not set it). On since 2026-10-17 (validated on A10G: output
-# byte-identical to unpipelined, late-file GPU time 1.39 -> 1.11 s/file).
+# does not set it).
 PIPELINE_PASS_ONE_DEFAULT = True
 
 _ENV_RE = re.compile(r"\$\{([^}]+)\}")
@@ -58,10 +63,124 @@ def expand_env(text: str) -> str:
     return _ENV_RE.sub(repl, text)
 
 
+# What SecretStr prints and model_dump(mode="json") writes in place of a secret.
+_SECRET_MASK = "**********"
+
+
+def _check_s3_location(path: str, s3) -> None:
+    """Fail at config load (not after a full scan) on a path that cannot work.
+
+    Credentials embedded in ANY path are refused, block or not: pyarrow would
+    sign with them while the native reader signs with the env chain, and the
+    path (secret included) is recorded verbatim in manifests and results
+    metadata. Error text never repeats the path's credentials."""
+    from urllib.parse import urlsplit
+    if "://" in path:
+        scheme, rest = path.split("://", 1)
+        parts = urlsplit(path)
+        # urlsplit ends the authority at the first `/`, `?` or `#`, so a pasted
+        # secret containing one (AWS secret keys often contain `/`) hides the
+        # `@` from it. Bucket names contain neither `:` nor `@`, so a `:` in the
+        # first segment with an `@` anywhere after it is credentials (or, at
+        # worst, a port, which S3 URIs never need).
+        first = re.split(r"[/?#]", rest, maxsplit=1)[0]
+        if (parts.username is not None or parts.password is not None
+                or (":" in first and "@" in rest)):
+            raise ValueError(f"{scheme}://...: credentials embedded in the path are "
+                             "not supported; use an s3: block (or the default AWS "
+                             "credential chain) instead")
+    if s3 is not None and not path.startswith("s3://"):
+        raise ValueError(f"an s3: block is set for {path!r}, which is not an s3:// path")
+
+
+class S3AccessConfig(BaseModel):
+    """How one location (corpus, queries or output) authenticates to S3.
+
+    Omitted (the default): the standard AWS credential chain -- AWS_* env
+    vars, ~/.aws, the instance profile -- for both pyarrow and the native
+    (rust_fetch) reader, exactly as before this block existed. Otherwise
+    exactly one of:
+
+        s3: {anonymous: true}          # unsigned requests (public bucket)
+
+        s3:                            # these credentials, only for this location
+          access_key_id: ${READ_KEY_ID}
+          secret_access_key: ${READ_SECRET}
+          session_token: ${READ_TOKEN}     # optional (STS credentials)
+
+    Explicit keys REPLACE the credential chain for this location: an env
+    AWS_SESSION_TOKEN is never paired with them. Each location is independent,
+    so e.g. a public corpus can be read anonymously while partials are written
+    with the run's own credentials. Use `${VAR}` for the keys rather than
+    pasting them into the file; the secrets are never logged, echoed in
+    validation errors, or written to the manifest. Without a session token,
+    delete the line: `${VAR}` expansion runs on the raw text, comments
+    included, so a commented-out line with an unset variable still fails.
+    Empty values are rejected. `s3:` with no value (null) means the default
+    credential chain, same as omitting it.
+    """
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    anonymous: bool = False
+    access_key_id: SecretStr | None = None
+    secret_access_key: SecretStr | None = None
+    session_token: SecretStr | None = None
+
+    @field_validator("access_key_id", "secret_access_key", "session_token")
+    @classmethod
+    def _not_blank(cls, v: SecretStr | None, info) -> SecretStr | None:
+        # pyarrow treats empty keys as "unsigned" while object_store signs
+        # with them, so "" would silently mean anonymous on one reader only.
+        if v is not None and not v.get_secret_value().strip():
+            raise ValueError(f"s3.{info.field_name} is empty (an unset ${{VAR:-}}?); "
+                             "remove the line or give a value")
+        if v is not None and v.get_secret_value() == _SECRET_MASK:
+            raise ValueError(f"s3.{info.field_name} is the masked placeholder a dumped "
+                             "config writes; supply the real value (e.g. via ${VAR})")
+        return v
+
+    @model_validator(mode="after")
+    def _one_mode(self) -> "S3AccessConfig":
+        if not self.anonymous:
+            # `session_token: ${UNSET:-}` (unquoted) parses as null: refuse
+            # rather than silently treating STS keys as long-term ones.
+            # Anonymous blocks may carry nulls (that is what model_dump writes).
+            for name in ("access_key_id", "secret_access_key", "session_token"):
+                if name in self.model_fields_set and getattr(self, name) is None:
+                    raise ValueError(f"s3.{name} has no value (an unset ${{VAR:-}}?); "
+                                     "remove the line or give a value")
+        keys = self.access_key_id is not None or self.secret_access_key is not None
+        if self.anonymous and (keys or self.session_token is not None):
+            raise ValueError("s3.anonymous: true cannot be combined with credentials")
+        if (self.access_key_id is None) != (self.secret_access_key is None):
+            raise ValueError("s3.access_key_id and s3.secret_access_key must be given together")
+        if self.session_token is not None and not keys:
+            raise ValueError("s3.session_token needs access_key_id and secret_access_key")
+        if not self.anonymous and not keys:
+            raise ValueError("an s3: block must set anonymous: true or access_key_id + "
+                             "secret_access_key (omit the block to use the default "
+                             "AWS credential chain)")
+        return self
+
+    @property
+    def mode(self) -> str:
+        return "anonymous" if self.anonymous else "static"
+
+
 class CorpusConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     path: str
+    # S3 authentication for this path only; see S3AccessConfig. Omitted or
+    # null (what model_dump writes, so dumped configs reload) = the default
+    # AWS credential chain.
+    s3: S3AccessConfig | None = None
+
+    @model_validator(mode="after")
+    def _s3_fits_path(self):
+        _check_s3_location(self.path, self.s3)
+        return self
     dense_column: str = "dense_embedding"
     # Struct<indices: list<uint32>, values: list<float32>> column, read instead
     # of dense_column by a search whose `vector_type` is "sparse" —
@@ -110,9 +229,18 @@ class CorpusConfig(BaseModel):
 
 
 class QueriesConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     path: str
+    # S3 authentication for this path only; see S3AccessConfig. Omitted or
+    # null (what model_dump writes, so dumped configs reload) = the default
+    # AWS credential chain.
+    s3: S3AccessConfig | None = None
+
+    @model_validator(mode="after")
+    def _s3_fits_path(self):
+        _check_s3_location(self.path, self.s3)
+        return self
     dense_column: str = "dense_embedding"
     sparse_column: str = "sparse_embedding"
     # list<list<float32>> query column for a multivector search — see
@@ -148,9 +276,18 @@ class QueriesConfig(BaseModel):
 
 
 class OutputConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     path: str
+    # S3 authentication for this path only; see S3AccessConfig. Omitted or
+    # null (what model_dump writes, so dumped configs reload) = the default
+    # AWS credential chain.
+    s3: S3AccessConfig | None = None
+
+    @model_validator(mode="after")
+    def _s3_fits_path(self):
+        _check_s3_location(self.path, self.s3)
+        return self
 
 
 class ParamsConfig(BaseModel):
@@ -159,17 +296,25 @@ class ParamsConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # Concurrent corpus-file readers (one thread per in-flight file). IMPORTANT:
-    # pyarrow reads parquet with pre_buffer=True, which dispatches the actual S3
-    # byte-fetches to a SHARED global IO thread pool of size `io_thread_count`
-    # (default ~8). So raising io_workers past ~io_thread_count adds NO real S3
-    # concurrency — it only piles up read_table calls, inflates per-file latency,
-    # and holds more decoded arrays in RAM (each reader ≈ one file; io_workers ×
-    # file_size must fit host memory or the box OOMs. Keep it modest; the real S3
-    # concurrency knob is io_thread_count below. When `searches` mixes dense AND
-    # sparse specs, each in-flight file's reader decodes BOTH columns at once, so
-    # the per-file RAM budget above is (dense_bytes + sparse_bytes), not just one.
+    # Number of concurrent corpus-file readers. Actual S3 fetch concurrency
+    # is controlled by Arrow's shared IO pool (`io_thread_count`).
+    # Keep io_workers modest to limit memory usage, especially when reading
+    # both dense and sparse columns.
+    #
+    # Filtering runs on separate threads to overlap with downloads.
+    # Pending files are capped at 2 * io_workers, with uncompacted files
+    # further limited to 1.5 * io_workers to bound memory in filter-bound runs.
     io_workers: int = 16
+
+    # Read-ahead: each io_worker alternates between two reader threads,
+    # downloading the next file while the previous file finishes decoding
+    # and hand-off. Keeps the network busy without increasing concurrent
+    # downloads or the files-in-flight window.
+    # "auto": enabled unless auxiliary columns exceed 512 MiB compressed
+    # in the first file, avoiding unnecessary memory overhead.
+    # Does not affect results. Override: NOVA_BF_IO_READ_AHEAD (1/0/auto).
+    io_read_ahead: bool | Literal["auto"] = "auto"
+    
     # pyarrow's global IO thread pool size = the TRUE S3 fetch concurrency (see
     # io_workers). 0 → leave pyarrow's default (~8). Raise it (e.g. 32) to test
     # whether the IO pool, rather than the NIC, is the throughput ceiling: if
@@ -177,73 +322,153 @@ class ParamsConfig(BaseModel):
     # pool-bound; if it stays flat you're network-bound. Applied via
     # pa.set_io_thread_count() once at startup.
     io_thread_count: int = 0
+    
     # PyArrow CPU threads used for Parquet decoding/decompression, separate from
     # the I/O thread pool. 0 uses os.cpu_count() rather than PyArrow's default,
     # which may inherit OMP_NUM_THREADS and unintentionally serialize decoding.
     cpu_thread_count: int = 0
+    
     # Use concurrent byte-range reads for large Parquet files with few row groups,
     # improving I/O throughput at the cost of extra host RAM (~one file size).
     # Disabled by default; Arrow-native reads are preferable for many row groups.
     io_ranged_get: bool = False
+    
     # Rust-based corpus I/O (enabled by default).
     # Falls back to pyarrow for unsupported files or configurations.
     #   dense: Downloads and decodes dense vectors directly into a (rows, dim) array.
+    #   sparse: Downloads and decodes sparse vectors directly into CSR arrays.
+    #   multivector: Downloads and decodes multivector columns directly into
+    #     document offsets and a token matrix, a column chunk's pages on several
+    #     decode threads (rust_fetch_decode_threads).
     #   columns: Downloads other columns in Rust; pyarrow handles decoding.
-    # Overrides: NOVA_BF_RUST_FETCH_DENSE / NOVA_BF_RUST_FETCH_COLUMNS (1/0).
+    # Overrides: NOVA_BF_RUST_FETCH_DENSE / NOVA_BF_RUST_FETCH_SPARSE /
+    # NOVA_BF_RUST_FETCH_MULTIVECTOR / NOVA_BF_RUST_FETCH_COLUMNS (1/0).
     rust_fetch_dense: bool = True
+    rust_fetch_sparse: bool = True
+    rust_fetch_multivector: bool = True
     rust_fetch_columns: bool = True
+    
+    # Overlap auxiliary column downloads with native dense reads, using the
+    # same object version. Increases per-reader memory but allows the next
+    # file's downloads to begin before decoding finishes.
+    # "auto": enabled when read-ahead is active. Does not affect results.
+    # Override: NOVA_BF_RUST_FETCH_OVERLAP (1/0/auto).
+    rust_fetch_overlap: bool | Literal["auto"] = "auto"
+    
     # Rust download settings:
     #   concurrency: Maximum simultaneous ranged GETs per process.
     #   part_mib: Size of each GET in MiB.
-    #   chunks: Row groups processed together per file.
+    #   chunks: Column chunks (dense: one per row group; sparse: two) fetched and
+    #     decoded together per file.
     # Overrides: NOVA_BF_RUST_FETCH_CONC / _PART_MIB / _CHUNKS.
     rust_fetch_concurrency: int = Field(default=128, ge=1, strict=True)
     rust_fetch_part_mib: int = Field(default=16, ge=1, strict=True)
     rust_fetch_chunks: int = Field(default=8, ge=1, strict=True)
-    # Maximum rows scored per GPU batch for dense searches to limit memory usage.
-    # Shared across searches of this vector type. None processes the entire file
-    # (or union of filtered rows). Defaults to 8192 for efficient Triton top-K;
-    # larger batches may fall back to slower selection.
+    
+    # Retained staging buffer memory in MiB. Auto sizes the pool to peak
+    # concurrent chunk usage; 0 disables retention. Does not affect results.
+    # Override: NOVA_BF_RUST_FETCH_STAGING_MIB.
+    rust_fetch_staging_mib: int | None = Field(default=None, ge=0, strict=True)
+    
+    # Tokio worker threads shared by all readers. Auto = min(usable CPUs, 16).
+    # Override: NOVA_BF_RUST_FETCH_THREADS.
+    rust_fetch_threads: int | None = Field(default=None, ge=1, le=1024, strict=True)
+
+    # Column chunks decoded at once, shared by all readers. A chunk decodes as
+    # soon as its download lands, while later chunks keep downloading. Auto =
+    # usable CPUs minus rust_fetch_threads, but at least half the CPUs.
+    # Override: NOVA_BF_RUST_FETCH_DECODE_THREADS.
+    rust_fetch_decode_threads: int | None = Field(default=None, ge=1, le=1024, strict=True)
+
+    # MiB of downloaded column chunks waiting for a decode thread; while it is
+    # full, further downloads wait, so memory stays bounded when decoding falls
+    # behind (chunks being decoded are bounded by the decode threads instead).
+    # Does not affect results. Override: NOVA_BF_RUST_FETCH_BACKLOG_MIB.
+    rust_fetch_backlog_mib: int = Field(default=1024, ge=1, strict=True)
+    
+    # Maximum rows scored per GPU batch for dense / sparse searches to limit
+    # memory usage. Shared across searches of this vector type. None processes
+    # the entire file (or union of filtered rows). Both default to 8192, the
+    # Triton top-K kernel's block size; larger batches may fall back to slower
+    # selection.
     dense_batch_size: int | None = Field(default=8192, gt=0)
-    sparse_batch_size: int | None = Field(default=None, gt=0)
+    sparse_batch_size: int | None = Field(default=8192, gt=0)
+    
     # Sparse scoring only. When the dense corpus operand exceeds the swap-memory
     # budget, chunk rows and stay on the faster, more reproducible dense GEMM path.
     # Set False to use the legacy sparse-CSR transpose fallback.
     sparse_chunk: bool = True
-    # The multivector (MaxSim) implementations (torch and triton_reduce) have
-    # TWO memory axes: their intermediate is `(block_query_tokens ×
-    # corpus_doc_tokens)`, so both corpus rows and queries are tiled to bound
-    # the peak.
-    #   multivector_batch_size  = docs per corpus-row slice (bounds doc-token
-    #                             count per slice; None = whole file at once)
-    #   multivector_query_block = queries per query-axis tile — a WHOLE number
-    #                             of queries per block, never splitting one
-    #                             query's tokens across blocks (None = all
-    #                             queries at once)
-    # `gt=0` for the same reason dense/sparse have it (a non-positive step
-    # silently empties the batch loop — see dense_batch_size).
-    multivector_batch_size: int | None = Field(default=None, gt=0)
-    multivector_query_block: int | None = Field(default=None, gt=0)
+    
+    # Sparse scoring backend. "auto" uses the Triton posting-list kernel when
+    # available and falls back to cuSPARSE. "posting" requires the Triton kernel;
+    # "cusparse" always uses the densify + cuSPARSE path.
+    sparse_kernel: Literal["auto", "posting", "cusparse"] = "auto"
+    
+    # Sparse block-max skipping for the sparse posting kernel's hot path.
+    # "on" (default) enables it; "off" disables skipping; "overhead" builds bounds
+    # without skipping to measure overhead. Final (merged) results are
+    # unchanged. Skipping uses each query's effective threshold, raised to
+    # the cross-worker one under `threshold_exchange`; partials may then hold
+    # fewer entries below that threshold (none the merge could select).
+    # Requires every search on the sparse vector to be a dot search (filters,
+    # `rows` subsets, different k, and dense searches beside them are fine);
+    # a sparse cosine search turns it off for that vector.
+    # Environment overrides take precedence; the effective mode is recorded
+    # in the manifest. Each kernel variant is checked on first use (an
+    # adversarial fp-model probe, then sampled rows against cuSPARSE).
+    sparse_block_skip: Literal["off", "on", "overhead"] = "on"
+    
+    # Documents per sub-block (tuning knob; 64 is the measured default). A
+    # power of two up to 512, so it divides the kernel's 512-document block;
+    # widths below 16 (more than 32 sub-blocks per block) are declined at run time.
+    sparse_block_skip_sub: int = Field(default=64, ge=1, le=512, strict=True)
+    
+    # Leave dead sub-blocks' cells unwritten and let the top-k kernel mask them
+    # out (True), or store -inf there (False; A/B of the elision itself).
+    sparse_block_skip_elide: bool = True
+
+    @field_validator("sparse_block_skip", mode="before")
+    @classmethod
+    def _block_skip_bool(cls, v):
+        if isinstance(v, bool):
+            return "on" if v else "off"
+        return v
+
+    @field_validator("sparse_block_skip_sub")
+    @classmethod
+    def _block_skip_sub_pow2(cls, v):
+        if v & (v - 1):
+            raise ValueError("sparse_block_skip_sub must be a power of two")
+        return v
+    
+    # Memory budget (MiB) for the FP32 MaxSim score block, not total GPU memory.
+    # Tile sizes are estimated by splitting the budget evenly across query and
+    # document tokens, using their average token counts.
+    # Actual token counts and int32 indexing limits are enforced during scoring.
+    # Queries are never split; oversized documents are scored alone.
+    multivector_budget_mib: float = Field(default=8192, gt=0, le=8192, allow_inf_nan=False)
+
+    @field_validator("multivector_budget_mib", mode="before")
+    @classmethod
+    def _budget_is_not_a_boolean(cls, v):
+        if isinstance(v, bool):
+            raise ValueError("multivector_budget_mib is a size in MiB, not a boolean")
+        return v
+    
     # MaxSim implementation. `torch` is the established matmul + segmented
     # reduction path. `triton_reduce` retains the cuBLAS FP32 matmul but
     # fuses the ragged max/sum reduction (requires CUDA + Triton, fails
-    # clearly otherwise). `auto` selects `triton_reduce` on a compatible CUDA
-    # run and otherwise falls back to torch. (A fully fused `triton` backend
-    # was removed after measuring ~4x slower than triton_reduce — see
-    # docs/brute-force/multivector-maxsim.md.)
-    multivector_kernel: Literal["torch", "triton_reduce", "auto"] = "torch"
-    # Target element count for each materialized `(block_query_tokens ×
-    # slice_doc_tokens)` score matrix. It still derives either item-count knob
-    # left unset, but is also enforced against the ACTUAL ragged query/document
-    # offsets: explicit batch/query counts become upper bounds, not permission
-    # to exceed this token-product budget. One over-budget document is processed
-    # alone so every row still makes progress.
-    multivector_token_budget: int | None = Field(default=None, gt=0)
+    # clearly otherwise). `auto` (the default) selects `triton_reduce` on a
+    # compatible CUDA run and otherwise falls back to torch, so CPU runs keep
+    # working. (A fully fused `triton` backend was removed after measuring
+    # ~4x slower than triton_reduce — see docs/brute-force/multivector-maxsim.md.)
+    multivector_kernel: Literal["torch", "triton_reduce", "auto"] = "auto"
+    
     # CUDA-only ordered transfer prefetch for multivector slices. The next
     # packed ragged slice is copied through pinned host staging on a dedicated
     # CUDA stream while the current slice's GEMM/reduction/top-k work runs.
-    # CPU and non-multivector paths remain synchronous.
-    multivector_double_buffer: bool = False
+    # CPU and non-multivector paths remain synchronous. On by default.
+    multivector_double_buffer: bool = True
 
     # Optional FP16 pass for multivector pruning, enabled by default.
     # It is admissible: live pairs are never pruned, so only the amount of work
@@ -284,6 +509,7 @@ class ParamsConfig(BaseModel):
         if v is False:
             return "off"
         return v
+    
     # Allow TF32 tensor-core matmuls on Ampere+ GPUs (CUDA only — a no-op on
     # CPU). OFF by default so ground truth stays bit-for-bit f32, matching
     # Qdrant's f32 scoring exactly. When on, the score matmul runs in TF32
@@ -297,51 +523,63 @@ class ParamsConfig(BaseModel):
     # pathological score ties at your k). Affects every vector_type's dense
     # matmul (dense scoring, multivector MaxSim); sparse SpMM is unaffected.
     allow_tf32: bool = False
+    
     # Exact dense-score optimization: `auto` (the default) uses the two-pass
     # path when its runtime eligibility, safety, and crossover checks agree;
     # `off` always uses the ordinary one-pass fp32 path.
     two_pass: Literal["auto", "off"] = "auto"
-    # Second-pass rescoring: `slice` uses a verified-height cuBLAS GEMM,
-    # producing byte-identical one-pass scores. `tiles` (default) rescores
-    # only live query/tile pairs, reducing work but changing FP32 summation
-    # order and potentially near-tie rankings. Both prune safely.
+    
+    # Second-pass rescoring: `slice` rescores the live queries with a cuBLAS
+    # GEMM at exactly their height; `slice-padded` pads that GEMM to a height
+    # verified against the full one, producing byte-identical one-pass
+    # scores. `tiles` (default) rescores only live query/tile pairs. `slice`
+    # and `tiles` change FP32 summation order, so scores may differ from
+    # one-pass in the last bits and near-ties may reorder. All prune safely.
     # Override with NOVA_BF_TWOPASS_RESCORE.
-    two_pass_rescore: Literal["slice", "tiles"] = TWO_PASS_RESCORE_DEFAULT
+    two_pass_rescore: Literal["slice", "slice-padded", "tiles"] = TWO_PASS_RESCORE_DEFAULT
 
     # Launch dense pass one ahead on a side stream to overlap host bookkeeping.
     # Decisions still use current thresholds. Adds one corpus slice and its
-    # pass-one outputs to GPU memory. `slice` mode remains byte-identical;
-    # `tiles` may differ if added memory pressure triggers a fallback.
+    # pass-one outputs to GPU memory. `slice-padded` mode remains
+    # byte-identical; `slice` and `tiles` may differ in the last bits if added
+    # memory pressure triggers a fallback.
     # Override with NOVA_BF_PIPELINE_PASS_ONE (0 disables).
     pipeline_pass_one: bool = PIPELINE_PASS_ONE_DEFAULT
+    
     # Merge partials in row batches and stream results to disk to bound memory.
     # `None` auto-sizes for ~20M candidate slots; set explicitly to trade more
     # memory for larger batches and fewer parquet row groups. Merge warns when 
     # your value is above its own target.
     merge_batch_size: int | None = None
+    
     # Merge partials by range-fetching each file into memory before Parquet parsing.
     # Helps remote single-row-group partials, but adds one raw file's bytes per
     # in-flight partial and is usually slower for local storage.
     merge_ranged_reads: bool = False
+    
     # How many partials the merge may hold IN FLIGHT at once. 2 gives
     # read/fold overlap -- one partial folding while the next arrives; 1 makes
     # the merge strictly sequential.
     merge_window: int = Field(default=2, ge=1, strict=True)
+    
     # Force the merge past its provenance checks (mixed runs, config
     # mismatch, tie-break mismatch, missing ranks). The output is stamped
     # `nova_bf.merge_forced=true` and is NOT verified ground truth. Duplicate
     # rank coverage is refused regardless -- see `merge._refuse`. Overridable
     # per-invocation with NOVA_BF_MERGE_FORCE.
     merge_force: bool = False
+    
     # Fleet runs: workers share their running per-query top scores under
     # `<output.path>/_thresholds/` and prune against the combined k-th best.
     # Exact. Off by itself for a single worker; needs a shared output.path.
     threshold_exchange: bool = True
+    
     # Seconds between polls for peers' updated scores.
     threshold_exchange_refresh_s: float = Field(default=5.0, gt=0.0, le=threading.TIMEOUT_MAX,
                                                 allow_inf_nan=False, strict=True)
     # Peer files downloaded concurrently per poll.
     threshold_exchange_fetch_concurrency: int = Field(default=8, ge=1, strict=True)
+    
     # With the exchange on: drop partial entries that cannot reach the global
     # top-k (~k/N per query left), so the merge reads less. Verified by merge.
     trim_partials: bool = True
@@ -707,7 +945,12 @@ def _assign_default_names(specs: list[SearchSpec]) -> None:
 
 class BruteForceConfig(BaseModel):
     # allow extra top-level keys (e.g. a `resources:` block for `nova dist`).
-    model_config = ConfigDict(extra="allow")
+    # hide_input_in_errors: a section may hold S3 credentials (s3: blocks),
+    # and pydantic otherwise echoes raw input into ValidationError text. Only
+    # the outermost model's setting applies, so it must be set here too. The
+    # cost: no config error shows the offending value (location + message
+    # only). `e.errors()` still carries raw input -- never log it.
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
 
     corpus: CorpusConfig
     queries: QueriesConfig
@@ -728,6 +971,30 @@ class BruteForceConfig(BaseModel):
         names = [s.name for s in self.searches]
         if len(set(names)) != len(names):
             raise ValueError(f"`searches` names must be unique, got {names}")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_static_match_nonempty(self) -> "BruteForceConfig":
+        """A static `match: []` is rejected here, at config load, instead of
+        crashing a reader thread mid-run (Arrow cannot type an empty value set:
+        `ArrowTypeError: string vs null`). Runs after `_validate_searches`, so
+        every search already has its name. `match_from_query` with an empty
+        per-query list is left alone: that one matches nothing for that query,
+        which is measured to agree with Qdrant."""
+        for s in self.searches:
+            if s.filter is None:
+                continue
+            for group in ("must", "should", "must_not"):
+                for i, cond in enumerate(getattr(s.filter, group)):
+                    if isinstance(cond.match, tuple) and not cond.match:
+                        raise ValueError(
+                            f"search `{s.name}`: filter.{group}[{i}] on field "
+                            f"`{cond.field}` has `match: []` (an empty list). An "
+                            "empty MatchAny matches no point (Qdrant semantics), so "
+                            "the condition is either always false or, under "
+                            "must_not, a no-op. List at least one value, or remove "
+                            "the condition."
+                        )
         return self
 
     @model_validator(mode="after")
@@ -846,6 +1113,19 @@ def _normalize_static_date_bounds(data: dict) -> dict:
 def load_config(path: str) -> BruteForceConfig:
     with open(path) as f:
         raw = expand_env(f.read())
-    data = yaml.safe_load(raw)
+    try:
+        data = yaml.safe_load(raw)
+    except yaml.YAMLError as e:
+        # PyYAML quotes the offending source line, which by now holds expanded
+        # ${VAR} values (possibly S3 credentials). Report the line only (a
+        # column would refer to the expanded text), and the problem text only
+        # for scanner errors, which quote at most one character; parser,
+        # composer and constructor errors can quote parts of values (a tag
+        # handle, an alias or tag name).
+        mark = getattr(e, "problem_mark", None)
+        where = f" near line {mark.line + 1}" if mark else ""
+        structural = isinstance(e, yaml.scanner.ScannerError)
+        what = (getattr(e, "problem", None) if structural else None) or type(e).__name__
+        raise ValueError(f"{path}: invalid YAML{where}: {what}") from None
     data = _normalize_static_date_bounds(data)
     return BruteForceConfig.model_validate(data)

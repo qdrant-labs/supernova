@@ -88,6 +88,61 @@ def test_dot_is_bit_identical_under_sharing(n_q, rows):
     assert torch.equal(unshared, shared)
 
 
+@pytest.mark.parametrize("scale_in_packer", [False, True])
+@pytest.mark.parametrize("n_q,rows,dim", [(3, 40, DIM), (30, 7, DIM),
+                                          (64, 256, 64), (128, 64, 768)])
+def test_cosine_is_bit_identical_under_sharing(n_q, rows, dim, scale_in_packer):
+    """A multi-metric batch group now two-passes cosine with `_scores` while
+    one-pass slices derive it from the shared Gram. The two must be the SAME
+    bits, or a run's cosine output would depend on which slices pruned."""
+    rng = np.random.default_rng(303)
+    C = rng.standard_normal((rows, dim)).astype(np.float32)
+    C[0] = 0.0                       # the 1e-12 clamp
+    Q = torch.tensor(rng.standard_normal((n_q, dim)).astype(np.float32))
+    qn = Q.norm(dim=1).clamp_min(1e-12)
+    b = DenseCorpusBatch(np.ascontiguousarray(C))
+    b.share_gram = True
+    sl = b.transfer(0, rows, "cpu")
+    sl.score(Q, "dot", qn)           # the Gram already built by another metric
+    shared = sl.score(Q, "cosine", qn, scale_in_packer=scale_in_packer)
+    from nova_bf.compute import _scores
+
+    direct = _scores(Q, torch.from_numpy(C), "cosine", qn,
+                     scale_in_packer=scale_in_packer)
+    assert torch.equal(shared, direct)
+
+
+def test_query_cache_holds_dot_and_cosine_states_of_one_matrix_apart():
+    """A dot group (no row scale) and a cosine group (1/|q|) two-passing the
+    SAME query matrix must each hit their own `query_side` entry instead of
+    evicting the other's on every alternation (losing the eps cache)."""
+    from nova_bf import twopass
+
+    twopass.reset()
+    Q = torch.randn(16, 64)
+    rs = Q.norm(dim=1).reciprocal()
+    a = twopass.query_side(Q, None)
+    b = twopass.query_side(Q, rs)
+    assert a is not b and b["row_scale"] is rs and a["row_scale"] is None
+    assert twopass.query_side(Q, None) is a
+    assert twopass.query_side(Q, rs) is b
+    twopass.reset()
+
+
+def test_query_cache_is_bounded():
+    from nova_bf import twopass
+
+    twopass.reset()
+    Q = torch.randn(4, 64)
+    keep = [Q.norm(dim=1).reciprocal() for _ in range(3 * twopass._QCACHE_MAX)]
+    for rs in keep:
+        twopass.query_side(Q, rs)
+    assert len(twopass._QCACHE) <= twopass._QCACHE_MAX
+    # the most recent survives
+    assert twopass.query_side(Q, keep[-1])["row_scale"] is keep[-1]
+    twopass.reset()
+
+
 @pytest.mark.parametrize("metric", METRICS)
 @pytest.mark.parametrize("n_q,rows", [(3, 40), (30, 7), (64, 256)])
 def test_shared_matches_unshared_and_float64_truth(metric, n_q, rows):
@@ -204,24 +259,6 @@ def test_no_member_corrupts_another(order):
         scale = max(float(np.abs(truth).max()), 1.0)
         assert np.allclose(mat.numpy(), truth, atol=2e-5 * scale), (
             f"member {m} corrupted in order {order}")
-
-
-def test_masking_a_shared_gram_leaves_it_intact():
-    """`_process_batch_group` applies a per-query filter with `masked_fill`
-    (not `masked_fill_`) to whatever `score()` returned. Since `dot` gets the
-    Gram itself, an in-place variant there would poison every later metric —
-    assert the non-mutating contract holds on the returned tensor."""
-    rng = np.random.default_rng(606)
-    C = rng.standard_normal((64, DIM)).astype(np.float32)
-    Q = torch.tensor(rng.standard_normal((30, DIM)).astype(np.float32))
-    qn = Q.norm(dim=1).clamp_min(1e-12)
-    sl = _slice(C, True)
-    raw = sl.score(Q, "dot", qn)
-    before = raw.clone()
-    cell = torch.rand(raw.shape) > 0.5
-    masked = raw.masked_fill(~cell, float("-inf"))
-    assert torch.equal(raw, before), "masking mutated the shared Gram"
-    assert torch.isinf(masked[~cell]).all()
 
 
 # ------------------------------------------------------------------- edges
@@ -624,3 +661,50 @@ def test_filtered_only_multi_metric_matches_solo(ds):
         assert ct["hit_ids"] == st["hit_ids"], f"ranking diverged for {spec.name}"
         for a, b in zip(ct["hit_scores"], st["hit_scores"]):
             assert np.allclose(a, b, atol=1e-5), f"scores diverged for {spec.name}"
+
+
+@pytest.mark.parametrize("filtered_first", [True, False])
+def test_masking_a_shared_score_matrix_leaves_it_intact(ds, tmp_path, monkeypatch,
+                                                        filtered_first):
+    """`_process_batch_group` fills a per-query filter's excluded cells in
+    place only into a score matrix private to one search. Here the matrices
+    are shared: `dot` is handed the shared Gram itself, which `cosine`
+    derives from, and each metric's matrix is also cached for an unfiltered
+    sibling of the same metric. Filling any of them in place would poison
+    the searches read after it, so every search must still return the
+    float64 top-K (the `nosync` path is the one that fills scores)."""
+    from nova_bf.config import ParamsConfig
+
+    monkeypatch.setenv("NOVA_BF_PQ_MASK", "nosync")
+    nq = len(ds["Q"])
+    qlang = ["eng" if i % 2 else "fra" for i in range(nq)]
+    qpath = tmp_path / "q.parquet"
+    pq.write_table(pa.table({
+        "dense_embedding": pa.array(ds["Q"].tolist(), type=pa.list_(pa.float32())),
+        "qid": pa.array([f"q{i}" for i in range(nq)]),
+        "qlang": qlang,
+    }), str(qpath))
+    pq_lang = Filter(must=[FilterCondition(field="language", match_from_query="qlang")])
+    k = 5
+    filtered = [SearchSpec(name=f"{m}_f", vector_type="dense", metric=m, k=k, filter=pq_lang)
+                for m in ("dot", "cosine")]
+    plain = [SearchSpec(name=m, vector_type="dense", metric=m, k=k) for m in ("dot", "cosine")]
+    specs = filtered + plain if filtered_first else plain + filtered
+    cfg = BruteForceConfig(
+        corpus=CorpusConfig(path=ds["cdir"], id_column="id"),
+        queries=QueriesConfig(path=str(qpath), id_column="qid"),
+        output=OutputConfig(path=str(tmp_path / "out")),
+        params=ParamsConfig(io_workers=1, dense_batch_size=16),
+        searches=specs,
+    )
+    paths = run_compute(cfg)
+    langs = np.asarray(ds["langs"])
+    for s in specs:
+        S = _np_scores(ds["C"], ds["Q"], s.metric)
+        t = pq.read_table(paths[s.name]).to_pydict()
+        got = dict(zip(t["query_id"], t["hit_ids"]))
+        for qi in range(nq):
+            allowed = (np.arange(len(langs)) if s.filter is None
+                       else np.flatnonzero(langs == qlang[qi]))
+            order = allowed[np.argsort(-S[qi, allowed], kind="stable")][:k]
+            assert got[f"q{qi}"] == [ds["ids"][j] for j in order], (s.name, qi)

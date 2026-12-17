@@ -1,4 +1,4 @@
-"""`nova bf <compute|merge>` — exec'd by the `nova` dispatcher as `nova-bf`."""
+"""`nova bf <compute|merge|precompile>` — exec'd by the `nova` dispatcher as `nova-bf`."""
 
 from __future__ import annotations
 
@@ -53,6 +53,38 @@ def compute(
         cpu_thread_count=cpu_thread_count,
         max_files=max_files,
     )
+
+
+@main.command()
+@click.argument("config")
+def precompile(config: str) -> None:
+    """Compile the Triton kernels CONFIG's searches use, then exit (no scan).
+
+    Runs `compute`'s setup phase alone, filling Triton's on-disk kernel cache
+    so a later `compute` on this machine loads its kernels instead of
+    compiling them. `compute` runs the same phase itself; this only moves the
+    compile time earlier (e.g. into node setup).
+    """
+    _setup_logging()
+    import torch
+
+    from nova_bf import precompile as pc
+    from nova_bf.compute import _select_device
+
+    device = _select_device(torch)
+    if not str(device).startswith("cuda"):
+        raise click.ClickException("precompile needs a CUDA device: nova-bf's Triton "
+                                   "kernels run on CUDA only")
+    st = pc.prepare(load_config(config), device)
+    st.update(pc.stats())
+    pc.reset()
+    if st.get("plan_error"):
+        raise click.ClickException(f"could not plan the kernel versions: {st['plan_error']}")
+    click.echo(f"{st.get('planned', 0)} kernel versions in {st.get('seconds', 0.0):.1f} s: "
+               f"{st.get('setup_compiles', 0)} compiled, {st.get('setup_loads', 0)} already "
+               f"in Triton's disk cache, {st.get('failed', 0)} failed")
+    if st.get("failed"):
+        raise SystemExit(1)
 
 
 @main.command()
@@ -217,7 +249,7 @@ def _merge_fanout(config: str, names: list[str], jobs: int) -> int:
 
         try:
             drop_legacy_manifest(
-                Store(cfg.output.path),
+                Store(cfg.output.path, s3=cfg.output.s3),
                 cfg,
                 {
                     result_name(cfg, search)

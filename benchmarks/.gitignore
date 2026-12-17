@@ -1,0 +1,21 @@
+
+# notes for agents driving benchmark nodes (local only)
+/NODE_GOTCHAS.md
+# built artifacts
+__pycache__/
+*.egg-info/
+
+!/env/
+/.review_scratch/
+# the private path values (local_paths.env.example lists the names)
+/experiments/local_paths.env
+# test fixture data: generated on demand by tests/fixtures/novabf/make_fixtures.py
+/tests/fixtures/novabf/dense/
+/tests/fixtures/novabf/sparse/
+/tests/fixtures/novabf/multivector/
+/tests/fixtures/novabf/filtered/
+
+/tests/fixtures/novabf/.generate.lock
+
+# the scaling study's frozen corpus file list
+/experiments/scaling/corpus_files*.json

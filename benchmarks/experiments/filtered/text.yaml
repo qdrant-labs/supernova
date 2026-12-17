@@ -1,0 +1,59 @@
+# FineWeb-10B filtered, per-query TEXT filters (a keyword phrase, plus URL domains). Exact
+# top-1000 cosine. The fixed-filter comparison (and FAISS) is in structured.yaml.
+name: filtered_text
+modality: filtered
+corpus:
+  path: ${READ}/
+  column: dense_embedding
+  recursive: true
+  region: us-east-1
+queries:
+  path: data/queries/queries.parquet          # staged by prep (the shared MS MARCO queries)
+  column: dense_embedding
+search: {k: 1000, metric: cosine}
+# FineWeb-100M: the first 101 files of the corpus in path order, 100,032,238 rows
+subset: {files: 101}
+# Shared I/O defaults
+io: {files_in_flight: 4, gets: 512, part_mib: 16, read_mode: native, range_scope: total,
+     window_per_reader: 1, read_ahead: "on"}
+threads: 32
+copies:              # pinned and overlapped both ways, for every GPU baseline
+  h2d: pinned
+  h2d_overlap: true
+  d2h: pinned
+  d2h_overlap: true
+filter:
+  config: ../novabf/fineweb_filtered_k1000.yaml               # the filter definitions (the leg sets corpus.path)
+# text_per_query: each query must contain its keyword phrase, and should match one of its URL domains.
+searches:
+  - {name: text_per_query, systems: [novabf, cuvs_bitmap]}
+# The bitmap line skips dead queries and files (filter_skip queries) with no compaction
+# (filter_compact none); cuVS merges each file's results on the host, overlapped with the next
+# search in a 1GiB RMM pool.
+systems:
+  novabf:
+    system: novabf
+    config: ../novabf/fineweb_filtered_k1000.yaml
+    per_search:
+      text_per_query: {io: {files_in_flight: 6, gets: 512, part_mib: 16}}
+  cuvs_bitmap:                                                            # bitmap prefilter
+    system: cuvs
+    filter_mode: bitmap
+    filter_skip: queries
+    filter_compact: none
+    cuvs_merge: host
+    cuvs_rmm_pool: 1GiB
+    gpu_events: "on"
+    gpu_memory_guard: "on"
+    per_search:
+      text_per_query: {io: {files_in_flight: 4, window_per_reader: 1, gets: 512, part_mib: 16}, filter_threads: 8}
+protocol: {rounds: 3}                         # the reported value is the median of 3 rotated rounds
+# checks: left at the default, mode light (light_ulps 128): unset, so
+# `--set checks.exact_scan=true` still turns on the exhaustive check
+prep:
+  # the shared queries (the float32 file of the public release), without the sparse column
+  # (source relative to the repo root)
+  stage:
+    - {key: FILTERED_QUERIES_SRC, path: data/queries/queries.parquet,
+       source: fineweb_redo_files/ms_marco_shared_queries_fp32.parquet, how: filtered_queries,
+       drop_columns: [sparse_embedding]}

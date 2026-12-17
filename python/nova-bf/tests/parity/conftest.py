@@ -63,6 +63,8 @@ _QDRANT: dict = {"probed": False, "reachable": None, "graded": False,
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "qdrant: needs a reachable Qdrant server")
+    # The NOVA_BF_PARITY_EXPECT_SRC import guard (mutation runs) lives in the
+    # parent `tests/conftest.py`, so it covers the non-parity tests too.
 
 
 @pytest.fixture(scope="session")
@@ -120,7 +122,7 @@ def matrix_run(ds, device):
         # filter's row compaction are all exercised rather than short-circuited
         # by a single whole-file batch.
         params={"dense_batch_size": 37, "sparse_batch_size": 29,
-                "multivector_batch_size": 23},
+                "multivector_budget_mib": runner.MV_23_DOCS_MIB},
     )
 
 
@@ -133,7 +135,13 @@ def client():
                        reason=f"qdrant_client is not installed ({exc})")
         _unavailable()
     try:
-        c = qdrant_client.QdrantClient(url=QDRANT_URL, timeout=60)
+        # Reuse Qdrant connections to avoid exhausting TCP ports during
+        # parallel tests. Expire idle connections before the server's
+        # 5-second keep-alive timeout.
+        import httpx
+
+        c = qdrant_client.QdrantClient(url=QDRANT_URL, timeout=60,
+            limits=httpx.Limits(max_keepalive_connections=16, keepalive_expiry=2.0))
         c.get_collections()
     except Exception as exc:  # pragma: no cover - environment gate
         _QDRANT.update(probed=True, reachable=False,

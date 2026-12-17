@@ -1,0 +1,44 @@
+# nova-bf: exact top-1000 MaxSim search over the PubMed bge-m3 token vectors.
+corpus:
+  path: ${NOVABF_CORPUS}
+  multivector_column: ${NOVABF_VCOL}
+
+queries:
+  path: ${NOVABF_QUERIES}
+  multivector_column: ${NOVABF_QCOL}
+  id_column: query_id
+
+output:
+  path: ${NOVABF_OUT}
+
+params:
+  io_workers: ${NOVABF_IO_WORKERS}                  # the experiment's io.files_in_flight (4)
+  rust_fetch_columns: true
+  rust_fetch_concurrency: ${NOVABF_RUST_FETCH_CONC}    # the experiment's io.gets (512)
+  rust_fetch_part_mib: ${NOVABF_RUST_FETCH_PART_MIB}   # the experiment's io.part_mib (16)
+  rust_fetch_chunks: 8
+  rust_fetch_backlog_mib: 1024
+  # rust_fetch_multivector is not set here: the experiment's io.rust_fetch_multivector sets it
+  # io_read_ahead is not set here: the experiment's io.read_ahead sets it for every leg
+  # rust_fetch_threads / rust_fetch_decode_threads / rust_fetch_staging_mib: unset, so nova-bf
+  # sizes them itself (threads min(usable CPUs, 16); decode threads the rest of the CPUs, at
+  # least half; staging pool to peak chunk use)
+  io_ranged_get: false
+  io_thread_count: 128
+  cpu_thread_count: 32
+  # set by the novabf knob mv_budget_mib; unset (as in multivector/pubmed.yaml) = 648.5
+  multivector_budget_mib: ${NOVABF_MV_BUDGET_MIB:-648.5}
+  multivector_kernel: triton_reduce
+  multivector_double_buffer: true
+  multivector_prune: fp16
+  multivector_min_prune_rate: 0.70
+  allow_tf32: false
+  threshold_exchange: true           # off by itself with a single worker
+  trim_partials: true
+  tiebreak: ordinal
+
+searches:
+  - name: multivector_maxsim
+    vector_type: multivector
+    metric: dot
+    k: 1000
