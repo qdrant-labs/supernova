@@ -24,8 +24,6 @@ All four searches execute in a single corpus pass:
 | Per-query text filter | 5,000 |
 | Per-query structured filter | 5,000 |
 
-All searches use k=1000 and the shared-search ablation's parameters.
-
 ## Corpus partitioning
 
 The corpus contains 1008 files, allowing equal file counts across ranks at every tested GPU count.
@@ -46,36 +44,6 @@ Experiments run on either a SkyPilot multi-node cluster or a reusable pool of in
 - A start barrier synchronizes all ranks before the timed scan.
 - Distributed ranks exchange running top-k thresholds through S3.
 - Rank 0 merges partial results after all ranks finish.
-
-Warmup outputs are written to local disk and deleted before the timed scan.
-
-## Metrics
-
-| Metric | Definition |
-|---|---|
-| Search time | Slowest rank's search time. |
-| Time to result | Synchronized scan start to final output completion, including partial writes and merging. |
-| Merge time | Distributed merge runtime. |
-| Speedup | T(1) / T(N). |
-| Parallel efficiency | Speedup / N. |
-| Rank imbalance | Slowest rank / median rank runtime. |
-| Peak RSS | Peak host memory usage per rank. |
-
-Provisioning, environment setup, process startup, warmup, query loading, kernel compilation, and barrier waiting are excluded from both search time and time to result. Search time also excludes output writes.
-
-Median runtimes are reported when multiple rounds are available.
-
-## Validation
-
-The summary checks:
-
-- Successful rank completion and complete corpus coverage.
-- Consistent code and software environments.
-- Rank start times within 0.5 seconds of the shared start.
-- Threshold exchange participation and errors.
-- S3 download errors, memory usage, and timing consistency.
-
-Distributed top-k results are compared against the single-GPU output. Small floating-point differences are reported but do not automatically invalidate runs.
 
 ## Running the experiments
 
@@ -211,10 +179,3 @@ python experiments/scaling/local_check.py --stagger-s 45
 | `summarize.py` | Scaling metrics, validation, and correctness comparisons. |
 | `local_check.py` | Local distributed correctness tests. |
 | `corpus_files.json` | Generated, git-ignored corpus manifest. |
-
-## Notes
-
-- Explicit corpus ID columns are disabled to avoid retaining corpus-wide ID arrays.
-- Verify peak memory usage using the shared-search ablation before running the scaling experiment.
-- Equal file counts do not guarantee equal workloads because file sizes and pruning effectiveness vary.
-- Restart SkyPilot's API server after refreshing credentials.
