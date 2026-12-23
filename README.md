@@ -94,3 +94,17 @@ make docs       # serve at http://localhost:8000
 
 Start with **Getting Started → Installation**, then the per-tool
 sections and the **Reference**.
+
+## Citing our work
+
+```
+@misc{ockerman2026supernovascalingvectorsearch,
+      title={Supernova: Scaling Vector Search Evaluation to 10 Billion Vectors}, 
+      author={Seth Ockerman and Nathan LeRoy and Athos Georgiou and Marco Vasquez and Seth Wolfgang and Kyle Chard and Matthieu Dorier and Ian Foster and Amal Gueroudji and Robert Latham and Tanwi Mallick and Alexis Musaelyan and Brian O'Grady and Song Young Oh and Robert Ross and Robert Underwood and Shivaram Venkataraman},
+      year={2026},
+      eprint={2612.37646},
+      archivePrefix={arXiv},
+      primaryClass={cs.IR},
+      url={https://arxiv.org/abs/2612.37646}, 
+}
+```
